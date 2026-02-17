@@ -1,0 +1,496 @@
+import os
+import pathlib
+HEARTBEAT_FILE = pathlib.Path(__file__).parent / ".heartbeat"
+def update_heartbeat(): HEARTBEAT_FILE.touch()
+import time
+import datetime
+import json
+import threading
+import requests
+import sys # Added for restart
+from data_fetcher import get_500day_csv, get_stock_name, get_stock_news, get_market_summary
+from stock_analyzer import StockTrendAnalyzer
+from concept_db import get_concept_tag
+from llm_strategy import FusionStrategy
+
+# 读取配置
+config = {}
+if os.path.exists("config.toml"):
+    with open("config.toml", encoding='utf-8') as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.split("=", 1)
+                config[k.strip()] = v.strip().replace('"', '').replace("'", "")
+
+BOT_TOKEN = config.get("TG_BOT_TOKEN")
+API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
+TG_CHAT_ID = config.get("TG_CHAT_ID")
+
+start_time = datetime.datetime.now()
+current_offset = 0  # [Ver 6.9 Fix] Global offset for cmd_restart
+is_running = False
+last_run_time = None
+last_run_count = 0
+
+def send_message(text, chat_id):
+    try:
+        url = f"{API_BASE}/sendMessage"
+        payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
+        requests.post(url, json=payload, timeout=10)
+    except Exception as e:
+        print(f"发送消息失败: {e}")
+
+def register_commands():
+    cmds = [
+        {"command": "start", "description": "开始菜单"},
+        {"command": "help", "description": "帮助手册"},
+        {"command": "analyze", "description": "分析单只股票 (600xxx)"},
+        {"command": "run", "description": "扫描邮件并分析"},
+        {"command": "watchlist", "description": "分析监控列表"},
+        {"command": "add", "description": "添加自选股"},
+        {"command": "remove", "description": "删除自选股"},
+        {"command": "list", "description": "查看自选股"},
+        {"command": "market", "description": "大盘与情绪"},
+        {"command": "status", "description": "运行状态"},
+        {"command": "restart", "description": "重启服务 (Admin)"},
+        {"command": "clear", "description": "清空消息队列 (Admin)"}
+    ]
+    try:
+        requests.post(f"{API_BASE}/setMyCommands", json={"commands": cmds}, timeout=10)
+        print("✅ 菜单命令注册成功")
+    except: pass
+
+def load_stocks():
+    if not os.path.exists("target_stocks.json"):
+        return {"codes": []}
+    try:
+        with open("target_stocks.json") as f: return json.load(f)
+    except: return {"codes": []}
+
+def save_stocks(data):
+    with open("target_stocks.json", "w") as f: json.dump(data, f)
+
+def cmd_add(chat_id, codes):
+    if not codes:
+        return send_message("❌ 请提供股票代码\n用法: `/add 600519 000001`", chat_id)
+    
+    # [Ver 6.5] Support batch add
+    if isinstance(codes, str): codes = [codes] 
+    
+    data = load_stocks()
+    current_codes = data.get("codes", [])
+    added = []
+    
+    for code in codes:
+        code = code.strip()
+        if not code.isdigit() or len(code) != 6:
+            send_message(f"⚠️ `{code}` 格式错误，已跳过", chat_id)
+            continue
+        if code in current_codes:
+            continue
+            
+        # Verify stock validity
+        name = get_stock_name(code)
+        if name == code: # Basic check failure
+             send_message(f"⚠️ `{code}` 无法获取名称/已退市，跳过", chat_id)
+             continue
+             
+        current_codes.append(code)
+        added.append(f"{name}")
+        
+    if not added:
+        stock_count = len(current_codes)
+        return send_message(f"⚠️ 未添加任何新股票 (全重复或无效)\n当前监控: {stock_count} 只", chat_id)
+        
+    data["codes"] = current_codes
+    save_stocks(data)
+    
+    msg = f"✅ 批量添加成功 ({len(added)}):\n" + ", ".join(added) + f"\n\n当前监控: {len(current_codes)} 只"
+    send_message(msg, chat_id)
+
+def cmd_remove(chat_id, codes):
+    if not codes:
+        return send_message("❌ 请提供股票代码\n用法: `/remove 600519 000001`", chat_id)
+
+    if isinstance(codes, str): codes = [codes]
+    
+    data = load_stocks()
+    current_codes = data.get("codes", [])
+    removed = []
+    
+    for code in codes:
+        code = code.strip()
+        if code in current_codes:
+            current_codes.remove(code)
+            removed.append(code)
+            
+    if not removed:
+        return send_message(f"⚠️ 指定股票均不在监控列表中", chat_id)
+        
+    data["codes"] = current_codes
+    save_stocks(data)
+    send_message(f"🗑️ 已批量移除 ({len(removed)}): {', '.join(removed)}\n剩余监控: {len(current_codes)} 只", chat_id)
+
+def cmd_list(chat_id):
+    data = load_stocks()
+    codes = data.get("codes", [])
+    if not codes:
+        return send_message("📭 监控列表为空\n使用 `/add 600519` 添加股票", chat_id)
+    lines = ["📋 *当前监控列表*\n"]
+    for i, code in enumerate(codes, 1):
+        name = get_stock_name(code)
+        lines.append(f"{i}. `{code}` - {name}")
+    lines.append(f"\n共 *{len(codes)}* 只股票")
+    send_message("\n".join(lines), chat_id)
+
+def get_daily_sentiment():
+    """[Ver 6.3] 情报共享：读取每日邮件情绪"""
+    try:
+        if os.path.exists("email_stocks.json"):
+            with open("email_stocks.json") as f:
+                data = json.load(f)
+                return data.get("market_sentiment", "无")
+    except: pass
+    return "无"
+
+def cmd_analyze(chat_id, code):
+    """[Ver 7.2] 完整版个股分析 - 与批量报告质量一致"""
+    if not code or len(code) != 6 or not code.isdigit():
+        return send_message("❌ 请提供有效的6位股票代码\n用法: `/analyze 600519`", chat_id)
+    
+    send_message(f"🔍 正在分析 `{code}`，请稍候...", chat_id)
+    try:
+        df, csv, name = get_500day_csv(code)
+        if df is None:
+            return send_message(f"❌ 无法获取 `{code}` 的数据，可能已退市", chat_id)
+        news = get_stock_news(code)
+        
+        # [Ver 6.3] 注入情报共享
+        sentiment = get_daily_sentiment()
+        
+        # [Ver 7.2] 获取市场概览 (大盘 + 四大风口) - 注入邮件概念兜底
+        try:
+            _concepts = []
+            try:
+                with open("email_stocks.json") as _ef:
+                    _edata = __import__("json").load(_ef)
+                    _concepts = _edata.get("mail_concepts", [])
+            except: pass
+            market_summary = get_market_summary(fallback_concepts=_concepts)
+        except:
+            market_summary = "### 📊 市场数据获取中..."
+        
+        quant = StockTrendAnalyzer().analyze(df, code)
+        q = quant.to_dict()
+        wyckoff = FusionStrategy().analyze(code, name, q, csv, news, _concepts, sentiment)
+        
+        dec = wyckoff.get("final_decision", "N/A")
+        scenarios = wyckoff.get("scenarios", {})
+        icon = "🟢" if "BUY" in dec else ("🔥" if "HOLD" in dec else ("⚫" if "SELL" in dec else "⚪"))
+        
+        # [Ver 7.2] 完整报告结构 - 与批量报告一致
+        ma5_val = q.get("ma5", q["current_price"]) or q["current_price"]
+        bias = (q["current_price"] - ma5_val) / ma5_val * 100 if ma5_val else 0
+        supp = q.get("support", ["N/A"])[0] if q.get("support") else "N/A"
+        resi = q.get("resistance", ["N/A"])[0] if q.get("resistance") else "N/A"
+        
+        demon_tag = "👹 **妖股认证 (6天4板)**" if q.get("is_demon") else ""
+        report_content = f"""# 📅 {name} ({code}) 威科夫深度分析报告
+日期: {datetime.date.today()}
+
+{market_summary}
+
+### ⚔️ 今日作战方针
+> **{sentiment}**
+
+### 📖 威科夫阶段速查表
+* **Phase A**: 停止行为 (PS, SC, AR)
+* **Phase B**: 因果构建 (震荡吸筹)
+* **Phase C**: 测试确认 (Spring/LPS)
+* **Phase D**: 趋势形成 (SOS/JAC)
+* **Phase E**: 主升/主跌 (Markup)
+
+---
+
+## {icon} {name} ({code}) {get_concept_tag(code)} {demon_tag}
+
+**🎯 交易风格**: **{wyckoff.get("trade_style", "N/A")}**
+**💡 决策**: `{dec}` (置信度: {wyckoff.get("confidence", 0)}% | 乖离: {bias:.2f}%)
+
+**1. 🔮 未来3日实战剧本 (Wargaming)**
+| 剧本类型 | 推演内容 |
+|---|---|
+| **🎯 主剧本** | {scenarios.get("primary", scenarios.get("open", "N/A"))} |
+| **🔄 副剧本** | {scenarios.get("secondary", scenarios.get("intraday", "N/A"))} |
+| **⚠️ 熔断线** | {scenarios.get("circuit_breaker", scenarios.get("close", "N/A"))} |
+
+**2. 🕵️ 深度逻辑 (Logic)**
+* **🛑 熔断价**: {wyckoff.get("stop_loss_price", "N/A")}
+* **📝 核心逻辑**: {wyckoff.get("reason", "N/A")}
+* **🏦 主力意图**: {wyckoff.get("main_force_analysis", "N/A")}
+* **📈 量价结构**: {wyckoff.get("vpa_analysis", "N/A")}
+* **🧱 支撑压力**: {wyckoff.get("support_resistance_analysis", "N/A")}
+
+**3. 📊 硬核数据 (Data)**
+* **阶段**: `{wyckoff.get("wyckoff_phase", "N/A")}`
+* **形态**: 连板数 {q.get("limit_up_count_6d", 0)} | 缩量急跌: {"YES" if q.get("is_shrink_drop") else "NO"}
+* **趋势**: {q.get("trend_status", "N/A")} | 量比 {q.get("volume_ratio", 1.0):.2f}
+* **点位**: 🟢支撑 {supp} | 🔴压力 {resi}
+
+**4. 📰 情报回溯 (Intel)**
+> {news.replace(chr(10), " ")[:200] if news else "无实时新闻"}...
+
+---
+"""
+        file_path = f"{code}.md"
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(report_content)
+        
+        send_message(f"✅ *分析完成*: {name} (`{code}`)\n📄 详见下方报告文件", chat_id)
+        
+        try:
+            url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
+            with open(file_path, "rb") as f:
+                requests.post(url, data={"chat_id": chat_id}, files={"document": f}, timeout=30)
+        except: pass
+    except Exception as e:
+        send_message(f"❌ 分析失败: {e}", chat_id)
+
+
+def cmd_market(chat_id):
+    send_message("📊 正在获取市场数据...", chat_id)
+    try:
+        market = get_market_summary()
+        send_message(market, chat_id)
+    except Exception as e:
+        send_message(f"❌ 获取失败: {e}", chat_id)
+
+def cmd_run(chat_id):
+    global is_running, last_run_time, last_run_count
+    if is_running:
+        return send_message("⚠️ 分析正在进行中，请稍候...", chat_id)
+    def run_analysis():
+        global is_running, last_run_time, last_run_count
+        is_running = True
+        try:
+            send_message("📧 *邮件分析模式*\n\n1️⃣ 扫描邮件情报...", chat_id)
+            import auto_feed
+            import importlib
+            importlib.reload(auto_feed)
+            auto_feed.main()
+            
+            email_count = 0
+            if os.path.exists("email_stocks.json"):
+                try:
+                    with open("email_stocks.json") as f:
+                        email_count = len(json.load(f).get("codes", []))
+                except: pass
+            
+            send_message(f"2️⃣ 分析 {email_count} 只邮件股票...", chat_id)
+            
+            import main_fusion
+            importlib.reload(main_fusion)
+            filename = main_fusion.run()
+            
+            last_run_time = datetime.datetime.now()
+            last_run_count = email_count
+            
+            send_message(f"✅ *邮件分析完成!*\n📈 共分析 {email_count} 只邮件股票\n📄 报告: `{filename}`", chat_id)
+        except Exception as e:
+            send_message(f"❌ 分析过程出错: {e}", chat_id)
+        finally:
+            is_running = False
+    # Remove Threading for stability
+    run_analysis()
+
+def cmd_watchlist(chat_id):
+    global is_running
+    if is_running:
+        return send_message("⚠️ 分析正在进行中，请稍候...", chat_id)
+    data = load_stocks()
+    codes = data.get("codes", [])
+    if not codes:
+        return send_message("📭 监控列表为空\n使用 `/add 600519` 添加股票", chat_id)
+    def run_watchlist_analysis():
+        global is_running
+        is_running = True
+        try:
+            send_message(f"📋 *监控列表分析模式*\n\n正在分析 {len(codes)} 只监控股票...", chat_id)
+            import main_fusion
+            import importlib
+            importlib.reload(main_fusion)
+            filename = main_fusion.run_watchlist()
+            send_message(f"✅ *监控列表分析完成!*\n📈 共分析 {len(codes)} 只股票\n📄 报告: `{filename}`", chat_id)
+        except Exception as e:
+            send_message(f"❌ 分析过程出错: {e}", chat_id)
+        finally:
+            is_running = False
+    # Remove Threading for stability
+    run_watchlist_analysis()
+
+# === 基础指令 ===
+def cmd_start(chat_id):
+    msg = """
+🤖 *欢迎使用 AI 股票分析助理 V6.4*
+
+💡 *常用指令*:
+/analyze `600519` - 深度分析单只股票
+/run - 扫描邮件情报并分析
+/market - 查看大盘与热点
+/watchlist - 分析监控列表
+/restart - 🔄 重启机器人 (仅管理员)
+/kill - 🚨 紧急强杀 (卡死时用)
+/help - 查看帮助文档
+"""
+    send_message(msg, chat_id)
+
+def cmd_help(chat_id):
+    msg = """
+📖 *指令手册 (Ver 6.5)*
+
+1️⃣ *基础操作*
+`/add 600519 000001` - 批量添加自选股 (空格分隔)
+`/remove 600519` - 批量移除自选股
+`/list` - 查看自选股列表
+`/watchlist` - 批量分析自选股
+
+2️⃣ *深度分析*
+`/analyze 600519` - AI 深度分析（含 VPA 威科夫 & 剧本推演）
+`/run` - 自动扫描 Gmail 邮件获取情报并分析
+
+3️⃣ *系统*
+`/market` - 行情与情绪扫描
+`/restart` - ⚠️ 重启服务 (运维用)
+`/status` - 查看运行状态
+"""
+    send_message(msg, chat_id)
+
+def cmd_restart(chat_id):
+    """[安全版] 退出进程，由守护脚本自动重启"""
+    if str(chat_id) != str(TG_CHAT_ID):
+        return send_message("⛔ 权限不足", chat_id)
+    
+    send_message("👋 收到重启指令，进程即将退出...\n(守护脚本将在 1 分钟内拉起新服务)", chat_id)
+    print("👋 Exiting for safe restart...")
+    
+    # [Ver 6.9 Fix] Force save offset BEFORE exit to prevent restart loop
+    global current_offset
+    if current_offset > 0:
+        with open("bot_offset.json", "w") as f:
+            f.write(str(current_offset))
+        print(f"[Restart] Saved offset: {current_offset}")
+    time.sleep(1)
+    sys.exit(0)
+
+
+def cmd_clear(chat_id):
+    """[Ver 6.9] 清空积压消息队列，防止重启后刷屏"""
+    if str(chat_id) != str(TG_CHAT_ID):
+        return send_message("⛔ 权限不足", chat_id)
+    
+    try:
+        resp = requests.get(f"{API_BASE}/getUpdates", params={"offset": -1, "limit": 1}, timeout=10).json()
+        if resp.get("ok") and resp.get("result"):
+            latest_id = resp["result"][-1]["update_id"] + 1
+            with open("bot_offset.json", "w") as f:
+                f.write(str(latest_id))
+            send_message(f"✅ 消息队列已清空\nOffset 更新至: {latest_id}", chat_id)
+        else:
+            send_message("⚠️ 队列已是最新，无需清理", chat_id)
+    except Exception as e:
+        send_message(f"❌ 清理失败: {e}", chat_id)
+
+def cmd_status(chat_id):
+    uptime = str(datetime.datetime.now() - start_time).split('.')[0]
+    mem = "N/A"
+    try:
+        # 简单获取内存占用
+        with open(f"/proc/{os.getpid()}/status") as f:
+            for line in f:
+                if "VmRSS" in line: mem = line.split()[1] + " kB"
+    except: pass
+    
+    msg = f"""
+✅ *系统运行正常*
+⏱️ 运行时长: {uptime}
+🧠 内存占用: {mem}
+📅 启动时间: {start_time.strftime('%Y-%m-%d %H:%M:%S')}
+"""
+    send_message(msg, chat_id)
+
+# === 指令路由 ===
+def handle_message(update):
+    try:
+        msg = update.get("message", {})
+        text = msg.get("text", "").strip()
+        chat_id = msg.get("chat", {}).get("id")
+        if not text or not chat_id: return
+        parts = text.split()
+        cmd = parts[0].lower()
+        args = parts[1:] # Get all arguments
+        arg0 = args[0] if args else None
+        
+        if cmd == "/help" or cmd == "/start": cmd_help(chat_id)
+        elif cmd == "/status": cmd_status(chat_id)
+        elif cmd == "/add": cmd_add(chat_id, args) # Pass list
+        elif cmd == "/remove": cmd_remove(chat_id, args) # Pass list
+        elif cmd == "/list": cmd_list(chat_id)
+        elif cmd == "/analyze": cmd_analyze(chat_id, arg0) # Keep single arg
+        elif cmd == "/market": cmd_market(chat_id)
+        elif cmd == "/run": cmd_run(chat_id)
+        elif cmd == "/watchlist": cmd_watchlist(chat_id)
+        elif cmd == "/restart": cmd_restart(chat_id)
+        elif cmd == "/clear": cmd_clear(chat_id)
+        elif cmd == "/kill": pass  # 由 emergency_watcher 处理
+        else:
+            if text.startswith("/"):
+                send_message(f"❓ 未知指令: `{cmd}`\n使用 /help 查看可用指令", chat_id)
+    except Exception as e:
+        print(f"处理消息失败: {e}")
+
+# === 消息轮询 ===
+def poll():
+    offset = 0
+    # [Fix] Load offset from file to prevent restart loop
+    if os.path.exists("bot_offset.json"):
+        try:
+            with open("bot_offset.json") as f:
+                offset = int(f.read().strip())
+        except: pass
+
+    print(f"🤖 Telegram Bot 已启动，等待指令... (Offset: {offset})")
+    
+    while True:
+        update_heartbeat()  # [Watchdog] Signal we are alive
+        try:
+            resp = requests.get(f"{API_BASE}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=35).json()
+            if resp.get("ok"):
+                updates = resp.get("result", [])
+                if updates:
+                    for u in updates:
+                        # [Ver 6.9 Fix] Update offset BEFORE processing so cmd_restart can save it
+                        offset = u["update_id"] + 1
+                        global current_offset
+                        current_offset = offset
+                        
+                        # Process message (may call sys.exit in cmd_restart)
+                        handle_message(u)
+                    
+                    # [Fix] Save offset immediately to persist state across restarts
+                    try:
+                        with open("bot_offset.json", "w") as f:
+                            f.write(str(offset))
+                    except: pass
+                    
+        except requests.exceptions.Timeout:
+            continue
+        except Exception as e:
+            print(f"轮询错误: {e}")
+            time.sleep(5)
+
+if __name__ == "__main__":
+    if not BOT_TOKEN:
+        print("❌ 请在 config.toml 中配置 TG_BOT_TOKEN")
+    else:
+        register_commands()  # 启动时注册菜单
+        poll()

@@ -1,0 +1,200 @@
+import pathlib
+from concept_db import get_concept_tag
+import json
+import os
+import datetime
+import requests
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# === Heartbeat for Watchdog ===
+HEARTBEAT_FILE = pathlib.Path(__file__).parent / '.heartbeat'
+def update_heartbeat(): 
+    try: HEARTBEAT_FILE.touch()
+    except: pass
+from data_fetcher import get_500day_csv, get_market_summary, get_stock_news, get_stock_name
+from stock_analyzer import StockTrendAnalyzer
+from llm_strategy import FusionStrategy
+
+CFG = {}
+if os.path.exists("config.toml"):
+    with open("config.toml", encoding='utf-8') as f:
+        for line in f:
+            if "=" in line: k,v = line.split("=",1); CFG[k.strip()] = v.strip().replace('"','').replace("'","")
+
+def push_telegram(file_path):
+    token = CFG.get("TG_BOT_TOKEN")
+    chat_id = CFG.get("TG_CHAT_ID")
+    if not token or not chat_id: return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendDocument"
+        requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data={
+            "chat_id": chat_id, "text": f"📅 A股威科夫战法日报 ({datetime.date.today()})\n包含分时实战剧本 👇"
+        }, timeout=10)
+        with open(file_path, 'rb') as f:
+            requests.post(url, data={'chat_id': chat_id}, files={'document': f}, timeout=30)
+        print("✅ 推送成功")
+    except Exception as e: print(f"❌ 推送失败: {e}")
+
+def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment):
+    try:
+        df, csv, name = get_500day_csv(code)
+        if df is None:
+            name = get_stock_name(code)
+            raise ValueError("数据停更/退市")
+        news = get_stock_news(code)
+        quant = analyzer.analyze(df, code)
+        wyckoff = brain.analyze(code, name, quant.to_dict(), csv, news, mail_concepts, market_sentiment)
+        print(f"   ✅ 完成: {name}")
+        return {"is_error": False, "code": code, "name": name, "news": news, "quant": quant, "wyckoff": wyckoff}
+    except Exception as e:
+        print(f"   ❌ 失败: {code} {e}")
+        return {"is_error": True, "code": code, "name": code, "error": str(e)}
+
+def generate_report(results, market_sum, duration, sentiment):
+    # Load stock-concept mapping
+    stock_concepts = {}
+    try:
+        if os.path.exists("email_stocks.json"):
+            with open("email_stocks.json") as f: stock_concepts = json.load(f).get("stock_concepts", {})
+    except: pass
+    md = [f"# 📅 A股威科夫龙头战法日报 ({datetime.date.today()})"]
+    md.append(f"⏱️ 耗时: {duration:.1f}s | 分析: {len(results)}只")
+    md.append(market_sum)
+    
+    # === 新增：作战方针与图例 ===
+    md.append(f"\n### ⚔️ 今日作战方针\n> **{sentiment}**\n")
+    md.append("""### 📖 威科夫阶段速查表
+* **Phase A**: 停止行为 (PS, SC, AR)
+* **Phase B**: 因果构建 (震荡吸筹)
+* **Phase C**: 测试确认 (Spring/LPS)
+* **Phase D**: 趋势形成 (SOS/JAC)
+* **Phase E**: 主升/主跌 (Markup)
+---""")
+    
+    results.sort(key=lambda x: (not x.get('quant', {}).is_demon if not x.get('is_error') else True, x['code']))
+    
+    for item in results:
+        if item.get('is_error'):
+            md.append(f"## ❌ {item['name']}\n> 🚫 {item['error']}\n---"); continue
+            
+        q = item['quant']
+        w = item['wyckoff']
+        scenarios = w.get('scenarios', {})
+        
+        icon = "⚪"
+        dec = w.get('final_decision','WAIT')
+        if "BUY" in dec: icon = "🟢"
+        if "HOLD" in dec: icon = "🔥"
+        if "SELL" in dec: icon = "⚫"
+        
+        demon_tag = "👹 **妖股认证 (6天4板)**" if q.is_demon else ""
+        
+        card = f"""
+## {icon} {item['name']} ({item['code']}) {get_concept_tag(item["code"])} {demon_tag}
+
+**🎯 交易风格**: **{w.get('trade_style', 'N/A')}**
+**💡 决策**: `{dec}` (置信度: {w.get('confidence')}% | 乖离: {q.bias_ma5:.2f}%)
+
+**1. 🔮 未来3日实战剧本 (Wargaming)**
+| 剧本类型 | 推演内容 |
+|---|---|
+| **🎯 主剧本** | {scenarios.get('primary', scenarios.get('open', 'N/A'))} |
+| **🔄 副剧本** | {scenarios.get('secondary', scenarios.get('intraday', 'N/A'))} |
+| **⚠️ 熔断线** | {scenarios.get('circuit_breaker', scenarios.get('close', 'N/A'))} |
+
+**2. 🕵️ 深度逻辑 (Logic)**
+* **🛑 熔断价**: {w.get('stop_loss_price', 'N/A')}
+* **📝 核心逻辑**: {w.get('reason')}
+* **🏦 主力意图**: {w.get('main_force_analysis', 'N/A')}
+* **📈 量价结构**: {w.get('vpa_analysis', 'N/A')}
+* **🧱 支撑压力**: {w.get('support_resistance_analysis', 'N/A')}
+
+**3. 📊 硬核数据 (Data)**
+* **阶段**: `{w.get('wyckoff_phase')}`
+* **形态**: 连板数 {q.limit_up_count_6d} | 缩量急跌: {'YES' if q.is_shrink_drop else 'NO'}
+* **趋势**: {q.trend_status.value} | 量比 {q.volume_ratio_5d:.2f}
+* **点位**: 🟢支撑 {q.support_levels[0]:.2f} | 🔴压力 {q.resistance_levels[0]:.2f}
+
+**4. 📰 情报回溯 (Intel)**
+> {item['news'].replace(chr(10), ' ')[:200]}...
+"""
+        md.append(card)
+        md.append("---")
+    return "\n".join(md)
+
+def run(file_path="email_stocks.json", report_type="email"):
+    """
+    运行分析
+    report_type: "email" -> X月X日分析.md, "watchlist" -> X月X日监控列表分析.md
+    """
+    start_time = time.time()
+    print("🚀 启动 V5.8 引擎...")
+    
+    codes, concepts, sentiment = [], [], "无"
+    if os.path.exists(file_path):
+        try:
+            with open(file_path) as f:
+                data = json.load(f)
+                if isinstance(data, list): codes = data
+                elif isinstance(data, dict):
+                    codes = data.get("codes", [])
+                    concepts = data.get("mail_concepts", [])
+                    sentiment = data.get("market_sentiment", "无")
+        except: pass
+    
+    if not codes: print(f"⚠️ {file_path} 无数据"); return None
+
+    print(f"📋 目标: {len(codes)} 只 | 🔥 方针: {sentiment}")
+    
+    # === [Ver 6.3] 情报共享：如果跑的是监控列表，强制去偷看一眼邮件情报 ===
+    if report_type == "watchlist":
+        try:
+            with open("email_stocks.json") as f:
+                email_data = json.load(f)
+                sentiment = email_data.get("market_sentiment", "无")
+                concepts = email_data.get("mail_concepts", [])  # [Fix] 读取热门概念
+                print(f"🕵️ 偷看邮件情报成功，注入方针: {sentiment}，概念: {concepts}")
+        except: 
+            print("⚠️ 无法读取邮件情报，将使用默认方针")
+
+    analyzer = StockTrendAnalyzer()
+    brain = FusionStrategy()
+    
+    # 传递 concepts 给 data_fetcher 做兜底
+    market = get_market_summary(fallback_concepts=concepts)
+    
+    results = []
+    update_heartbeat()  # [Watchdog] Before starting LLM analysis
+    print("⚡ 5线程并发执行...")
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futures = {ex.submit(process_single_stock, c, analyzer, brain, concepts, sentiment): c for c in codes}
+        for f in as_completed(futures):  # 无超时，依赖外部心跳监控
+            update_heartbeat()  # [Watchdog] Signal alive during analysis
+            res = f.result()  # 无超时
+            if res: results.append(res)
+            
+    duration = time.time() - start_time
+    
+    # [Ver 6.4] 文件名规范化
+    today = datetime.date.today()
+    if report_type == "watchlist":
+        # 模式 B：监控列表 -> X月XX日自选股报告.md
+        report_name = f"{today.month}月{today.day}日自选股报告.md"
+    else:
+        # 模式 A：邮件分析 -> X月XX日分析.md
+        report_name = f"{today.month}月{today.day}日分析.md"
+    
+    report = generate_report(results, market, duration, sentiment)
+    
+    with open(report_name, "w", encoding='utf-8') as f: f.write(report)
+    print(f"📄 报告已保存: {report_name}")
+    push_telegram(report_name)
+    return report_name
+
+def run_watchlist():
+    """分析监控列表"""
+    return run("target_stocks.json", report_type="watchlist")
+
+if __name__ == "__main__":
+    run()

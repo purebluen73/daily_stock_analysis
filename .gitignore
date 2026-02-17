@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+*.pyc
+*.md
+!README.md
+cron.log
+reflection.log
+logs/
+.heartbeat
+bot_offset.json
