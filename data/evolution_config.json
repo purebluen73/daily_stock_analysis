@@ -1,21 +1,101 @@
 {
-  "awakening_thresholds": {
-    "description": "L2 直觉层唤醒 LLM 的硬性门槛，低于此标准不进行 L3 推理",
-    "volume_conditions": {
-      "min_vol_ratio_attack": 1.8,
-      "max_vol_ratio_decay": 0.6
+  "version": "2.0",
+  "description": "V8.0 唤醒阈值配置 - 基于 V7.0 实战报告提炼的 8 大盘中形态",
+  "awakening_rules": {
+    "_logic": "OR - 任一规则触发即唤醒 LLM",
+    "rule_1_volume_attack": {
+      "name": "倍量攻击 (Volume Attack)",
+      "description": "成交量相对 MA5 放大，主力进攻信号",
+      "condition": "vol_ratio >= threshold",
+      "threshold": 1.8,
+      "examples": "东方国信量比5.93倍量大阳线, 光库科技量比1.94放量突破"
     },
-    "price_conditions": {
-      "instant_surge_pct": 2.0,
-      "instant_drop_pct": -2.0,
-      "bias_limit": 5.0
+    "rule_2_volume_decay": {
+      "name": "严重缩量 (Volume Decay)",
+      "description": "成交量极度萎缩，可能是锁仓惜售或买盘枯竭",
+      "condition": "vol_ratio <= threshold",
+      "threshold": 0.5,
+      "examples": "百川股份量比0.15缩量涨停, 协鑫集成量比0.39缩量封板"
     },
-    "special_triggers": {
-      "concept_match_bonus": 0.5
+    "rule_3_surge": {
+      "name": "盘中急拉 (Intraday Surge)",
+      "description": "分时快速拉升，可能是脉冲波/主力抢筹",
+      "condition": "pct_change >= threshold",
+      "threshold": 3.0,
+      "examples": "飞沃科技地天板+20%, 捷成股份20CM涨停"
+    },
+    "rule_4_crash": {
+      "name": "盘中急跌 / 核按钮 (Crash Alert)",
+      "description": "分时快速下杀，可能是量化砸盘/恐慌出逃",
+      "condition": "pct_change <= threshold",
+      "threshold": -3.0,
+      "examples": "开盘直接大幅低开(-5%以下)且无法回抽, 量化杀猪"
+    },
+    "rule_5_gap_open": {
+      "name": "跳空开盘 (Gap Open)",
+      "description": "开盘价与昨收偏离过大，可能是炸板/低开低走/高开抢筹",
+      "condition": "abs(open_vs_prev_close_pct) >= threshold",
+      "threshold": 2.0,
+      "check_time": "仅在 09:30-09:45 的前 15 分钟检测",
+      "examples": "跳空高开+启动(天孚通信277), 低开-3%弱转强翻红"
+    },
+    "rule_6_weak_to_strong": {
+      "name": "弱转强翻红 (Weak-to-Strong Turn Red)",
+      "description": "低开后站回昨收(翻红价)，确认买盘承接力",
+      "condition": "was_negative AND current_price > prev_close AND time < 10:00",
+      "threshold_negative_open": -1.0,
+      "examples": "9:40前放量站回翻红价=黄金买点, 炸板后高开确认反包"
+    },
+    "rule_7_bias_extreme": {
+      "name": "乖离过大 (Extreme Bias)",
+      "description": "偏离 MA5 过大，可能超买超卖",
+      "condition": "abs(bias) >= threshold",
+      "threshold": 5.0,
+      "examples": "海看股份乖离14.39%(超买), 蓝色光标乖离-0.78%(底部)"
+    },
+    "rule_8_resistance_test": {
+      "name": "压力位试盘 (Resistance Probe)",
+      "description": "盘中触碰历史压力位，判断突破还是假突破",
+      "condition": "abs(current_price - nearest_resistance) / nearest_resistance <= threshold",
+      "threshold_pct": 1.0,
+      "examples": "腾景科技冲击256.32后回落(试盘), 天孚通信触碰303.56"
+    }
+  },
+  "context_modifiers": {
+    "_description": "根据上下文调整唤醒敏感度",
+    "concept_match_bonus": {
+      "description": "命中邮件热门概念时，量比门槛降低",
+      "vol_ratio_attack_override": 1.3,
+      "vol_ratio_decay_override": 0.7,
+      "examples": "太空光伏概念股量比1.3即唤醒(正常需1.8)"
+    },
+    "demon_stock_always_awake": {
+      "description": "妖股(6天4板)始终唤醒，不受阈值限制",
+      "condition": "limit_up_count_6d >= 4",
+      "examples": "协鑫集成6天4板, 始终监控"
+    },
+    "opening_auction_sensitivity": {
+      "description": "开盘前15分钟(09:30-09:45)提高敏感度",
+      "time_range": "09:30-09:45",
+      "surge_threshold_override": 2.0,
+      "crash_threshold_override": -2.0
+    },
+    "closing_sensitivity": {
+      "description": "尾盘30分钟(14:30-15:00)提高敏感度，尾盘异动有特殊含义",
+      "time_range": "14:30-15:00",
+      "surge_threshold_override": 1.5,
+      "crash_threshold_override": -1.5
     }
   },
   "sleep_settings": {
     "base_interval": 300,
-    "jitter_range": [2, 5]
+    "jitter_range": [
+      2,
+      5
+    ],
+    "opening_interval": 180,
+    "opening_interval_note": "开盘前30分钟轮询加密到3分钟",
+    "closing_interval": 180,
+    "closing_interval_note": "尾盘30分钟轮询加密到3分钟"
   }
 }

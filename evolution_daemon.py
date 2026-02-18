@@ -225,20 +225,171 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name):
     return {"action": "WAIT", "reason": "LLM 调用失败", "confidence": 0}
 
 
+# ==================== 唤醒判定引擎 (8 Rules + Context Modifiers) ====================
+
+def check_awakening(code, name, vol_ratio, bias, pct_change, metrics,
+                    df_hist, evo_config, market_context, hot_concepts=None):
+    """
+    8 条 OR 规则唤醒判定 + 上下文修改器
+    返回: (is_awakened: bool, triggers: list[str])
+    """
+    rules = evo_config.get("awakening_rules", {})
+    modifiers = evo_config.get("context_modifiers", {})
+    triggers = []
+
+    # --- 上下文修改器: 动态阈值调整 ---
+    now = datetime.now()
+    t_min = now.hour * 60 + now.minute
+    is_opening = (9 * 60 + 30 <= t_min <= 9 * 60 + 45)
+    is_closing = (14 * 60 + 30 <= t_min <= 15 * 60)
+
+    # 概念匹配: 降低量比门槛
+    concept_bonus = modifiers.get("concept_match_bonus", {})
+    is_concept_match = False
+    if hot_concepts:
+        stock_concepts = market_context.get("concepts", [])
+        for hc in hot_concepts:
+            if hc in str(stock_concepts):
+                is_concept_match = True
+                break
+
+    # 妖股: 始终唤醒
+    demon_cfg = modifiers.get("demon_stock_always_awake", {})
+    limit_threshold = demon_cfg.get("condition", "limit_up_count_6d >= 4")
+    # 简化检测: 近6天涨停次数 (涨跌幅 >= 9.5% 视为涨停)
+    if df_hist is not None and len(df_hist) >= 6:
+        recent_6 = df_hist.tail(6)
+        if 'pct_chg' in recent_6.columns:
+            limit_up_count = (recent_6['pct_chg'] >= 9.5).sum()
+            if limit_up_count >= 4:
+                triggers.append(f"👹妖股({limit_up_count}天涨停)")
+                return True, triggers
+
+    # --- 动态阈值 ---
+    r1 = rules.get("rule_1_volume_attack", {})
+    r2 = rules.get("rule_2_volume_decay", {})
+    r3 = rules.get("rule_3_surge", {})
+    r4 = rules.get("rule_4_crash", {})
+    r5 = rules.get("rule_5_gap_open", {})
+    r6 = rules.get("rule_6_weak_to_strong", {})
+    r7 = rules.get("rule_7_bias_extreme", {})
+    r8 = rules.get("rule_8_resistance_test", {})
+
+    vol_attack_th = r1.get("threshold", 1.8)
+    vol_decay_th = r2.get("threshold", 0.5)
+    surge_th = r3.get("threshold", 3.0)
+    crash_th = r4.get("threshold", -3.0)
+    bias_th = r7.get("threshold", 5.0)
+
+    # 概念匹配时降低门槛
+    if is_concept_match:
+        vol_attack_th = concept_bonus.get("vol_ratio_attack_override", 1.3)
+        vol_decay_th = concept_bonus.get("vol_ratio_decay_override", 0.7)
+
+    # 开盘/尾盘时降低涨跌幅门槛
+    if is_opening:
+        surge_th = modifiers.get("opening_auction_sensitivity", {}).get("surge_threshold_override", 2.0)
+        crash_th = modifiers.get("opening_auction_sensitivity", {}).get("crash_threshold_override", -2.0)
+    elif is_closing:
+        surge_th = modifiers.get("closing_sensitivity", {}).get("surge_threshold_override", 1.5)
+        crash_th = modifiers.get("closing_sensitivity", {}).get("crash_threshold_override", -1.5)
+
+    # --- 8 条 OR 规则 ---
+
+    # Rule 1: 倍量攻击
+    if vol_ratio >= vol_attack_th:
+        triggers.append(f"📈倍量攻击(量比{vol_ratio})")
+
+    # Rule 2: 严重缩量
+    if vol_ratio <= vol_decay_th:
+        triggers.append(f"📉严重缩量(量比{vol_ratio})")
+
+    # Rule 3: 盘中急拉
+    if pct_change >= surge_th:
+        triggers.append(f"🚀急拉({pct_change:.1f}%)")
+
+    # Rule 4: 盘中急跌
+    if pct_change <= crash_th:
+        triggers.append(f"💥急跌({pct_change:.1f}%)")
+
+    # Rule 5: 跳空开盘 (仅前15分钟)
+    if is_opening and df_hist is not None and len(df_hist) >= 1:
+        prev_close = float(df_hist['close'].iloc[-1])
+        if prev_close > 0:
+            open_gap_pct = ((metrics['current_price'] - prev_close) / prev_close) * 100
+            gap_th = r5.get("threshold", 2.0)
+            if abs(open_gap_pct) >= gap_th:
+                direction = "高开" if open_gap_pct > 0 else "低开"
+                triggers.append(f"⏫{direction}({open_gap_pct:+.1f}%)")
+
+    # Rule 6: 弱转强翻红 (前30分钟)
+    if t_min <= 10 * 60 and df_hist is not None and len(df_hist) >= 1:
+        prev_close = float(df_hist['close'].iloc[-1])
+        if prev_close > 0:
+            # 当前已翻红，但开盘曾经为负
+            neg_open_th = r6.get("threshold_negative_open", -1.0)
+            today_open = float(metrics.get('today_open', 0))
+            if today_open > 0:
+                open_pct = ((today_open - prev_close) / prev_close) * 100
+                current_pct = pct_change
+                if open_pct <= neg_open_th and current_pct > 0:
+                    triggers.append(f"⚡弱转强(开{open_pct:+.1f}%→现{current_pct:+.1f}%)")
+
+    # Rule 7: 乖离过大
+    if abs(bias) >= bias_th:
+        direction = "超买" if bias > 0 else "超卖"
+        triggers.append(f"📊乖离过大({direction} {metrics['bias']:+.1f}%)")
+
+    # Rule 8: 压力位试盘 (需要 stock_analyzer 提供压力位)
+    # 简化版: 检查是否逼近近60日最高价
+    if df_hist is not None and len(df_hist) >= 20:
+        recent_high = float(df_hist['high'].tail(60).max())
+        if recent_high > 0:
+            proximity_pct = abs(metrics['current_price'] - recent_high) / recent_high * 100
+            resistance_th = r8.get("threshold_pct", 1.0)
+            if proximity_pct <= resistance_th:
+                triggers.append(f"🎯压力位试盘(距高点{proximity_pct:.1f}%)")
+
+    is_awakened = len(triggers) > 0
+    return is_awakened, triggers
+
+
+def get_polling_interval(evo_config):
+    """
+    根据时段返回轮询间隔:
+    开盘/尾盘 → 3分钟, 盘中常规 → 5分钟
+    """
+    sleep_cfg = evo_config.get("sleep_settings", {})
+    now = datetime.now()
+    t_min = now.hour * 60 + now.minute
+
+    if 9 * 60 + 30 <= t_min <= 10 * 60:     # 开盘30分钟
+        base = sleep_cfg.get("opening_interval", 180)
+    elif 14 * 60 + 30 <= t_min <= 15 * 60:  # 尾盘30分钟
+        base = sleep_cfg.get("closing_interval", 180)
+    else:
+        base = sleep_cfg.get("base_interval", 300)
+
+    jitter_range = sleep_cfg.get("jitter_range", [2, 5])
+    return base + random.uniform(*jitter_range)
+
+
 # ==================== 主循环 ====================
 
 def run_daemon():
-    """盘中静默模拟主循环"""
+    """盘中静默模拟主循环 (8-Rule Awakening System)"""
     logger.info("=" * 60)
-    logger.info("🧬 V8.0 Evolution Daemon 启动")
+    logger.info("🧬 V8.0 Evolution Daemon 启动 (8-Rule Awakening v2.0)")
     logger.info(f"⏰ 当前时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     logger.info("=" * 60)
 
     config = load_config()
     evo_config = load_json(DATA_DIR / "evolution_config.json")
-    thresholds = evo_config.get("awakening_thresholds", {})
-    vol_cond = thresholds.get("volume_conditions", {})
-    price_cond = thresholds.get("price_conditions", {})
+
+    # 打印规则摘要
+    rules = evo_config.get("awakening_rules", {})
+    rule_names = [v.get("name", k) for k, v in rules.items() if isinstance(v, dict)]
+    logger.info(f"📜 唤醒规则 ({len(rule_names)} 条): {', '.join(rule_names)}")
 
     # LLM 客户端
     client = create_llm_client(config)
@@ -249,16 +400,17 @@ def run_daemon():
 
     analyzer = StockTrendAnalyzer()
 
-    # 启动反爬抖动 (破坏整点特征)
+    # 启动反爬抖动
     twin_dynamic_sleep("start")
 
     # 加载市场上下文 (A: 昨晚方针)
     market_context = load_json(DATA_DIR / "market_sentiment.json")
+    hot_concepts = market_context.get("concepts", [])
 
-    # 获取监控池并预加载历史数据 (每日只需一次)
+    # 获取监控池并预加载历史数据
     stocks = get_watch_list()
     if not stocks:
-        logger.warning("⚠️ 监控池为空 (无自选股/邮件股)，退出")
+        logger.warning("⚠️ 监控池为空，退出")
         return
 
     logger.info(f"📋 监控池: {len(stocks)} 只 → {stocks}")
@@ -275,7 +427,7 @@ def run_daemon():
         now_str = datetime.now().strftime('%H:%M:%S')
         logger.info(f"--- 轮询 #{cycle} ({now_str}) ---")
 
-        # 刷新全市场实时数据 (每轮一次 API 调用)
+        # 刷新全市场实时数据
         try:
             realtime_df = ak.stock_zh_a_spot_em()
             logger.info(f"实时行情刷新成功 ({len(realtime_df)} 只)")
@@ -302,6 +454,11 @@ def run_daemon():
                 pct_change = float(row['涨跌幅'])
                 name = str(row['名称'])
 
+                # 尝试获取今开 (弱转强判定需要)
+                today_open = 0
+                if '今开' in row.index:
+                    today_open = float(row['今开'])
+
                 # === L2: 直觉层 (Python 量比/乖离计算) ===
                 df_hist = history_cache.get(code)
                 if df_hist is None or len(df_hist) < 5:
@@ -310,36 +467,28 @@ def run_daemon():
                 realtime_data = {
                     'current_price': current_price,
                     'volume': current_vol,
-                    'time': datetime.now().strftime("%H:%M:%S")
+                    'time': datetime.now().strftime("%H:%M:%S"),
+                    'today_open': today_open
                 }
                 metrics = analyzer.calculate_realtime_metrics(df_hist, realtime_data)
+                metrics['today_open'] = today_open  # 传递给唤醒判定
 
-                # 唤醒判定
+                # === L2: 8-Rule 唤醒判定 ===
                 vol_ratio = metrics['vol_ratio']
-                bias = abs(metrics['bias'])
-                is_awakened = False
+                bias = metrics['bias']
 
-                if vol_ratio >= vol_cond.get('min_vol_ratio_attack', 1.8):
-                    is_awakened = True
-                    logger.info(f"🔔 [{code} {name}] 量比放攻: {vol_ratio}")
-                elif vol_ratio <= vol_cond.get('max_vol_ratio_decay', 0.6):
-                    is_awakened = True
-                    logger.info(f"🔔 [{code} {name}] 严重缩量: {vol_ratio}")
-
-                if abs(pct_change) >= abs(price_cond.get('instant_surge_pct', 2.0)):
-                    is_awakened = True
-                    logger.info(f"🔔 [{code} {name}] 价格异动: {pct_change}%")
-
-                if bias >= price_cond.get('bias_limit', 5.0):
-                    is_awakened = True
-                    logger.info(f"🔔 [{code} {name}] 乖离过大: {metrics['bias']}%")
+                is_awakened, triggers = check_awakening(
+                    code, name, vol_ratio, bias, pct_change, metrics,
+                    df_hist, evo_config, market_context, hot_concepts
+                )
 
                 if not is_awakened:
-                    twin_dynamic_sleep("interval")
-                    continue
+                    continue  # 静默跳过，不浪费 LLM
 
                 awakened_this_round += 1
                 total_awakened += 1
+                trigger_str = " + ".join(triggers)
+                logger.info(f"🔔 [{code} {name}] 唤醒! {trigger_str}")
 
                 # === L3/L4: 推理层 (LLM 介入) ===
                 stock_memory_all = load_json(DATA_DIR / "stock_memory.json")
@@ -354,6 +503,7 @@ def run_daemon():
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "code": code,
                     "name": name,
+                    "triggers": triggers,
                     "context_fingerprint": {
                         "sentiment": market_context.get("sentiment", "未知"),
                         "temperature": market_context.get("temperature", "未知")
@@ -362,7 +512,8 @@ def run_daemon():
                         "price": metrics['current_price'],
                         "vol_ratio": metrics['vol_ratio'],
                         "ma_bias": metrics['bias'],
-                        "pct_change": pct_change
+                        "pct_change": pct_change,
+                        "today_open": today_open
                     },
                     "simulated_decision": simulation_result.get("action", "WAIT"),
                     "llm_reason": simulation_result.get("reason", ""),
@@ -382,10 +533,8 @@ def run_daemon():
 
         logger.info(f"✅ 轮询 #{cycle} 完成: {len(stocks)} 只监控, {awakened_this_round} 只唤醒")
 
-        # 大周期休眠 (5分钟 + 随机抖动)
-        sleep_base = evo_config.get("sleep_settings", {}).get("base_interval", 300)
-        jitter_range = evo_config.get("sleep_settings", {}).get("jitter_range", [2, 5])
-        sleep_total = sleep_base + random.uniform(*jitter_range)
+        # 动态轮询间隔 (开盘/尾盘 3min, 常规 5min)
+        sleep_total = get_polling_interval(evo_config)
         logger.info(f"💤 休眠 {sleep_total:.0f} 秒...")
         time.sleep(sleep_total)
 
