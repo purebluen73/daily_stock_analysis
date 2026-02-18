@@ -8,6 +8,7 @@ import json
 import threading
 import requests
 import sys # Added for restart
+import subprocess  # [V8.0] for force_review
 from data_fetcher import get_500day_csv, get_stock_name, get_stock_news, get_market_summary
 from stock_analyzer import StockTrendAnalyzer
 from concept_db import get_concept_tag
@@ -53,7 +54,8 @@ def register_commands():
         {"command": "market", "description": "大盘与情绪"},
         {"command": "status", "description": "运行状态"},
         {"command": "restart", "description": "重启服务 (Admin)"},
-        {"command": "clear", "description": "清空消息队列 (Admin)"}
+        {"command": "clear", "description": "清空消息队列 (Admin)"},
+        {"command": "force_review", "description": "[V8.0] 手动触发进化复盘"}
     ]
     try:
         requests.post(f"{API_BASE}/setMyCommands", json={"commands": cmds}, timeout=10)
@@ -419,6 +421,47 @@ def cmd_status(chat_id):
     send_message(msg, chat_id)
 
 # === 指令路由 ===
+
+# ================= [V8.0] 手动复盘指令 =================
+def cmd_force_review(chat_id):
+    """手动触发 V8.0 盘后自我复盘"""
+    send_message("🚀 *正在启动 V8.0 深度复盘...*\n\nAI 正在回看今日盘中决策并进行归因分析，请稍候 (约1-2分钟)。", chat_id)
+
+    def run_reflection():
+        try:
+            work_dir = "/opt/daily_stock_analysis"
+            result = subprocess.run(
+                [work_dir + "/venv/bin/python3", "self_reflection.py"],
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                timeout=300
+            )
+            if result.returncode == 0:
+                send_message("✅ *复盘完成！V8.0 记忆已更新。*", chat_id)
+                report_path = f"{work_dir}/training_report.md"
+                try:
+                    if os.path.exists(report_path):
+                        with open(report_path, 'r', encoding='utf-8') as f:
+                            report_content = f.read()
+                        if len(report_content) > 3800:
+                            report_content = report_content[:3800] + "\n\n... (报告已截断)"
+                        send_message(f"📄 *进化报告*\n\n{report_content}", chat_id)
+                    else:
+                        send_message("⚠️ 复盘成功，但未找到报告文件。", chat_id)
+                except Exception as e:
+                    send_message(f"⚠️ 报告读取失败: {e}", chat_id)
+            else:
+                error_log = result.stderr[-500:] if result.stderr else "无错误日志"
+                send_message(f"❌ *复盘失败*\n\n```\n{error_log}\n```", chat_id)
+        except subprocess.TimeoutExpired:
+            send_message("❌ *复盘超时* (超过5分钟)", chat_id)
+        except Exception as e:
+            send_message(f"❌ *系统异常*: {str(e)}", chat_id)
+
+    threading.Thread(target=run_reflection, daemon=True).start()
+
+
 def handle_message(update):
     try:
         msg = update.get("message", {})
@@ -441,6 +484,7 @@ def handle_message(update):
         elif cmd == "/watchlist": cmd_watchlist(chat_id)
         elif cmd == "/restart": cmd_restart(chat_id)
         elif cmd == "/clear": cmd_clear(chat_id)
+        elif cmd == "/force_review": cmd_force_review(chat_id)
         elif cmd == "/kill": pass  # 由 emergency_watcher 处理
         else:
             if text.startswith("/"):

@@ -1,0 +1,21 @@
+{
+  "awakening_thresholds": {
+    "description": "L2 直觉层唤醒 LLM 的硬性门槛，低于此标准不进行 L3 推理",
+    "volume_conditions": {
+      "min_vol_ratio_attack": 1.8,
+      "max_vol_ratio_decay": 0.6
+    },
+    "price_conditions": {
+      "instant_surge_pct": 2.0,
+      "instant_drop_pct": -2.0,
+      "bias_limit": 5.0
+    },
+    "special_triggers": {
+      "concept_match_bonus": 0.5
+    }
+  },
+  "sleep_settings": {
+    "base_interval": 300,
+    "jitter_range": [2, 5]
+  }
+}

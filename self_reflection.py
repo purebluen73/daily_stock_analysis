@@ -1,0 +1,430 @@
+"""
+[V8.0] 盘后自我复盘系统 (Self Reflection)
+A-B-C 三元复盘逻辑:
+  A = 昨晚邮件方针 (预判)
+  B = 盘中模拟决策 (实操)
+  C = 收盘实际结果 (上帝视角)
+
+运行方式: crontab 23:00 自动执行 或 /force_review 手动触发
+"""
+import os
+import json
+import re
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import akshare as ak
+
+# === 日志配置 ===
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler('reflection.log', encoding='utf-8'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).parent
+DATA_DIR = BASE_DIR / "data"
+
+
+# ==================== 工具函数 ====================
+
+def load_config():
+    """读取 config.toml"""
+    config = {}
+    config_path = BASE_DIR / "config.toml"
+    if config_path.exists():
+        with open(config_path, encoding='utf-8') as f:
+            for line in f:
+                if "=" in line and not line.strip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    config[k.strip()] = v.strip().replace('"', '').replace("'", "")
+    return config
+
+
+def load_json(filepath):
+    """安全加载 JSON"""
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        if 'simulation' in str(filepath):
+            return []
+        return {}
+
+
+def save_json(filepath, data):
+    """安全保存 JSON"""
+    filepath = Path(filepath)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    with open(filepath, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def create_llm_client(config):
+    """创建 OpenAI 兼容客户端"""
+    try:
+        from openai import OpenAI
+        return OpenAI(
+            api_key=config.get("OPENAI_API_KEY", ""),
+            base_url=config.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        )
+    except Exception as e:
+        logger.error(f"LLM 客户端初始化失败: {e}")
+        return None
+
+
+# ==================== 收盘数据获取 ====================
+
+def get_daily_close_data(codes):
+    """
+    获取今日收盘数据 (C: 实际结果)
+    返回 {code: {close, pct_change, high, low, volume}}
+    """
+    result = {}
+    today = datetime.now().strftime("%Y%m%d")
+    start = (datetime.now() - timedelta(days=5)).strftime("%Y%m%d")
+
+    for code in codes:
+        try:
+            df = ak.stock_zh_a_hist(
+                symbol=code, period="daily",
+                start_date=start, end_date=today, adjust="qfq"
+            )
+            if df is not None and len(df) > 0:
+                latest = df.iloc[-1]
+                result[code] = {
+                    "close": float(latest['收盘']),
+                    "pct_change": float(latest['涨跌幅']),
+                    "high": float(latest['最高']),
+                    "low": float(latest['最低']),
+                    "volume": float(latest['成交量']),
+                    "date": str(latest['日期'])
+                }
+        except Exception as e:
+            logger.warning(f"获取 {code} 收盘数据失败: {e}")
+
+    return result
+
+
+# ==================== LLM 复盘 ====================
+
+def llm_reflect(client, model, sim, result_c):
+    """
+    调用 LLM 进行 A-B-C 三元复盘归因分析
+    返回结构化反思结果
+    """
+    plan_a = sim.get('context_fingerprint', {})
+    action_b = sim.get('simulated_decision', 'WAIT')
+    snapshot = sim.get('snapshot', {})
+
+    prompt = f"""**【V8.0 深度复盘任务】**
+
+**A (预判/邮件方针)**: 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
+**B (盘中模拟决策)**: {action_b} (量比={snapshot.get('vol_ratio', 'N/A')}, 乖离={snapshot.get('ma_bias', 'N/A')}%)
+**C (实际结果)**: 涨跌幅 {result_c.get('pct_change', 'N/A')}%, 收盘 {result_c.get('close', 'N/A')}
+**股票**: {sim.get('name', '')} ({sim.get('code', '')})
+**决策理由**: {sim.get('llm_reason', '')}
+
+**请严格按以下维度分析 (控制变量法)**:
+
+1. **执行一致性 (A vs B)**: 决策 B 是否违背了邮件方针 A？
+   - 例如: 方针说空仓，模拟却追高？
+   
+2. **结果验证 (B vs C)**: 决策 B 如果执行，会盈利还是亏损？
+   - BUY 且涨 = ✅ 正确
+   - BUY 且跌 = ❌ 错误
+   - WAIT 且涨 = ⚠️ 错过机会
+   - WAIT 且跌 = ✅ 正确回避
+
+3. **深度归因 (The Why)**:
+   - 环境 A 判断错了？(大盘突变)
+   - 个股形态陷阱？(缩量诱多/骗炮)
+   - 纯随机波动？
+
+**请严格输出以下 JSON**:
+{{
+    "verdict": "CORRECT / WRONG / MISSED / LUCKY",
+    "consistency": "B 是否遵守 A 的方针 (是/否 + 原因)",
+    "profit_if_acted": "估算盈亏百分比",
+    "root_cause": "归因分析 (环境/形态/随机)",
+    "pattern_update": {{
+        "should_update": true/false,
+        "pattern_key": "环境_形态 组合键 (如 'bullish_vol_breakout')",
+        "is_success": true/false,
+        "description": "模式描述"
+    }},
+    "memory_update": {{
+        "should_update": true/false,
+        "tag": "标签 (如 'trap_prone' / 'independent_alpha')",
+        "note": "记忆备注"
+    }},
+    "lesson": "一句话总结教训 (≤30字)"
+}}"""
+
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=1000
+        )
+        text = resp.choices[0].message.content
+        match = re.search(r'\{.*\}', text, re.DOTALL)
+        if match:
+            return json.loads(match.group())
+    except Exception as e:
+        logger.error(f"LLM 复盘失败 ({sim.get('code', '?')}): {e}")
+
+    return None
+
+
+# ==================== 记忆更新 ====================
+
+def update_pattern_library(reflection, sim):
+    """根据复盘结果更新 pattern_library.json"""
+    pattern_update = reflection.get("pattern_update", {})
+    if not pattern_update.get("should_update"):
+        return
+
+    pattern_key = pattern_update.get("pattern_key", "unknown")
+    is_success = pattern_update.get("is_success", False)
+
+    library = load_json(DATA_DIR / "pattern_library.json")
+
+    if pattern_key not in library:
+        library[pattern_key] = {
+            "description": pattern_update.get("description", ""),
+            "total_calls": 0,
+            "success_calls": 0,
+            "win_rate": 0.0,
+            "last_updated": "",
+            "examples": []
+        }
+
+    entry = library[pattern_key]
+    entry["total_calls"] += 1
+    if is_success:
+        entry["success_calls"] += 1
+    entry["win_rate"] = round(entry["success_calls"] / entry["total_calls"], 3)
+    entry["last_updated"] = datetime.now().strftime("%Y-%m-%d")
+
+    # 保留最近 10 个案例
+    entry["examples"].append({
+        "date": sim.get("timestamp", ""),
+        "code": sim.get("code", ""),
+        "action": sim.get("simulated_decision", ""),
+        "result": reflection.get("verdict", "")
+    })
+    entry["examples"] = entry["examples"][-10:]
+
+    # 自动判定 verdict
+    if entry["total_calls"] >= 5:
+        if entry["win_rate"] < 0.3:
+            entry["verdict"] = "AVOID"
+        elif entry["win_rate"] > 0.7:
+            entry["verdict"] = "TRUST"
+        else:
+            entry["verdict"] = "NEUTRAL"
+
+    save_json(DATA_DIR / "pattern_library.json", library)
+    logger.info(f"📚 Pattern 更新: {pattern_key} (胜率: {entry['win_rate']})")
+
+
+def update_stock_memory(reflection, sim):
+    """根据复盘结果更新 stock_memory.json"""
+    memory_update = reflection.get("memory_update", {})
+    if not memory_update.get("should_update"):
+        return
+
+    code = sim.get("code", "")
+    if not code:
+        return
+
+    memories = load_json(DATA_DIR / "stock_memory.json")
+
+    if code not in memories:
+        memories[code] = {
+            "name": sim.get("name", ""),
+            "tags": [],
+            "personality": {},
+            "trap_history": [],
+            "last_updated": ""
+        }
+
+    entry = memories[code]
+
+    # 添加标签 (去重)
+    tag = memory_update.get("tag", "")
+    if tag and tag not in entry["tags"]:
+        entry["tags"].append(tag)
+
+    # 添加记录
+    note = memory_update.get("note", "")
+    if note:
+        entry["trap_history"].append(f"{datetime.now().strftime('%Y-%m-%d')} {note}")
+        entry["trap_history"] = entry["trap_history"][-20:]  # 保留最近 20 条
+
+    entry["last_updated"] = datetime.now().strftime("%Y-%m-%d")
+
+    save_json(DATA_DIR / "stock_memory.json", memories)
+    logger.info(f"🧠 Memory 更新: {code} ({sim.get('name', '')}) +tag:{tag}")
+
+
+# ==================== 报告生成 ====================
+
+def generate_report(reflections, simulations, daily_data):
+    """生成人类可读的进化报告 training_report.md"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    lines = [
+        f"# 🧬 V8.0 进化复盘报告",
+        f"**日期**: {today}",
+        f"**模拟决策数**: {len(simulations)}",
+        f"**成功复盘数**: {len(reflections)}",
+        "",
+        "---",
+        ""
+    ]
+
+    correct = sum(1 for r in reflections if r.get("verdict") == "CORRECT")
+    wrong = sum(1 for r in reflections if r.get("verdict") == "WRONG")
+    missed = sum(1 for r in reflections if r.get("verdict") == "MISSED")
+
+    lines.append(f"## 📊 总览")
+    lines.append(f"| 指标 | 数值 |")
+    lines.append(f"|------|------|")
+    lines.append(f"| ✅ 判断正确 | {correct} |")
+    lines.append(f"| ❌ 判断错误 | {wrong} |")
+    lines.append(f"| ⚠️ 错过机会 | {missed} |")
+    if reflections:
+        accuracy = round(correct / len(reflections) * 100, 1)
+        lines.append(f"| 📈 准确率 | {accuracy}% |")
+    lines.append("")
+
+    lines.append("## 📝 逐笔复盘")
+    lines.append("")
+
+    for i, (sim, ref) in enumerate(zip(simulations, reflections)):
+        if ref is None:
+            continue
+        code = sim.get("code", "?")
+        name = sim.get("name", "?")
+        verdict_emoji = {
+            "CORRECT": "✅", "WRONG": "❌",
+            "MISSED": "⚠️", "LUCKY": "🍀"
+        }.get(ref.get("verdict", ""), "❓")
+
+        lines.append(f"### {i+1}. {name} ({code}) {verdict_emoji}")
+        lines.append(f"- **盘中决策 (B)**: {sim.get('simulated_decision', 'N/A')}")
+        lines.append(f"- **量比**: {sim.get('snapshot', {}).get('vol_ratio', 'N/A')}")
+        cd = daily_data.get(code, {})
+        lines.append(f"- **收盘涨跌 (C)**: {cd.get('pct_change', 'N/A')}%")
+        lines.append(f"- **判定**: {ref.get('verdict', 'N/A')}")
+        lines.append(f"- **归因**: {ref.get('root_cause', 'N/A')}")
+        lines.append(f"- **教训**: {ref.get('lesson', 'N/A')}")
+        lines.append("")
+
+    lines.append("---")
+    lines.append(f"*V8.0 Evolution Engine | Generated at {datetime.now().strftime('%H:%M:%S')}*")
+
+    report_path = BASE_DIR / "training_report.md"
+    with open(report_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines))
+
+    logger.info(f"📄 报告已生成: {report_path}")
+    return report_path
+
+
+# ==================== 主流程 ====================
+
+def judge_day():
+    """盘后复盘主流程"""
+    logger.info("=" * 60)
+    logger.info("🔍 V8.0 Self-Reflection 启动 (盘后复盘)")
+    logger.info(f"⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info("=" * 60)
+
+    # 1. 加载今日盘中模拟数据 (B)
+    sim_path = DATA_DIR / "intraday_simulation.json"
+    simulations = load_json(sim_path)
+
+    if not simulations:
+        logger.info("📭 今日无盘中模拟数据，无需复盘")
+        # 生成空报告
+        report_path = BASE_DIR / "training_report.md"
+        with open(report_path, 'w', encoding='utf-8') as f:
+            today = datetime.now().strftime("%Y-%m-%d")
+            f.write(f"# 🧬 V8.0 进化复盘报告\n**日期**: {today}\n\n📭 今日无盘中模拟数据。")
+        return
+
+    # 只复盘今日的模拟 (过滤掉历史残留)
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_sims = [s for s in simulations if s.get("timestamp", "").startswith(today_str)]
+
+    if not today_sims:
+        logger.info(f"📭 今日 ({today_str}) 无模拟数据")
+        return
+
+    logger.info(f"📋 今日模拟记录: {len(today_sims)} 条")
+
+    # 2. 获取收盘数据 (C: 上帝视角)
+    unique_codes = list(set(s.get("code", "") for s in today_sims if s.get("code")))
+    logger.info(f"📊 获取 {len(unique_codes)} 只股票收盘数据...")
+    daily_data = get_daily_close_data(unique_codes)
+    logger.info(f"✅ 收盘数据就绪: {len(daily_data)}/{len(unique_codes)}")
+
+    # 3. LLM 逐笔复盘
+    config = load_config()
+    client = create_llm_client(config)
+    model = config.get("OPENAI_MODEL", "gpt-4o-mini")
+
+    if not client:
+        logger.error("❌ 无法初始化 LLM 客户端，退出")
+        return
+
+    reflections = []
+    for sim in today_sims:
+        code = sim.get("code", "")
+        result_c = daily_data.get(code, {})
+
+        if not result_c:
+            logger.warning(f"⚠️ {code} 无收盘数据，跳过")
+            reflections.append(None)
+            continue
+
+        logger.info(f"🔍 复盘: {sim.get('name', '')} ({code})...")
+        reflection = llm_reflect(client, model, sim, result_c)
+
+        if reflection:
+            reflections.append(reflection)
+            logger.info(f"   → 判定: {reflection.get('verdict', '?')} | {reflection.get('lesson', '')}")
+
+            # 4. 执行记忆更新
+            update_pattern_library(reflection, sim)
+            update_stock_memory(reflection, sim)
+        else:
+            reflections.append(None)
+            logger.warning(f"   → 复盘失败")
+
+    # 5. 生成报告
+    valid_reflections = [r for r in reflections if r is not None]
+    generate_report(valid_reflections, today_sims, daily_data)
+
+    # 6. 归档今日模拟数据 (清空 intraday_simulation.json，保留历史到 archive)
+    archive_path = DATA_DIR / f"simulation_archive_{today_str}.json"
+    save_json(archive_path, today_sims)
+    logger.info(f"📦 今日模拟数据已归档: {archive_path}")
+
+    # 从 simulation 中移除今日已复盘的数据
+    remaining = [s for s in simulations if not s.get("timestamp", "").startswith(today_str)]
+    save_json(sim_path, remaining)
+
+    logger.info("✅ V8.0 Self-Reflection 完成")
+
+
+if __name__ == "__main__":
+    judge_day()

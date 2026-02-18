@@ -33,6 +33,28 @@ class FusionStrategy:
     def analyze(self, symbol, name, quant_data, history_csv, news, mail_concepts, market_sentiment="无"):
         current_date = datetime.date.today().strftime("%Y-%m-%d")
 
+        
+        # [V8.0] 读取进化引擎记忆
+        _evo_warning = ""
+        _stock_memory_info = "无前科记录"
+        try:
+            _data_dir = os.path.join(os.path.dirname(__file__), "data")
+            _pl_path = os.path.join(_data_dir, "pattern_library.json")
+            _sm_path = os.path.join(_data_dir, "stock_memory.json")
+            if os.path.exists(_pl_path):
+                with open(_pl_path, encoding='utf-8') as _f:
+                    _patterns = json.load(_f)
+                    for _pk, _pv in _patterns.items():
+                        if isinstance(_pv, dict) and _pv.get("verdict") == "AVOID":
+                            _evo_warning += f"⚠️ 模式[{_pk}]胜率仅{_pv.get('win_rate', 0)*100:.0f}%，建议回避\n"
+            if os.path.exists(_sm_path):
+                with open(_sm_path, encoding='utf-8') as _f:
+                    _memories = json.load(_f)
+                    if _memories.get(symbol):
+                        _stock_memory_info = json.dumps(_memories[symbol], ensure_ascii=False)
+        except Exception:
+            pass
+
         prompt = f"""
         **Role**: 顶级游资操盘手 & 威科夫大师 (A股实战模式)。
         **Target**: 分析 {name} ({symbol})。
@@ -108,6 +130,11 @@ class FusionStrategy:
         4. **熔断机制 (Circuit Breaker)**：给出**认错标准**。
            - 熔断价 = 妖股用MA5，趋势股用MA20或昨日实体底部。
            - 若收盘有效跌破熔断价，说明判断错误，**无条件清仓止损**。
+
+        
+        **【第五层：进化引擎建议 (V8.0 Evolution Signal)】**
+        **🤖 历史复盘警告**: {_evo_warning if _evo_warning else "无历史警告"}
+        **个股前科**: {_stock_memory_info}
 
         **盘口数据 (500-Day)**
         ```csv

@@ -228,3 +228,66 @@ class StockTrendAnalyzer:
         # ==================== [V7.0 增量结束] ====================
         
         return result
+
+    # ==================== [V8.0 新增] 盘中实时指标计算 ====================
+
+    def calculate_realtime_metrics(self, df_history, realtime_data):
+        """
+        [V8.0] 专为盘中静默模拟服务的轻量级计算
+        :param df_history: 历史日线 DataFrame (需含 close, volume 列)
+        :param realtime_data: 实时快照 dict {current_price, volume, time}
+        :return: dict {vol_ratio, bias, current_price, minutes_elapsed}
+        """
+        current_price = realtime_data['current_price']
+        current_vol = realtime_data['volume']
+        current_time_str = realtime_data['time']
+
+        # MA5 成交量 (日均)
+        ma5_vol = df_history['volume'].iloc[-5:].mean()
+        if ma5_vol == 0:
+            ma5_vol = 1
+
+        # 量比 = 当前累计成交量 / (MA5日均量/240分钟 × 已开盘分钟数)
+        minutes_elapsed = self._get_minutes_from_open(current_time_str)
+        if minutes_elapsed < 1:
+            minutes_elapsed = 1
+
+        theoretical_vol = (ma5_vol / 240) * minutes_elapsed
+        vol_ratio = round(current_vol / theoretical_vol, 2) if theoretical_vol > 0 else 1.0
+
+        # 乖离率 = (现价 - MA5) / MA5 × 100
+        ma5_price = df_history['close'].iloc[-5:].mean()
+        bias = round(((current_price - ma5_price) / ma5_price) * 100, 2) if ma5_price > 0 else 0.0
+
+        return {
+            "vol_ratio": vol_ratio,
+            "bias": bias,
+            "current_price": current_price,
+            "minutes_elapsed": minutes_elapsed
+        }
+
+    def _get_minutes_from_open(self, time_str):
+        """
+        辅助: 计算当前距 9:30 已过多少交易分钟
+        处理 11:30-13:00 午休 (不计入交易时间)
+        全天交易 = 240 分钟
+        """
+        try:
+            parts = time_str.split(":")
+            hour, minute = int(parts[0]), int(parts[1])
+            t = hour * 60 + minute
+            open_t = 9 * 60 + 30       # 09:30
+            lunch_start = 11 * 60 + 30  # 11:30
+            lunch_end = 13 * 60         # 13:00
+
+            if t <= open_t:
+                return 0
+            elif t <= lunch_start:
+                return t - open_t          # 上午: 直接减
+            elif t < lunch_end:
+                return lunch_start - open_t  # 午休: 定格120分钟
+            else:
+                return t - open_t - 90     # 下午: 减去90分钟午休
+        except Exception:
+            return 120  # 异常时返回半天
+
