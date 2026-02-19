@@ -44,14 +44,41 @@ class FusionStrategy:
             if os.path.exists(_pl_path):
                 with open(_pl_path, encoding='utf-8') as _f:
                     _patterns = json.load(_f)
-                    for _pk, _pv in _patterns.items():
-                        if isinstance(_pv, dict) and _pv.get("verdict") == "AVOID":
-                            _evo_warning += f"⚠️ 模式[{_pk}]胜率仅{_pv.get('win_rate', 0)*100:.0f}%，建议回避\n"
+                    for _pk, _pv in _patterns.items():  # [V8.0.2]
+                        if not isinstance(_pv, dict):
+                            continue
+                        _wr_val = _pv.get("win_rate")
+                        _tc = _pv.get("total_calls", 0)
+                        if _wr_val is None or _tc < 3:
+                            continue
+                        _wr = _wr_val * 100
+                        _sc = _pv.get("success_calls", 0)
+                        if _wr < 30:
+                            _evo_warning += f"\u26a0\ufe0f \u5386\u53f2\u5f3a\u70c8\u53cd\u5bf9\uff1a\u6a21\u5f0f[{_pk}]\u5171{_tc}\u6b21\uff0c\u6210\u529f{_sc}\u6b21\uff0c\u80dc\u7387{_wr:.0f}%\uff0c\u5efa\u8bae\u5426\u51b3\u9664\u975e\u6709\u6781\u7aef\u72ec\u7acb\u56e0\u7d20\u3002\\n"
+                        elif _wr < 50:
+                            _evo_warning += f"\U0001f4ca \u5386\u53f2\u53c2\u8003\uff1a\u6a21\u5f0f[{_pk}]\u5171{_tc}\u6b21\uff0c\u6210\u529f{_sc}\u6b21\uff0c\u80dc\u7387{_wr:.0f}%\uff0c\u8bf7\u8c28\u614e\u8bc4\u4f30\u3002\\n"
+                        else:
+                            _evo_warning += f"\u2705 \u5386\u53f2\u652f\u6301\uff1a\u6a21\u5f0f[{_pk}]\u5171{_tc}\u6b21\uff0c\u80dc\u7387{_wr:.0f}%\u3002\\n"
             if os.path.exists(_sm_path):
                 with open(_sm_path, encoding='utf-8') as _f:
                     _memories = json.load(_f)
-                    if _memories.get(symbol):
-                        _stock_memory_info = json.dumps(_memories[symbol], ensure_ascii=False)
+                    if _memories.get(symbol):  # [V8.0.2]
+                        _mem = _memories[symbol]
+                        _stock_memory_info = json.dumps(
+                            {k: v for k, v in _mem.items() if k != "last_calls"},
+                            ensure_ascii=False
+                        )
+                        if _mem.get("last_calls"):
+                            _lc_parts = []
+                            for _c in _mem["last_calls"][-3:]:
+                                _vi = "OK" if _c.get("verdict") == "RIGHT" else "MISS"
+                                _lc_parts.append(
+                                    f"  - {_c.get('date','?')}: "
+                                    f"{_c.get('action','?')}/"
+                                    f"{_c.get('confidence','?')}% "
+                                    f"=> {_c.get('actual_next_day_pct',0):+.1f}% [{_vi}]"
+                                )
+                            _stock_memory_info += "\n\U0001f4cb \u8fd1\u671f\u5224\u65ad:\n" + "\n".join(_lc_parts)
         except Exception:
             pass
 

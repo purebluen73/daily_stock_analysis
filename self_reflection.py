@@ -235,7 +235,6 @@ def update_pattern_library(reflection, sim):
     logger.info(f"📚 Pattern 更新: {pattern_key} (胜率: {entry['win_rate']})")
 
 
-def update_stock_memory(reflection, sim):
     """根据复盘结果更新 stock_memory.json"""
     memory_update = reflection.get("memory_update", {})
     if not memory_update.get("should_update"):
@@ -271,8 +270,27 @@ def update_stock_memory(reflection, sim):
 
     entry["last_updated"] = datetime.now().strftime("%Y-%m-%d")
 
+    # [V8.0.2] last_calls FIFO
+    _daily_c = reflection.get("_daily_data", {})
+    _act = sim.get("simulated_decision", "WAIT")
+    _pct = round(float(_daily_c.get("pct_change", 0)), 2) if _daily_c else 0
+    _right = (
+        (_act in ("BUY", "HOLD") and _pct > 0) or
+        (_act in ("WAIT", "SELL") and _pct <= 0)
+    ) if _daily_c else False
+    new_call = {
+        "date": datetime.now().strftime("%Y-%m-%d"),
+        "action": _act,
+        "confidence": sim.get("confidence", 0),
+        "actual_next_day_pct": _pct,
+        "verdict": "RIGHT" if _right else "WRONG",
+        "miss_reason": reflection.get("lesson", "")
+    }
+    entry.setdefault("last_calls", [])
+    entry["last_calls"] = entry["last_calls"][-4:] + [new_call]
+
     save_json(DATA_DIR / "stock_memory.json", memories)
-    logger.info(f"🧠 Memory 更新: {code} ({sim.get('name', '')}) +tag:{tag}")
+    logger.info(f"\U0001f9e0 Memory \u66f4\u65b0: {code} ({sim.get('name', '')}) +tag:{tag} +call:{new_call['verdict']}")
 
 
 # ==================== 报告生成 ====================
@@ -329,7 +347,33 @@ def generate_report(reflections, simulations, daily_data):
         lines.append("")
 
     lines.append("---")
-    lines.append(f"*V8.0 Evolution Engine | Generated at {datetime.now().strftime('%H:%M:%S')}*")
+    # [V8.0.2] calibration stats
+    lines.append('')
+    lines.append("## \U0001f4ca \u7cfb\u7edf\u6821\u51c6\u7edf\u8ba1 (\u6700\u8fd1 60 \u4e2a\u4ea4\u6613\u65e5)")
+    try:
+        _all_s = load_json(DATA_DIR / "intraday_simulation.json") + simulations
+        _cal_d = sorted(set(s.get("timestamp","")[:10] for s in _all_s if s.get("timestamp")))
+        _cal_r = set(_cal_d[-60:])
+        _cal_s = [s for s in _all_s if s.get("timestamp","")[:10] in _cal_r]
+        if _cal_s:
+            _acts = [s.get("simulated_decision","WAIT") for s in _cal_s]
+            _dist = {a: _acts.count(a) for a in ["BUY","HOLD","WAIT","SELL"]}
+            _avg_c = sum(s.get("confidence",0) for s in _cal_s) / len(_cal_s)
+            lines.append(f'- \u603b\u6b21\u6570\uff1a{len(_cal_s)}')
+            lines.append(f'- BUY/HOLD/WAIT/SELL\uff1a{_dist.get("BUY",0)}/{_dist.get("HOLD",0)}/{_dist.get("WAIT",0)}/{_dist.get("SELL",0)}')
+            lines.append(f'- \u5e73\u5747\u7f6e\u4fe1\u5ea6\uff1a{_avg_c:.1f}%')
+            _vr = [r for r in reflections if r]
+            if _vr:
+                _cor = sum(1 for r in _vr if r.get("verdict")=="CORRECT")
+                lines.append(f'- \u672c\u6279\u51c6\u786e\u7387\uff1a{_cor}/{len(_vr)}')
+            save_json(DATA_DIR / "llm_calibration.json", {"window": 60, "stats": {"total": len(_cal_s), "dist": _dist, "avg_conf": round(_avg_c,1)}, "updated": datetime.now().strftime("%Y-%m-%d")})
+        else:
+            lines.append('\u6682\u65e0\u6570\u636e')
+    except Exception as _e:
+        lines.append(f'\u7edf\u8ba1\u5931\u8d25: {_e}')
+    lines.append('')
+    lines.append('---')
+    lines.append(f'*V8.0.2 Evolution Engine | Generated at {datetime.now().strftime("%H:%M:%S")}*')
 
     report_path = BASE_DIR / "training_report.md"
     with open(report_path, 'w', encoding='utf-8') as f:
@@ -361,15 +405,18 @@ def judge_day():
             f.write(f"# 🧬 V8.0 进化复盘报告\n**日期**: {today}\n\n📭 今日无盘中模拟数据。")
         return
 
-    # 只复盘今日的模拟 (过滤掉历史残留)
+    # [V8.0.2] 回溯最近 5 个交易日
     today_str = datetime.now().strftime("%Y-%m-%d")
-    today_sims = [s for s in simulations if s.get("timestamp", "").startswith(today_str)]
+    all_sim_dates = sorted(set(s.get("timestamp", "")[:10] for s in simulations if s.get("timestamp")))
+    recent_dates = set(all_sim_dates[-5:]) if all_sim_dates else set()
+    today_sims = [s for s in simulations if s.get("timestamp", "")[:10] in recent_dates]
 
     if not today_sims:
-        logger.info(f"📭 今日 ({today_str}) 无模拟数据")
+        logger.info(f"\U0001f4ed \u6700\u8fd1 5 \u4e2a\u4ea4\u6613\u65e5\u65e0\u6a21\u62df\u6570\u636e")
         return
 
-    logger.info(f"📋 今日模拟记录: {len(today_sims)} 条")
+    logger.info(f"\U0001f4cb \u56de\u6eaf {len(recent_dates)} \u5929\uff0c\u5171 {len(today_sims)} \u6761\u8bb0\u5f55")
+
 
     # 2. 获取收盘数据 (C: 上帝视角)
     unique_codes = list(set(s.get("code", "") for s in today_sims if s.get("code")))
@@ -405,6 +452,7 @@ def judge_day():
 
             # 4. 执行记忆更新
             update_pattern_library(reflection, sim)
+            reflection["_daily_data"] = result_c  # [V8.0.2]
             update_stock_memory(reflection, sim)
         else:
             reflections.append(None)
@@ -419,8 +467,8 @@ def judge_day():
     save_json(archive_path, today_sims)
     logger.info(f"📦 今日模拟数据已归档: {archive_path}")
 
-    # 从 simulation 中移除今日已复盘的数据
-    remaining = [s for s in simulations if not s.get("timestamp", "").startswith(today_str)]
+    # [V8.0.2] 移除已复盘数据
+    remaining = [s for s in simulations if s.get("timestamp", "")[:10] not in recent_dates]
     save_json(sim_path, remaining)
 
     logger.info("✅ V8.0 Self-Reflection 完成")
