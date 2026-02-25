@@ -84,29 +84,76 @@ def get_daily_close_data(codes):
     """
     获取今日收盘数据 (C: 实际结果)
     返回 {code: {close, pct_change, high, low, volume}}
+    包含重试机制与新浪源兜底 (防止单源挂掉导致复盘失败)
     """
+    import time
+    import random
+    from utils.anti_spider import twin_dynamic_sleep
+    
     result = {}
     today = datetime.now().strftime("%Y%m%d")
     start = (datetime.now() - timedelta(days=5)).strftime("%Y%m%d")
 
     for code in codes:
         try:
-            df = ak.stock_zh_a_hist(
-                symbol=code, period="daily",
-                start_date=start, end_date=today, adjust="qfq"
-            )
+            df = None
+            # [策略1] 东方财富源
+            for i in range(3):
+                try:
+                    df = ak.stock_zh_a_hist(
+                        symbol=code, period="daily",
+                        start_date=start, end_date=today, adjust="qfq"
+                    )
+                    break
+                except Exception as e1:
+                    time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
+                    if i == 2:
+                        logger.warning(f"获取 {code} 东方财富源收盘数据失败: {e1} -> 尝试新浪源")
+
+            # [策略2] 新浪备用源
+            if df is None or df.empty:
+                try:
+                    sina_prefix = 'sh' if code.startswith('6') else 'sz'
+                    sina_symbol = f'{sina_prefix}{code}'
+                    for i in range(3):
+                        try:
+                            df = ak.stock_zh_a_daily(symbol=sina_symbol, adjust="qfq")
+                            break
+                        except Exception as e2:
+                            time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
+                            if i == 2:
+                                logger.warning(f"获取 {code} 新浪源也失败: {e2}")
+                except Exception as e:
+                    pass
+
             if df is not None and len(df) > 0:
-                latest = df.iloc[-1]
-                result[code] = {
-                    "close": float(latest['收盘']),
-                    "pct_change": float(latest['涨跌幅']),
-                    "high": float(latest['最高']),
-                    "low": float(latest['最低']),
-                    "volume": float(latest['成交量']),
-                    "date": str(latest['日期'])
+                # 统一列名应对新浪源
+                col_map = {
+                    '日期': 'date', '开盘': 'open', '收盘': 'close',
+                    '最高': 'high', '最低': 'low', '成交量': 'volume',
+                    '涨跌幅': 'pct_chg', '换手率': 'turnover'
                 }
+                df = df.rename(columns=col_map)
+                
+                # Sina 返回可能没有 pct_chg 列，手工计算最后两天的涨幅即可
+                if 'pct_chg' not in df.columns and 'close' in df.columns and len(df) >= 2:
+                    df['pct_chg'] = df['close'].pct_change() * 100
+
+                # 确保最后一行数据包含关键指标
+                if 'close' in df.columns and 'high' in df.columns and 'low' in df.columns and 'volume' in df.columns:
+                    latest = df.iloc[-1]
+                    result[code] = {
+                        "close": float(latest['close']),
+                        "pct_change": float(latest['pct_chg']) if 'pct_chg' in latest and pd.notna(latest['pct_chg']) else 0.0,
+                        "high": float(latest['high']),
+                        "low": float(latest['low']),
+                        "volume": float(latest['volume']),
+                        "date": str(latest['date']) if 'date' in latest else today
+                    }
+                    logger.debug(f"成功获取 {code} 收盘数据")
+            twin_dynamic_sleep("interval")
         except Exception as e:
-            logger.warning(f"获取 {code} 收盘数据失败: {e}")
+            logger.warning(f"获取 {code} 收盘全流程异常: {e}")
 
     return result
 

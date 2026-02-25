@@ -131,6 +131,7 @@ def get_watch_list():
 def fetch_history_batch(codes):
     """
     批量获取历史日线数据 (每只60天)
+    包含重试与新浪备用源兜底，防止单个源失效导致系统挂起。
     返回 {code: DataFrame} 字典。一天只需调用一次。
     列名统一为: date, open, close, high, low, volume
     """
@@ -140,23 +141,62 @@ def fetch_history_batch(codes):
 
     for code in codes:
         try:
-            df = ak.stock_zh_a_hist(
-                symbol=code, period="daily",
-                start_date=start_date, end_date=end_date, adjust="qfq"
-            )
+            df = None
+            # [策略1] 主源: 东方财富
+            for i in range(3):
+                try:
+                    df = ak.stock_zh_a_hist(
+                        symbol=code, period="daily",
+                        start_date=start_date, end_date=end_date, adjust="qfq"
+                    )
+                    break # 成功则跳出
+                except Exception as e1:
+                    time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
+                    if i == 2:
+                        logger.warning(f"东方财富源失败 ({code}): {e1} -> 尝试切换新浪源")
+
+            # [策略2] 备用源: 新浪财经
+            if df is None or df.empty:
+                try:
+                    sina_prefix = 'sh' if code.startswith('6') else 'sz'
+                    sina_symbol = f'{sina_prefix}{code}'
+                    for i in range(3):
+                        try:
+                            df = ak.stock_zh_a_daily(symbol=sina_symbol, adjust="qfq")
+                            break
+                        except Exception as e2:
+                            time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
+                            if i == 2:
+                                logger.warning(f"新浪源也失败 ({code}): {e2}")
+                except Exception as e:
+                    pass
+
+            # [数据清洗与对齐]
             if df is not None and len(df) >= 5:
-                # 统一列名 (akshare 返回中文列名)
+                # 统一列名 (兼顾 akshare 不同源的返回列名)
                 col_map = {
                     '日期': 'date', '开盘': 'open', '收盘': 'close',
                     '最高': 'high', '最低': 'low', '成交量': 'volume',
                     '涨跌幅': 'pct_chg', '换手率': 'turnover'
                 }
                 df = df.rename(columns=col_map)
-                history_cache[code] = df
-                logger.debug(f"历史数据: {code} ({len(df)} 天)")
+
+                # Sina 源可能缺 pct_chg，计算补全
+                if 'pct_chg' not in df.columns and 'close' in df.columns:
+                    df['pct_chg'] = df['close'].pct_change() * 100
+
+                # 确保必需字段均存在
+                required_cols = ['date', 'open', 'high', 'low', 'close', 'volume', 'pct_chg']
+                if all(col in df.columns for col in required_cols):
+                    df = df.sort_values('date')
+                    history_cache[code] = df
+                    logger.debug(f"历史数据: {code} ({len(df)} 天)")
+                else:
+                    logger.warning(f"数据列不全丢弃 ({code})")
+
             twin_dynamic_sleep("interval")  # 反爬间隔
         except Exception as e:
-            logger.warning(f"获取 {code} 历史数据失败: {e}")
+            logger.warning(f"获取 {code} 历史数据失败: {e}", exc_info=True)
 
     return history_cache
 
