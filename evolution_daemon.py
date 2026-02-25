@@ -462,7 +462,20 @@ def run_daemon():
     cycle = 0
     total_awakened = 0
 
-    while is_trading_time():
+    while True:
+        now = datetime.now()
+        t = now.hour * 60 + now.minute
+        
+        if t > 15 * 60:
+            logger.info("🛑 15:00 已过，今日盘中模拟结束")
+            break
+            
+        if not is_trading_time():
+            if cycle == 0:
+                logger.info("⏳ 未到开盘时间，等待中...")
+            time.sleep(60)
+            continue
+            
         cycle += 1
         now_str = datetime.now().strftime('%H:%M:%S')
         logger.info(f"--- 轮询 #{cycle} ({now_str}) ---")
