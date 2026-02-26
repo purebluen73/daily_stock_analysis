@@ -31,7 +31,12 @@ class FusionStrategy:
         return None
 
     def analyze(self, symbol, name, quant_data, history_csv, news, mail_concepts, market_sentiment="无"):
-        current_date = datetime.date.today().strftime("%Y-%m-%d")
+        try:
+            # 兼容带有头行或者单纯数据的 CSV (寻找倒数第一个有内容的行，以逗号分割取第一列的前 10 位)
+            lines = [line for line in history_csv.strip().split('\n') if line.strip()]
+            current_date = lines[-1].split(',')[0][:10]
+        except Exception as e:
+            current_date = datetime.date.today().strftime("%Y-%m-%d")
 
         
         # [V8.0] 读取进化引擎记忆
@@ -139,24 +144,24 @@ class FusionStrategy:
             3. **结果**: 今日缩量新高 (vol < MA5*90%)
             -> **结论**: 满足则为**主力锁仓**，严禁判为背离！
 
-        **【第四层：实战推演 (Scenario Wargaming) - 预见性升级版】**
-        **严禁"废话文学"！** 不准写"若高开则A，若低开则B"的平铺式剧本。你必须**敢于表态、分清主次**。
+        **【第四层：实战推演 (Scenario Wargaming) - 预判下一个交易日】**
+        **严禁"废话文学"！** 不准写"若高开则A，若低开则B"的平铺式剧本。必须**敢于表态、分清主次**。
         
         请按以下结构输出（必须引用具体点位 支撑{quant_data['support_levels']} / 压力{quant_data['resistance_levels']}）：
         
-        1. **主力画像 (Profiling)**：用主力意图解释数据，不要只报数字。
-           - 缩量是"主力惜售"还是"买盘枯竭"？上影线是"仙人指路"还是"避雷针"？
+        1. **主力画像 (Profiling)**：用主力意图解释【今日】盘面数据，不要只报数字。
+           - 例如：缩量是"主力惜售"还是"买盘枯竭"？上影线是"仙人指路"还是"避雷针"？
         
-        2. **主剧本 (Primary, 概率X%)**：基于当前筹码结构，预判明日**最可能的走势**是什么？策略是什么？
+        2. **主剧本 (Primary, 概率X%)**：基于【今日】的筹码结构，预判【明日】**最可能的走势**是什么？对应策略是什么？
         
-        3. **副剧本 (Secondary, 概率Y%)**：如果主剧本不成立，会是什么情况？如何应对？
-           - **弱转强逻辑**：若昨日涨停今日低开（-3%以内），观察9:40前能否放量站回**翻红价(昨日收盘)**，翻红即为黄金买点。
-           - **炸板反包**：若昨日摸板未封(炸板)，今日竟然高开，确认为反包信号，竞价即买点。
-           - **核按钮警告**：若开盘直接大幅低开(-5%以下)且无法回抽，视为量化杀猪，直接抢跑。
+        3. **副剧本 (Secondary, 概率Y%)**：如果主剧本不成立，【明日】会是什么情况？如何应对？
+           - **弱转强逻辑**：若【今日】涨停，且【明日】低开（-3%以内），观察9:40前能否放量站回**今日收盘价({quant_data['current_price']})**，站稳即为弱转强买点。
+           - **炸板反包**：若【今日】摸板未封(炸板)，且【明日】竞价高开，可确认为反包信号。
+           - **核按钮警告**：若【明日】直接大幅低开(-5%以下)且无法回抽，视为量化杀猪，直接抢跑。
         
         4. **熔断机制 (Circuit Breaker)**：给出**认错标准**。
-           - 熔断价 = 妖股用MA5，趋势股用MA20或昨日实体底部。
-           - 若收盘有效跌破熔断价，说明判断错误，**无条件清仓止损**。
+           - 熔断价 = 妖股看MA5，趋势股看MA20。系统定出的明日防守底线为：**{quant_data.get('semantic_tags', {}).get('stop_loss_price', 'N/A')}**。
+           - 若【明日】收盘有效跌破此价位，说明判断错误，**无条件清仓止损**。
 
         
         **【第五层：进化引擎建议 (V8.0 Evolution Signal)】**
@@ -182,7 +187,7 @@ class FusionStrategy:
             "support_resistance_analysis": "支撑压力分析...",
             "scenarios": {{
                 "primary": "主剧本(概率X%): 预判+策略",
-                "secondary": "副剧本(概率Y%): 含弱转强翻红价{quant_data.get('semantic_tags', {}).get('turn_red_price', 'N/A')}判断",
+                "secondary": "副剧本(概率Y%): 含弱转强(以今日收盘价{quant_data['current_price']}为分水岭)判断",
                 "circuit_breaker": "熔断条件: 跌破{quant_data.get('semantic_tags', {}).get('stop_loss_price', 'N/A')}则止损"
             }}
         }}
