@@ -22,7 +22,28 @@ import akshare as ak
 import pandas as pd
 
 from stock_analyzer import StockTrendAnalyzer
+import requests
 from utils.anti_spider import twin_dynamic_sleep, get_random_headers
+
+# === [Anti-Ban] Global User-Agent Monkeypatch ===
+def get_random_ua():
+    user_agents = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0", 
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15"
+    ]
+    return random.choice(user_agents)
+
+_original_request = requests.Session.request
+
+def patched_request(self, method, url, *args, **kwargs):
+    kwargs.setdefault('headers', {})
+    if 'User-Agent' not in kwargs['headers'] or 'python' in kwargs['headers']['User-Agent']:
+        kwargs['headers']['User-Agent'] = get_random_ua()
+    return _original_request(self, method, url, *args, **kwargs)
+
+requests.Session.request = patched_request
 
 # === 日志配置 ===
 logging.basicConfig(
@@ -481,11 +502,43 @@ def run_daemon():
         logger.info(f"--- 轮询 #{cycle} ({now_str}) ---")
 
         # 刷新全市场实时数据
-        try:
-            realtime_df = ak.stock_zh_a_spot_em()
-            logger.info(f"实时行情刷新成功 ({len(realtime_df)} 只)")
-        except Exception as e:
-            logger.error(f"实时行情获取失败: {e}")
+        realtime_df = None
+        for i in range(3):
+            try:
+                realtime_df = ak.stock_zh_a_spot_em()
+                logger.info(f"实时行情(东方财富源)刷新成功 ({len(realtime_df)} 只)")
+                break
+            except Exception as e:
+                time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
+                if i == 2:
+                    logger.warning(f"实时行情(东方财富源)获取失败: {e} -> 尝试切换新浪源")
+        
+        # 降级兜底：新浪源
+        if realtime_df is None or realtime_df.empty:
+            for i in range(3):
+                try:
+                    realtime_df = ak.stock_zh_a_spot()
+                    logger.info(f"实时行情(新浪源)刷新成功 ({len(realtime_df)} 只)")
+                    # 统一列名以适配后续逻辑
+                    if not realtime_df.empty:
+                        col_map = {
+                            'symbol': '代码', 'name': '名称', 'trade': '最新价',
+                            'pricechange': '涨跌额', 'changepercent': '涨跌幅',
+                            'buy': '买入', 'sell': '卖出', 'settlement': '昨收',
+                            'open': '今开', 'high': '最高', 'low': '最低',
+                            'volume': '成交量', 'amount': '成交额'
+                        }
+                        realtime_df = realtime_df.rename(columns=col_map)
+                        # 新浪的 symbol 是带前缀的，去除前缀以匹配 V7.0 逻辑
+                        realtime_df['代码'] = realtime_df['代码'].str.replace(r'^[a-zA-Z]+', '', regex=True)
+                    break
+                except Exception as e2:
+                    time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
+                    if i == 2:
+                        logger.error(f"实时行情(新浪源)获取失败: {e2}")
+
+        if realtime_df is None or realtime_df.empty:
+            logger.error("❌ 实时行情双源均获取失败，跳过本轮轮询")
             time.sleep(60)
             continue
 

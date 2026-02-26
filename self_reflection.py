@@ -518,6 +518,27 @@ def judge_day():
     remaining = [s for s in simulations if s.get("timestamp", "")[:10] not in recent_dates]
     save_json(sim_path, remaining)
 
+    # 7. 将复盘报告推送到 Telegram
+    bot_token = config.get("TG_BOT_TOKEN")
+    chat_id = config.get("TG_CHAT_ID")
+    if bot_token and chat_id and report_path.exists():
+        try:
+            url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
+            with open(report_path, "rb") as f:
+                import requests
+                response = requests.post(
+                    url, 
+                    data={"chat_id": chat_id, "caption": f"🧬 V8.0 盘后进化复盘完成 ({today_str})"}, 
+                    files={"document": f}, 
+                    timeout=30
+                )
+            if response.status_code == 200:
+                logger.info("✅ 报告已成功推送到 Telegram Bot")
+            else:
+                logger.error(f"❌ 推送报告到 Telegram 失败: HTTP {response.status_code} - {response.text}")
+        except Exception as e:
+            logger.error(f"❌ 推送报告遇到异常: {e}")
+
     logger.info("✅ V8.0 Self-Reflection 完成")
 
 
