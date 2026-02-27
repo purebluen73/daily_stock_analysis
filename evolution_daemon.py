@@ -227,8 +227,8 @@ def create_llm_client(config):
     try:
         from openai import OpenAI
         return OpenAI(
-            api_key=config.get("OPENAI_API_KEY", ""),
-            base_url=config.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+            api_key=config.get("LLM_API_KEY", ""),
+            base_url=config.get("LLM_BASE_URL", "https://api.openai.com/v1")
         )
     except Exception as e:
         logger.error(f"LLM 客户端初始化失败: {e}")
@@ -454,7 +454,7 @@ def run_daemon():
 
     # LLM 客户端
     client = create_llm_client(config)
-    model = config.get("OPENAI_MODEL", "gpt-4o-mini")
+    model = config.get("LLM_MODEL", "gpt-4o-mini")
     if not client:
         logger.error("❌ 无法初始化 LLM 客户端，退出")
         return
