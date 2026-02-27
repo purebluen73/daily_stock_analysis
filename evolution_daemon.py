@@ -479,6 +479,10 @@ def run_daemon():
     history_cache = fetch_history_batch(stocks)
     logger.info(f"✅ 历史数据就绪: {len(history_cache)}/{len(stocks)} 只成功")
 
+    # [V8.0.4 Patch 新增] 唤醒冷却记忆库
+    # 格式: { "002028": {"📈倍量攻击": "09:35:00", "🚀急拉": "10:05:00"} }
+    daily_awaken_memory = {}
+
     # 主轮询循环
     cycle = 0
     total_awakened = 0
@@ -590,6 +594,31 @@ def run_daemon():
 
                 if not is_awakened:
                     continue  # 静默跳过，不浪费 LLM
+
+                # === [V8.0.4 Patch 新增] 唤醒冷却过滤 (1小时/规则/股) ===
+                final_triggers = []
+                now_str = datetime.now().strftime("%H:%M:%S")
+                stock_mem = daily_awaken_memory.setdefault(code, {})
+                
+                for t in triggers:
+                    # 提取纯规则名，如 "📈倍量攻击(量比8.12)" -> "📈倍量攻击"
+                    rule_name = re.sub(r'\(.*?\)', '', t).strip()
+                    
+                    last_time = stock_mem.get(rule_name)
+                    if last_time:
+                        last_t_obj = datetime.strptime(last_time, "%H:%M:%S")
+                        curr_t_obj = datetime.strptime(now_str, "%H:%M:%S")
+                        if (curr_t_obj - last_t_obj).total_seconds() < 3600:  # 1小时冷却
+                            continue 
+                            
+                    stock_mem[rule_name] = now_str
+                    final_triggers.append(t)
+                
+                if not final_triggers:
+                    continue # 所有触发都在冷却期内，跳过
+                    
+                triggers = final_triggers
+                # =======================================================
 
                 awakened_this_round += 1
                 total_awakened += 1
