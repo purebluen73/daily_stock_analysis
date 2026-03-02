@@ -17,6 +17,7 @@ import re
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
+from collections import defaultdict
 
 import akshare as ak
 import pandas as pd
@@ -51,7 +52,6 @@ logging.basicConfig(
     format='%(asctime)s [%(levelname)s] %(message)s',
     handlers=[
         logging.FileHandler('evolution.log', encoding='utf-8'),
-        logging.StreamHandler()
     ]
 )
 logger = logging.getLogger(__name__)
@@ -237,10 +237,26 @@ def create_llm_client(config):
 
 # ==================== L3/L4: LLM 盘中推理 ====================
 
-def llm_intraday_think(client, model, context, metrics, memory, code, name):
+def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None):
     """
     L3/L4 推理层: 给出 BUY/WAIT/SELL 模拟决策
     """
+    trajectory_ctx = "(首次观察)"
+    if today_history:
+        parts = []
+        for h in today_history[-3:]:
+            snap = h.get("snapshot", {})
+            parts.append(
+                "  - %s: %s(%s%%) 量比=%.1f 乖离=%.1f%% 理由:%s" % (
+                    h.get("timestamp", "")[11:16],
+                    h.get("simulated_decision", "?"),
+                    h.get("confidence", 0),
+                    snap.get("vol_ratio", 0),
+                    snap.get("ma_bias", 0),
+                    (h.get("llm_reason", "") or "")[:30]
+                )
+            )
+        trajectory_ctx = "\n".join(parts)
     prompt = f"""**【盘中静默模拟 - V8.0 进化系统】**
 你是 A 股量化系统的盘中观察者。基于以下数据，给出模拟交易决策。
 
@@ -254,9 +270,13 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name):
 - 乖离率: {metrics['bias']}% (偏离5日线)
 - 已开盘分钟: {metrics['minutes_elapsed']}
 
+**你今天对该股的历史判断**:
+{trajectory_ctx}
+
 **个股历史记忆**:
 {json.dumps(memory, ensure_ascii=False, indent=2) if memory else '无历史前科'}
 
+请基于当前数据和你之前的判断轨迹，决定是维持还是修正你的判断。
 **请严格输出以下 JSON (不要加其他文字)**:
 {{
     "action": "BUY / WAIT / SELL",
@@ -324,7 +344,6 @@ def check_awakening(code, name, vol_ratio, bias, pct_change, metrics,
             limit_up_count = (recent_6['pct_chg'] >= 9.5).sum()
             if limit_up_count >= 4:
                 triggers.append(f"👹妖股({limit_up_count}天涨停)")
-                return True, triggers
 
     # --- 动态阈值 ---
     r1 = rules.get("rule_1_volume_attack", {})
@@ -483,6 +502,9 @@ def run_daemon():
     # 格式: { "002028": {"📈倍量攻击": "09:35:00", "🚀急拉": "10:05:00"} }
     daily_awaken_memory = {}
 
+    # [V8.1] 日内决策缓存 (供 LLM 轨迹上下文)
+    today_sim_cache = defaultdict(list)
+
     # 主轮询循环
     cycle = 0
     total_awakened = 0
@@ -583,6 +605,13 @@ def run_daemon():
                 metrics = analyzer.calculate_realtime_metrics(df_hist, realtime_data)
                 metrics['today_open'] = today_open  # 传递给唤醒判定
 
+                # [V8.1] 量比数据质量守护
+                if metrics['minutes_elapsed'] < 5:
+                    metrics['vol_ratio'] = 1.0
+                    metrics['vol_ratio_reliable'] = False
+                else:
+                    metrics['vol_ratio_reliable'] = True
+
                 # === L2: 8-Rule 唤醒判定 ===
                 vol_ratio = metrics['vol_ratio']
                 bias = metrics['bias']
@@ -630,7 +659,8 @@ def run_daemon():
                 memory = stock_memory_all.get(code, {})
 
                 simulation_result = llm_intraday_think(
-                    client, model, market_context, metrics, memory, code, name
+                    client, model, market_context, metrics, memory, code, name,
+                    today_history=today_sim_cache.get(code, [])
                 )
 
                 # === L5: 元认知落盘 (Snapshot) ===
@@ -646,6 +676,8 @@ def run_daemon():
                     "snapshot": {
                         "price": metrics['current_price'],
                         "vol_ratio": metrics['vol_ratio'],
+                        "vol_ratio_raw": metrics.get("vol_ratio_raw", metrics["vol_ratio"]),
+                        "vol_ratio_reliable": metrics.get("vol_ratio_reliable", True),
                         "ma_bias": metrics['bias'],
                         "pct_change": pct_change,
                         "today_open": today_open
@@ -655,6 +687,7 @@ def run_daemon():
                     "confidence": simulation_result.get("confidence", 0)
                 }
                 append_to_json(DATA_DIR / "intraday_simulation.json", record)
+                today_sim_cache[code].append(record)
                 logger.info(
                     f"📝 [{code} {name}] 决策={simulation_result['action']} "
                     f"| 量比={vol_ratio} | {simulation_result['reason']}"

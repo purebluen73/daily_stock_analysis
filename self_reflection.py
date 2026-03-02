@@ -23,7 +23,6 @@ logging.basicConfig(
     format='%(asctime)s [%(levelname)s] %(message)s',
     handlers=[
         logging.FileHandler('reflection.log', encoding='utf-8'),
-        logging.StreamHandler()
     ]
 )
 logger = logging.getLogger(__name__)
@@ -231,6 +230,99 @@ def llm_reflect(client, model, sim, result_c):
     return None
 
 
+def llm_reflect_trajectory(client, model, sims, result_c):
+    """
+    轨迹级复盘：一只股票的全天决策故事
+    替代逐条 llm_reflect，提供更深层的行为归因
+    """
+    code = sims[0].get("code", "")
+    name = sims[0].get("name", "")
+    plan_a = sims[0].get("context_fingerprint", {})
+
+    trajectory_lines = []
+    for s in sims:
+        snap = s.get("snapshot", {})
+        triggers_str = "+".join(s.get("triggers", []))[:40]
+        trajectory_lines.append(
+            "  %s | %s | %s(%s%%) | 量比=%.1f 乖离=%.1f%% | %s" % (
+                s.get("timestamp", "")[11:16],
+                triggers_str,
+                s.get("simulated_decision", "?"),
+                s.get("confidence", 0),
+                snap.get("vol_ratio", 0),
+                snap.get("ma_bias", 0),
+                (s.get("llm_reason", "") or "")[:30]
+            ))
+
+    actions = [s.get("simulated_decision", "WAIT") for s in sims]
+    buy_count = actions.count("BUY")
+    wait_count = actions.count("WAIT")
+    pct = result_c.get("pct_change", "N/A")
+
+    prompt = f"""**【V8.0 轨迹复盘】**
+
+**A (邮件方针)**: 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
+**股票**: {name} ({code})
+**收盘结果(C)**: 涨跌幅 {pct}%, 收盘 {result_c.get('close', 'N/A')}
+
+**全天决策轨迹(B)** ({len(sims)}次观察, BUY={buy_count} WAIT={wait_count}):
+{chr(10).join(trajectory_lines)}
+
+**分析要求 (控制变量法)**:
+1. 把全天决策作为完整故事：哪些时间点是关键转折？
+2. 决策方向变化(BUY→WAIT 或 WAIT→BUY)的时机和理由对不对？
+3. 如果全天单一方向(如全WAIT)：是正确回避还是错失窗口？
+4. 该股的"盘中脾气"规律？(早盘诱多→午后杀, 或低开→尾盘逆转)
+
+**请严格输出 JSON**:
+{{
+    "verdict": "CORRECT / WRONG / MISSED / LUCKY",
+    "consistency": "B 是否遵守 A 的方针 (是/否 + 原因)",
+    "profit_if_acted": "估算盈亏百分比",
+    "root_cause": "归因分析 (环境/形态/随机)",
+    "pattern_update": {{
+        "should_update": true/false,
+        "pattern_key": "环境_形态 组合键 (如 'bullish_vol_breakout')",
+        "is_success": true/false,
+        "description": "模式描述"
+    }},
+    "memory_update": {{
+        "should_update": true/false,
+        "tag": "标签 (如 'trap_prone' / 'independent_alpha')",
+        "note": "记忆备注"
+    }},
+    "lesson": "一句话总结教训 (≤30字)"
+}}"""
+
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=1000
+        )
+        text = resp.choices[0].message.content
+        match = re.search(r'\{.*\}', text, re.DOTALL)
+        if match:
+            return json.loads(match.group())
+    except Exception as e:
+        logger.error(f"LLM 轨迹复盘失败 ({code}): {e}")
+
+    return None
+
+
+def _pick_representative_action(sims_group):
+    """从一组决策中选出代表性动作: 有 BUY 就用 BUY, 否则 WAIT"""
+    actions = [s.get("simulated_decision", "WAIT") for s in sims_group]
+    if "BUY" in actions:
+        return "BUY"
+    if "SELL" in actions:
+        return "SELL"
+    if "HOLD" in actions:
+        return "HOLD"
+    return "WAIT"
+
+
 # ==================== 记忆更新 ====================
 
 def update_pattern_library(reflection, sim):
@@ -283,6 +375,7 @@ def update_pattern_library(reflection, sim):
     logger.info(f"📚 Pattern 更新: {pattern_key} (胜率: {entry['win_rate']})")
 
 
+def update_stock_memory(reflection, sim):
     """根据复盘结果更新 stock_memory.json"""
     memory_update = reflection.get("memory_update", {})
     if not memory_update.get("should_update"):
@@ -346,19 +439,20 @@ def update_pattern_library(reflection, sim):
 def generate_report(reflections, simulations, daily_data):
     """生成人类可读的进化报告 training_report.md"""
     today = datetime.now().strftime("%Y-%m-%d")
+    valid_reflections = [r for r in reflections if r is not None]
     lines = [
         f"# 🧬 V8.0 进化复盘报告",
         f"**日期**: {today}",
         f"**模拟决策数**: {len(simulations)}",
-        f"**成功复盘数**: {len(reflections)}",
+        f"**成功复盘数**: {len(valid_reflections)}",
         "",
         "---",
         ""
     ]
 
-    correct = sum(1 for r in reflections if r.get("verdict") == "CORRECT")
-    wrong = sum(1 for r in reflections if r.get("verdict") == "WRONG")
-    missed = sum(1 for r in reflections if r.get("verdict") == "MISSED")
+    correct = sum(1 for r in valid_reflections if r.get("verdict") == "CORRECT")
+    wrong = sum(1 for r in valid_reflections if r.get("verdict") == "WRONG")
+    missed = sum(1 for r in valid_reflections if r.get("verdict") == "MISSED")
 
     lines.append(f"## 📊 总览")
     lines.append(f"| 指标 | 数值 |")
@@ -366,8 +460,8 @@ def generate_report(reflections, simulations, daily_data):
     lines.append(f"| ✅ 判断正确 | {correct} |")
     lines.append(f"| ❌ 判断错误 | {wrong} |")
     lines.append(f"| ⚠️ 错过机会 | {missed} |")
-    if reflections:
-        accuracy = round(correct / len(reflections) * 100, 1)
+    if valid_reflections:
+        accuracy = round(correct / len(valid_reflections) * 100, 1)
         lines.append(f"| 📈 准确率 | {accuracy}% |")
     lines.append("")
 
@@ -472,7 +566,7 @@ def judge_day():
     daily_data = get_daily_close_data(unique_codes)
     logger.info(f"✅ 收盘数据就绪: {len(daily_data)}/{len(unique_codes)}")
 
-    # 3. LLM 逐笔复盘
+    # 3. 轨迹复盘（按股票分组）
     config = load_config()
     client = create_llm_client(config)
     model = config.get("LLM_MODEL", "gpt-4o-mini")
@@ -481,34 +575,48 @@ def judge_day():
         logger.error("❌ 无法初始化 LLM 客户端，退出")
         return
 
-    reflections = []
+    from collections import defaultdict
+    stock_groups = defaultdict(list)
     for sim in today_sims:
-        code = sim.get("code", "")
+        stock_groups[sim.get("code", "unknown")].append(sim)
+
+    reflection_by_code = {}
+    for code, sims_group in stock_groups.items():
+        sims_group.sort(key=lambda s: s.get("timestamp", ""))
         result_c = daily_data.get(code, {})
 
         if not result_c:
             logger.warning(f"⚠️ {code} 无收盘数据，跳过")
-            reflections.append(None)
+            reflection_by_code[code] = None
             continue
 
-        logger.info(f"🔍 复盘: {sim.get('name', '')} ({code})...")
-        reflection = llm_reflect(client, model, sim, result_c)
+        name = sims_group[0].get("name", "")
+        logger.info(f"🔍 轨迹复盘: {name} ({code}) [{len(sims_group)}条记录]...")
+        reflection = llm_reflect_trajectory(client, model, sims_group, result_c)
+        reflection_by_code[code] = reflection
 
         if reflection:
-            reflections.append(reflection)
-            logger.info(f"   → 判定: {reflection.get('verdict', '?')} | {reflection.get('lesson', '')}")
+            logger.info(f"   → {reflection.get('verdict', '?')} | {reflection.get('lesson', '')}")
 
-            # 4. 执行记忆更新
-            update_pattern_library(reflection, sim)
-            reflection["_daily_data"] = result_c  # [V8.0.2]
-            update_stock_memory(reflection, sim)
+            # 4a. 更新 pattern_library (每股一次)
+            update_pattern_library(reflection, sims_group[0])
+
+            # 4b. 更新 stock_memory (每股一次，用轨迹级 verdict)
+            reflection["_daily_data"] = result_c
+            representative_sim = {
+                "code": code,
+                "name": name,
+                "timestamp": sims_group[0].get("timestamp", ""),
+                "simulated_decision": _pick_representative_action(sims_group),
+                "confidence": max(s.get("confidence", 0) for s in sims_group),
+            }
+            update_stock_memory(reflection, representative_sim)
         else:
-            reflections.append(None)
-            logger.warning(f"   → 复盘失败")
+            logger.warning("   → 轨迹复盘失败")
 
-    # 5. 生成报告
-    valid_reflections = [r for r in reflections if r is not None]
-    generate_report(valid_reflections, today_sims, daily_data)
+    # 5. 生成报告（按原逐条记录展示，但使用按股轨迹复盘结果）
+    aligned_reflections = [reflection_by_code.get(sim.get("code", "unknown")) for sim in today_sims]
+    report_path = generate_report(aligned_reflections, today_sims, daily_data)
 
     # 6. 归档今日模拟数据 (清空 intraday_simulation.json，保留历史到 archive)
     archive_path = DATA_DIR / f"simulation_archive_{today_str}.json"

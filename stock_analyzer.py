@@ -253,7 +253,8 @@ class StockTrendAnalyzer:
             minutes_elapsed = 1
 
         theoretical_vol = (ma5_vol / 240) * minutes_elapsed
-        vol_ratio = round(current_vol / theoretical_vol, 2) if theoretical_vol > 0 else 1.0
+        vol_ratio_raw = round(current_vol / theoretical_vol, 2) if theoretical_vol > 0 else 1.0
+        vol_ratio = min(vol_ratio_raw, 20.0)
 
         # 乖离率 = (现价 - MA5) / MA5 × 100
         ma5_price = df_history['close'].iloc[-5:].mean()
@@ -261,6 +262,7 @@ class StockTrendAnalyzer:
 
         return {
             "vol_ratio": vol_ratio,
+            "vol_ratio_raw": vol_ratio_raw,
             "bias": bias,
             "current_price": current_price,
             "minutes_elapsed": minutes_elapsed
