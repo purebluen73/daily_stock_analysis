@@ -55,6 +55,7 @@ def register_commands():
         {"command": "status", "description": "运行状态"},
         {"command": "restart", "description": "重启服务 (Admin)"},
         {"command": "clear", "description": "清空消息队列 (Admin)"},
+        {"command": "kill", "description": "强制重启 (Admin)"},
         {"command": "force_review", "description": "[V8.0] 手动触发进化复盘"}
     ]
     try:
@@ -385,6 +386,31 @@ def cmd_restart(chat_id):
     sys.exit(0)
 
 
+def cmd_kill(chat_id):
+    """[紧急指令] 立即触发强制重启链路"""
+    if str(chat_id) != str(TG_CHAT_ID):
+        return send_message("⛔ 权限不足", chat_id)
+
+    try:
+        with open(".force_restart", "w", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now().isoformat()}|source=tg_bot|reason=admin_kill\n")
+    except Exception as e:
+        print(f"写入 .force_restart 失败: {e}")
+
+    send_message("🚨 收到 /kill，立即退出当前进程并触发守护重拉...", chat_id)
+
+    global current_offset
+    if current_offset > 0:
+        try:
+            with open("bot_offset.json", "w") as f:
+                f.write(str(current_offset))
+        except Exception as e:
+            print(f"保存 offset 失败: {e}")
+
+    time.sleep(1)
+    sys.exit(0)
+
+
 def cmd_clear(chat_id):
     """[Ver 6.9] 清空积压消息队列，防止重启后刷屏"""
     if str(chat_id) != str(TG_CHAT_ID):
@@ -485,7 +511,7 @@ def handle_message(update):
         elif cmd == "/restart": cmd_restart(chat_id)
         elif cmd == "/clear": cmd_clear(chat_id)
         elif cmd == "/force_review": cmd_force_review(chat_id)
-        elif cmd == "/kill": pass  # 由 emergency_watcher 处理
+        elif cmd == "/kill": cmd_kill(chat_id)
         else:
             if text.startswith("/"):
                 send_message(f"❓ 未知指令: `{cmd}`\n使用 /help 查看可用指令", chat_id)

@@ -2,27 +2,78 @@
 
 WORK_DIR="/opt/daily_stock_analysis"
 LOG_FILE="$WORK_DIR/keep_alive.log"
-BOT_SCRIPT="tg_bot.py"
-# [Ver 6.9] 使用完整 venv 路径，避免 source activate 失效
+LOCK_FILE="$WORK_DIR/.keep_alive.lock"
 PYTHON_BIN="$WORK_DIR/venv/bin/python3"
+FORCE_RESTART_FILE="$WORK_DIR/.force_restart"
 
-cd $WORK_DIR
+BOT_SCRIPT="tg_bot.py"
+WATCHER_SCRIPT="emergency_watcher.py"
 
-if ! pgrep -f "$BOT_SCRIPT" > /dev/null; then
-    echo "[$(date)] ⚠️ $BOT_SCRIPT 未运行，正在重启..." >> $LOG_FILE
-    nohup $PYTHON_BIN $BOT_SCRIPT >> tg_bot.log 2>&1 &
-    echo "[$(date)] ✅ 重启命令已下发 (PID: $!)" >> $LOG_FILE
-else
-    :
+log() {
+  echo "[$(date '+%F %T %z')] $1" >> "$LOG_FILE"
+}
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  exit 0
 fi
 
+cd "$WORK_DIR" || exit 1
 
-# [V8.0] Emergency Watcher 自动守护
-WATCHER_SCRIPT="emergency_watcher.py"
-if ! pgrep -f "$WATCHER_SCRIPT" > /dev/null; then
-    echo "[$(date)] ⚠️ $WATCHER_SCRIPT 未运行，正在重启..." >> $LOG_FILE
-    nohup $PYTHON_BIN $WATCHER_SCRIPT >> watcher.log 2>&1 &
-    echo "[$(date)] ✅ Emergency Watcher 已重启 (PID: $!)" >> $LOG_FILE
-else
-    :
+# 只匹配 python + 目标脚本 的真实进程，避免误伤 shell/grep/临时命令
+list_script_pids() {
+  local script="$1"
+  ps -eo pid,args | awk -v s="$WORK_DIR/$script" '$0 ~ /python/ && $0 ~ s && $0 !~ /awk/ {print $1}'
+}
+
+ensure_single_or_none() {
+  local script="$1"
+  local name="$2"
+  mapfile -t pids < <(list_script_pids "$script")
+  local count=${#pids[@]}
+
+  if (( count > 1 )); then
+    log "⚠️ $name 检测到 $count 个进程，执行清理: ${pids[*]}"
+    for pid in "${pids[@]}"; do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+    sleep 1
+    return 1
+  fi
+
+  if (( count == 0 )); then
+    return 1
+  fi
+
+  return 0
+}
+
+start_proc() {
+  local script="$1"
+  local name="$2"
+  local outlog="$3"
+  nohup "$PYTHON_BIN" "$WORK_DIR/$script" 9>&- >> "$outlog" 2>&1 &
+  local pid=$!
+  sleep 1
+  if ps -p "$pid" >/dev/null 2>&1; then
+    log "✅ $name 已启动 (PID: $pid)"
+  else
+    log "❌ $name 启动失败"
+  fi
+}
+
+if [[ -f "$FORCE_RESTART_FILE" ]]; then
+  log "🚨 检测到 .force_restart，执行全量重启"
+  rm -f "$FORCE_RESTART_FILE"
+  pkill -9 -f "$WORK_DIR/$BOT_SCRIPT" || true
+  pkill -9 -f "$WORK_DIR/$WATCHER_SCRIPT" || true
+  sleep 1
+fi
+
+if ! ensure_single_or_none "$BOT_SCRIPT" "$BOT_SCRIPT"; then
+  start_proc "$BOT_SCRIPT" "$BOT_SCRIPT" "$WORK_DIR/tg_bot.log"
+fi
+
+if ! ensure_single_or_none "$WATCHER_SCRIPT" "$WATCHER_SCRIPT"; then
+  start_proc "$WATCHER_SCRIPT" "$WATCHER_SCRIPT" "$WORK_DIR/watcher.log"
 fi
