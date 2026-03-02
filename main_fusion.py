@@ -51,6 +51,39 @@ def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment)
         print(f"   ❌ 失败: {code} {e}")
         return {"is_error": True, "code": code, "name": code, "error": str(e)}
 
+def _is_na(v):
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v.strip().upper() in {"N/A", "NA", "NONE", ""}
+    return False
+
+def has_quality_issue(item):
+    """强制审核：检查会污染报告/复盘的 N/A 字段。"""
+    if item.get("is_error"):
+        return True
+    w = item.get("wyckoff", {}) or {}
+    scenarios = w.get("scenarios", {}) or {}
+
+    # 兼容老字段名
+    primary = scenarios.get("primary", scenarios.get("open"))
+    secondary = scenarios.get("secondary", scenarios.get("intraday"))
+    circuit = scenarios.get("circuit_breaker", scenarios.get("close"))
+
+    required = [
+        w.get("trade_style"),
+        w.get("final_decision"),
+        w.get("reason"),
+        w.get("wyckoff_phase"),
+        w.get("main_force_analysis"),
+        w.get("vpa_analysis"),
+        w.get("support_resistance_analysis"),
+        primary,
+        secondary,
+        circuit,
+    ]
+    return any(_is_na(x) for x in required)
+
 def generate_report(results, market_sum, duration, sentiment):
     # Load stock-concept mapping
     stock_concepts = {}
@@ -173,6 +206,42 @@ def run(file_path="email_stocks.json", report_type="email"):
             update_heartbeat()  # [Watchdog] Signal alive during analysis
             res = f.result()  # 无超时
             if res: results.append(res)
+
+    # === [V8.1] 强制审核：发现 N/A 结果则重抓重写，避免污染复盘素材 ===
+    max_retry_rounds = 2
+    for round_idx in range(1, max_retry_rounds + 1):
+        bad_items = [r for r in results if has_quality_issue(r)]
+        if not bad_items:
+            break
+
+        bad_codes = [r.get("code") for r in bad_items]
+        print(f"🔎 强制审核发现 {len(bad_codes)} 只存在 N/A/异常，开始第 {round_idx} 轮重试: {bad_codes}")
+
+        code_to_item = {r.get("code"): r for r in results}
+        for code in bad_codes:
+            retry_item = process_single_stock(code, analyzer, brain, concepts, sentiment)
+            # 用最新重试结果覆盖旧结果
+            code_to_item[code] = retry_item
+            update_heartbeat()
+            time.sleep(0.2)
+
+        # 保持原 codes 顺序，避免报告排序抖动
+        results = [code_to_item.get(c, {"is_error": True, "code": c, "name": c, "error": "重试映射缺失"}) for c in codes]
+
+    # 多轮重试后仍不达标的项，强制降级为错误卡片，禁止输出 N/A 内容
+    final_bad = [r for r in results if has_quality_issue(r)]
+    if final_bad:
+        for i, item in enumerate(results):
+            if item in final_bad:
+                code = item.get("code", "UNKNOWN")
+                name = item.get("name", code)
+                results[i] = {
+                    "is_error": True,
+                    "code": code,
+                    "name": name,
+                    "error": "质量审核失败：多轮重试后仍存在 N/A 字段"
+                }
+        print(f"⚠️ 仍有 {len(final_bad)} 只未通过质量审核，已转为错误卡片，阻止 N/A 报告入库")
             
     duration = time.time() - start_time
     
