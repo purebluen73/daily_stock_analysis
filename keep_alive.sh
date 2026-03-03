@@ -52,6 +52,7 @@ start_proc() {
   local script="$1"
   local name="$2"
   local outlog="$3"
+  cd /opt/daily_stock_analysis || { log cd_failed; return 1; }
   nohup "$PYTHON_BIN" "$WORK_DIR/$script" 9>&- >> "$outlog" 2>&1 &
   local pid=$!
   sleep 1
