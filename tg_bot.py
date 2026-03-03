@@ -451,17 +451,17 @@ def cmd_status(chat_id):
 # ================= [V8.0] 手动复盘指令 =================
 def cmd_force_review(chat_id):
     """手动触发 V8.0 盘后自我复盘"""
-    send_message("🚀 *正在启动 V8.0 深度复盘...*\n\nAI 正在回看今日盘中决策并进行归因分析，请稍候 (约1-2分钟)。", chat_id)
+    send_message("🚀 *正在启动 V8.0 深度复盘...*\n\n任务已受理并在后台执行，预计 10-25 分钟。完成后会自动回传结果与耗时。", chat_id)
 
     def run_reflection():
         try:
             work_dir = "/opt/daily_stock_analysis"
             result = subprocess.run(
-                [work_dir + "/venv/bin/python3", "self_reflection.py"],
+                [work_dir + "/run_reflection.sh"],
                 cwd=work_dir,
                 capture_output=True,
                 text=True,
-                timeout=300
+                timeout=5400
             )
             if result.returncode == 0:
                 send_message("✅ *复盘完成！V8.0 记忆已更新。*", chat_id)
@@ -480,8 +480,8 @@ def cmd_force_review(chat_id):
             else:
                 error_log = result.stderr[-500:] if result.stderr else "无错误日志"
                 send_message(f"❌ *复盘失败*\n\n```\n{error_log}\n```", chat_id)
-        except subprocess.TimeoutExpired:
-            send_message("❌ *复盘超时* (超过5分钟)", chat_id)
+        except subprocess.TimeoutExpired as e:
+            send_message(f"❌ *复盘超时* (超过{int(e.timeout)}秒)", chat_id)
         except Exception as e:
             send_message(f"❌ *系统异常*: {str(e)}", chat_id)
 

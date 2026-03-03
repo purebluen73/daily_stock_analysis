@@ -11,6 +11,7 @@ import os
 import json
 import re
 import logging
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -29,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / "data"
+DEFAULT_LLM_TIMEOUT = 180
+DEFAULT_LLM_MAX_RETRIES = 2
+DEFAULT_MAX_RUNTIME_SEC = 5400
 
 
 # ==================== 工具函数 ====================
@@ -76,6 +80,44 @@ def create_llm_client(config):
     except Exception as e:
         logger.error(f"LLM 客户端初始化失败: {e}")
         return None
+
+
+def _safe_int(value, default):
+    try:
+        return int(str(value).strip())
+    except Exception:
+        return default
+
+
+def call_llm_json_with_retry(client, model, prompt, context_tag, timeout_sec, max_retries):
+    """
+    带超时与重试的统一 LLM JSON 调用。
+    任一单股失败只返回 None，不中断整批复盘。
+    """
+    total_attempts = max(1, max_retries + 1)
+    for attempt in range(1, total_attempts + 1):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                max_tokens=1000,
+                timeout=timeout_sec
+            )
+            text = resp.choices[0].message.content
+            match = re.search(r'\{.*\}', text, re.DOTALL)
+            if match:
+                return json.loads(match.group())
+            logger.warning(f"{context_tag} 第{attempt}/{total_attempts}次响应不含JSON")
+        except Exception as e:
+            logger.warning(f"{context_tag} 第{attempt}/{total_attempts}次失败: {e}")
+
+        # 轻量退避，避免打爆上游
+        if attempt < total_attempts:
+            time.sleep(min(2 * attempt, 5))
+
+    logger.error(f"{context_tag} 重试耗尽，跳过")
+    return None
 
 
 # ==================== 收盘数据获取 ====================
@@ -160,7 +202,7 @@ def get_daily_close_data(codes):
 
 # ==================== LLM 复盘 ====================
 
-def llm_reflect(client, model, sim, result_c):
+def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, max_retries=DEFAULT_LLM_MAX_RETRIES):
     """
     调用 LLM 进行 A-B-C 三元复盘归因分析
     返回结构化反思结果
@@ -213,24 +255,17 @@ def llm_reflect(client, model, sim, result_c):
     "lesson": "一句话总结教训 (≤30字)"
 }}"""
 
-    try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=1000
-        )
-        text = resp.choices[0].message.content
-        match = re.search(r'\{.*\}', text, re.DOTALL)
-        if match:
-            return json.loads(match.group())
-    except Exception as e:
-        logger.error(f"LLM 复盘失败 ({sim.get('code', '?')}): {e}")
-
-    return None
+    return call_llm_json_with_retry(
+        client=client,
+        model=model,
+        prompt=prompt,
+        context_tag=f"LLM 复盘失败 ({sim.get('code', '?')})",
+        timeout_sec=timeout_sec,
+        max_retries=max_retries,
+    )
 
 
-def llm_reflect_trajectory(client, model, sims, result_c):
+def llm_reflect_trajectory(client, model, sims, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, max_retries=DEFAULT_LLM_MAX_RETRIES):
     """
     轨迹级复盘：一只股票的全天决策故事
     替代逐条 llm_reflect，提供更深层的行为归因
@@ -294,21 +329,14 @@ def llm_reflect_trajectory(client, model, sims, result_c):
     "lesson": "一句话总结教训 (≤30字)"
 }}"""
 
-    try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=1000
-        )
-        text = resp.choices[0].message.content
-        match = re.search(r'\{.*\}', text, re.DOTALL)
-        if match:
-            return json.loads(match.group())
-    except Exception as e:
-        logger.error(f"LLM 轨迹复盘失败 ({code}): {e}")
-
-    return None
+    return call_llm_json_with_retry(
+        client=client,
+        model=model,
+        prompt=prompt,
+        context_tag=f"LLM 轨迹复盘失败 ({code})",
+        timeout_sec=timeout_sec,
+        max_retries=max_retries,
+    )
 
 
 def _pick_representative_action(sims_group):
@@ -568,8 +596,13 @@ def judge_day():
 
     # 3. 轨迹复盘（按股票分组）
     config = load_config()
+    llm_timeout_sec = _safe_int(config.get("REFLECTION_LLM_TIMEOUT_SEC", DEFAULT_LLM_TIMEOUT), DEFAULT_LLM_TIMEOUT)
+    llm_max_retries = _safe_int(config.get("REFLECTION_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES), DEFAULT_LLM_MAX_RETRIES)
+    max_runtime_sec = _safe_int(config.get("REFLECTION_MAX_RUNTIME_SEC", DEFAULT_MAX_RUNTIME_SEC), DEFAULT_MAX_RUNTIME_SEC)
+
     client = create_llm_client(config)
     model = config.get("LLM_MODEL", "gpt-4o-mini")
+    logger.info(f"🧪 复盘参数: timeout={llm_timeout_sec}s, retries={llm_max_retries}, max_runtime={max_runtime_sec}s")
 
     if not client:
         logger.error("❌ 无法初始化 LLM 客户端，退出")
@@ -581,22 +614,47 @@ def judge_day():
         stock_groups[sim.get("code", "unknown")].append(sim)
 
     reflection_by_code = {}
+    loop_started_at = time.time()
+    processed = 0
+    success = 0
+    failed = 0
+    skipped_no_close = 0
+    llm_elapsed_sum = 0.0
+
     for code, sims_group in stock_groups.items():
+        elapsed = int(time.time() - loop_started_at)
+        if elapsed >= max_runtime_sec:
+            logger.error(f"⛔ 达到批次最大运行时长({max_runtime_sec}s)，提前收敛。已处理 {processed} 只股票。")
+            break
+
         sims_group.sort(key=lambda s: s.get("timestamp", ""))
         result_c = daily_data.get(code, {})
 
         if not result_c:
             logger.warning(f"⚠️ {code} 无收盘数据，跳过")
             reflection_by_code[code] = None
+            skipped_no_close += 1
             continue
 
         name = sims_group[0].get("name", "")
         logger.info(f"🔍 轨迹复盘: {name} ({code}) [{len(sims_group)}条记录]...")
-        reflection = llm_reflect_trajectory(client, model, sims_group, result_c)
+        t0 = time.time()
+        reflection = llm_reflect_trajectory(
+            client,
+            model,
+            sims_group,
+            result_c,
+            timeout_sec=llm_timeout_sec,
+            max_retries=llm_max_retries,
+        )
+        llm_elapsed = time.time() - t0
+        llm_elapsed_sum += llm_elapsed
+        processed += 1
         reflection_by_code[code] = reflection
 
         if reflection:
             logger.info(f"   → {reflection.get('verdict', '?')} | {reflection.get('lesson', '')}")
+            success += 1
 
             # 4a. 更新 pattern_library (每股一次)
             update_pattern_library(reflection, sims_group[0])
@@ -613,6 +671,14 @@ def judge_day():
             update_stock_memory(reflection, representative_sim)
         else:
             logger.warning("   → 轨迹复盘失败")
+            failed += 1
+
+    avg_llm_elapsed = round(llm_elapsed_sum / processed, 2) if processed else 0
+    total_elapsed = int(time.time() - loop_started_at)
+    logger.info(
+        f"📈 轨迹复盘统计: processed={processed}, success={success}, failed={failed}, "
+        f"skipped_no_close={skipped_no_close}, avg_llm_s={avg_llm_elapsed}, total_s={total_elapsed}"
+    )
 
     # 5. 生成报告（按原逐条记录展示，但使用按股轨迹复盘结果）
     aligned_reflections = [reflection_by_code.get(sim.get("code", "unknown")) for sim in today_sims]
