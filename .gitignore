@@ -8,3 +8,24 @@ reflection.log
 logs/
 .heartbeat
 bot_offset.json
+
+# runtime logs and locks
+*.log
+*.lock
+
+# local backup/temp artifacts
+*.bak
+*.bak.*
+*_new.py
+
+# local ops snapshots
+config.toml.bak*
+crontab.bak*
+watcher_offset.json
+
+# local simulation archives
+data/simulation_archive_*.json
+
+# local ad-hoc debug scripts
+patch_loop.py
+test_akshare*.py
