@@ -192,7 +192,7 @@ def get_market_summary(fallback_concepts=None):
         sz = df[df["代码"] == "sz399001"].iloc[0]
         total_vol = float(sh["成交额"]) + float(sz["成交额"])
         summary.append("### 📊 市场复盘")
-        summary.append(f"**上证**: {sh[最新价]} ({sh[涨跌幅]}%) | **深证**: {sz[最新价]} ({sz[涨跌幅]}%)")
+        summary.append(f"**上证**: {sh['最新价']} ({sh['涨跌幅']}%) | **深证**: {sz['最新价']} ({sz['涨跌幅']}%)")
         summary.append(f"**两市成交**: {total_vol/1e8:.0f}亿")
         inc("data.market_summary.ok")
     except Exception as e:
