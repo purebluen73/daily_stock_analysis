@@ -11,6 +11,7 @@ L1-L5 五层认知架构:
 """
 import os
 import json
+from core.config_loader import load_runtime_config
 import time
 import random
 import re
@@ -63,16 +64,8 @@ DATA_DIR = BASE_DIR / "data"
 # ==================== 工具函数 ====================
 
 def load_config():
-    """读取 config.toml"""
-    config = {}
-    config_path = BASE_DIR / "config.toml"
-    if config_path.exists():
-        with open(config_path, encoding='utf-8') as f:
-            for line in f:
-                if "=" in line and not line.strip().startswith("#"):
-                    k, v = line.split("=", 1)
-                    config[k.strip()] = v.strip().replace('"', '').replace("'", "")
-    return config
+    """Load merged runtime config (.env + config schema + env override)."""
+    return load_runtime_config()
 
 
 def load_json(filepath):

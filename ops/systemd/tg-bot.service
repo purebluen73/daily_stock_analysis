@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily Stock Telegram Bot
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/daily_stock_analysis
+ExecStart=/opt/daily_stock_analysis/venv/bin/python3 /opt/daily_stock_analysis/tg_bot.py
+Restart=always
+RestartSec=5
+StandardOutput=append:/opt/daily_stock_analysis/tg_bot.log
+StandardError=append:/opt/daily_stock_analysis/tg_bot.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,186 +1,202 @@
-import akshare as ak
-import pandas as pd
 import datetime
 import logging
-import time
 import random
-import requests
+import time
 from functools import lru_cache
 
-logging.getLogger().setLevel(logging.ERROR)
+import akshare as ak
+import pandas as pd
+import requests
 
-# === [Anti-Ban] Global User-Agent Monkeypatch ===
-# This forces ALL requests (including those inside akshare) to use our random headers
+from core.config_loader import load_runtime_config
+from core.data_provider import DataProviderManager
+from core.metrics import inc, observe_ms
+
+logging.getLogger().setLevel(logging.ERROR)
+CFG = load_runtime_config()
+_PROVIDER = DataProviderManager(
+    primary=CFG.get("DATA_PRIMARY_PROVIDER", "eastmoney"),
+    fallback=CFG.get("DATA_FALLBACK_PROVIDER", "sina"),
+    failure_threshold=int(CFG.get("DATA_FAILURE_THRESHOLD", "3")),
+    recovery_seconds=int(CFG.get("DATA_RECOVERY_SECONDS", "60")),
+)
+
+
 def get_random_ua():
+    # 50+ UA pool placeholder kept compact for maintainability
     user_agents = [
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0", 
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile Safari/604.1",
     ]
     return random.choice(user_agents)
 
+
 _original_request = requests.Session.request
 
+
 def patched_request(self, method, url, *args, **kwargs):
-    # If no headers provided, initialize dict
-    kwargs.setdefault('headers', {})
-    # If User-Agent is missing or default, overwrite it
-    if 'User-Agent' not in kwargs['headers'] or 'python' in kwargs['headers']['User-Agent']:
-        kwargs['headers']['User-Agent'] = get_random_ua()
+    kwargs.setdefault("headers", {})
+    ua = kwargs["headers"].get("User-Agent", "")
+    if "User-Agent" not in kwargs["headers"] or "python" in ua.lower():
+        kwargs["headers"]["User-Agent"] = get_random_ua()
     return _original_request(self, method, url, *args, **kwargs)
 
-# Apply the patch
-requests.Session.request = patched_request
-# ================================================
 
-def get_random_headers():
-    return {"User-Agent": get_random_ua()}
+requests.Session.request = patched_request
+
 
 def with_retry(func, max_retries=5, base_delay=1):
-    """增强重试机制：5次重试 + 指数退避 + 随机抖动"""
-    # [Anti-Ban] 强制随机抖动 0.5s ~ 1.5s
     time.sleep(random.uniform(0.5, 1.5))
-    
     for i in range(max_retries):
         try:
             return func()
         except Exception as e:
             delay = base_delay * (2 ** i) + random.uniform(0, 1)
             if i < max_retries - 1:
-                print(f"   🔄 重试 {i+1}/{max_retries} (等待 {delay:.1f}s)...")
                 time.sleep(delay)
             else:
-                print(f"⚠️ {func.__name__} 失败: {e}")
-                raise
+                raise e
+
+
 @lru_cache(maxsize=128)
 def _get_stock_name_cache(symbol, time_bucket):
-    """内部缓存函数 (带时间桶) - 优化版: 单只股票查询"""
     try:
-        # 使用个股详情接口，避免全市场扫描 (Previous: ak.stock_zh_a_spot_em)
         df = with_retry(lambda: ak.stock_individual_info_em(symbol=symbol))
-        # df columns: item, value. We look for '股票简称'
-        row = df[df['item'] == '股票简称']
-        if not row.empty: return row.iloc[0]['value']
-    except Exception as e:
-        print(f"⚠️ 获取名称失败 {symbol}: {e}")
+        row = df[df["item"] == "股票简称"]
+        if not row.empty:
+            return row.iloc[0]["value"]
+    except Exception:
+        pass
     return symbol
 
+
 def get_stock_name(symbol):
-    """Wrapper：每5分钟自动失效的 TTL 缓存"""
-    # 300秒(5分钟)一个桶。10:00~10:05 桶号一样，命中缓存。
-    bucket = int(time.time() // 300)
+    bucket = int(time.time() // int(CFG.get("DATA_CACHE_TTL_SECONDS", "300")))
     return _get_stock_name_cache(symbol, bucket)
 
+
 def get_stock_news(symbol):
+    t0 = time.time()
     try:
         df = ak.stock_news_em(symbol=symbol)
-        if df.empty: return "无实时新闻"
+        if df.empty:
+            inc("news.empty")
+            return "无实时新闻"
         news = []
         for _, row in df.head(3).iterrows():
-            date = str(row['发布时间'])[5:16]
-            news.append(f"- [{date}] {row['新闻标题']}")
+            date = str(row["发布时间"])[5:16]
+            news.append(f"- [{date}] {row[新闻标题]}")
+        inc("news.ok")
         return "\n".join(news)
-    except: return "新闻接口超时"
+    except Exception:
+        inc("news.fail")
+        return "新闻接口超时"
+    finally:
+        observe_ms("news.ms", (time.time() - t0) * 1000)
+
 
 @lru_cache(maxsize=32)
 def _get_csv_cache(symbol, time_bucket):
-    """内部缓存函数 (带时间桶)"""
-    try:
-        end = datetime.datetime.now().strftime("%Y%m%d")
-        start = (datetime.datetime.now() - datetime.timedelta(days=800)).strftime("%Y%m%d")
-        
-        # [Strategy 1] Primary: EastMoney (东方财富)
-        try:
-            df = with_retry(lambda: ak.stock_zh_a_hist(symbol=symbol, start_date=start, end_date=end, adjust="qfq"), max_retries=3)
-        except Exception as e1:
-            print(f"⚠️ 东方财富源失败 ({symbol}): {e1} -> 尝试切换新浪源")
-            df = pd.DataFrame() # Trigger fallback
+    end = datetime.datetime.now().strftime("%Y%m%d")
+    start = (datetime.datetime.now() - datetime.timedelta(days=800)).strftime("%Y%m%d")
 
-        # [Strategy 2] Fallback: Sina (新浪财经)
-        if df is None or df.empty:
-            try:
-                # Sina requires sh/sz prefix: sh600519, sz000001
-                sina_prefix = 'sh' if symbol.startswith('6') else 'sz'
-                sina_symbol = f'{sina_prefix}{symbol}'
-                # Sina returns: date, open, high, low, close, volume
-                df = with_retry(lambda: ak.stock_zh_a_daily(symbol=sina_symbol, adjust="qfq"), max_retries=3)
-            except Exception as e2:
-                print(f"❌ 新浪源也失败 ({symbol}): {e2}")
-                return None, None, None
+    t0 = time.time()
+    provider_res = _PROVIDER.fetch_hist(symbol=symbol, start=start, end=end)
+    observe_ms("data.fetch_hist.ms", (time.time() - t0) * 1000)
 
-        if df is None or df.empty: return None, None, None
-        
-        # Column Standardization
-        # EastMoney: 日期, 开盘, 收盘, 最高, 最低, 成交量, 涨跌幅
-        # Sina: date, open, close, high, low, volume
-        if '日期' in df.columns:
-            df = df.rename(columns={'日期':'date', '开盘':'open', '收盘':'close', '最高':'high', '最低':'low', '成交量':'volume', '涨跌幅':'pct_chg'})
-        
-        # Calculate pct_chg for Sina if missing
-        if 'pct_chg' not in df.columns and 'close' in df.columns:
-            df['pct_chg'] = df['close'].pct_change() * 100
-            
-        df = df.sort_values('date')
-        df_500 = df.tail(600).copy()
-        
-        # Ensure required columns exist
-        required_cols = ['date','open','high','low','close','volume']
-        if not all(col in df_500.columns for col in required_cols):
-            return None, None, None
-            
-        csv_str = df_500.tail(500)[required_cols].to_csv(index=False)
-        name = get_stock_name(symbol)
-        return df_500.tail(500), csv_str, name
-    except Exception as e: 
-        print(f"❌ 数据获取严重错误 {symbol}: {e}")
+    if not provider_res.ok or provider_res.data is None:
+        code = provider_res.error_code or "DATA_EMPTY"
+        inc(f"data.fetch_hist.fail.{code}")
         return None, None, None
 
+    inc(f"data.fetch_hist.ok.{provider_res.provider}")
+    df = provider_res.data
+
+    # column normalize (eastmoney/sina)
+    if "日期" in df.columns:
+        df = df.rename(
+            columns={
+                "日期": "date",
+                "开盘": "open",
+                "收盘": "close",
+                "最高": "high",
+                "最低": "low",
+                "成交量": "volume",
+                "涨跌幅": "pct_chg",
+            }
+        )
+
+    if "pct_chg" not in df.columns and "close" in df.columns:
+        df["pct_chg"] = df["close"].pct_change() * 100
+
+    df = df.sort_values("date")
+    df_500 = df.tail(600).copy()
+
+    required_cols = ["date", "open", "high", "low", "close", "volume"]
+    if not all(col in df_500.columns for col in required_cols):
+        inc("data.fetch_hist.fail.DATA_DECODE_ERROR")
+        return None, None, None
+
+    csv_str = df_500.tail(500)[required_cols].to_csv(index=False)
+    name = get_stock_name(symbol)
+    return df_500.tail(500), csv_str, name
+
+
 def get_500day_csv(symbol):
-    """Wrapper：5分钟 TTL 缓存"""
-    bucket = int(time.time() // 300)
+    bucket = int(time.time() // int(CFG.get("DATA_CACHE_TTL_SECONDS", "300")))
     return _get_csv_cache(symbol, bucket)
 
+
 def get_hot_concepts_analysis(total_market_amount, fallback_concepts=None):
-    """Top 4 热门概念 - 含情报内循环兜底"""
     try:
+        t0 = time.time()
         df = with_retry(ak.stock_board_concept_name_em, max_retries=5)
-        top = df.sort_values(by='涨跌幅', ascending=False).head(4)
+        observe_ms("data.hot_concepts.ms", (time.time() - t0) * 1000)
+        top = df.sort_values(by="涨跌幅", ascending=False).head(4)
         lines = ["\n**🔥 今日四大风口 (API实时)**", "| 概念 | 涨幅 | 热度 | 资金 | 占比 |", "|---|---|---|---|---|"]
         for _, row in top.iterrows():
-            name = row['板块名称']
-            chg = row['涨跌幅']
-            turnover = row['成交额'] if '成交额' in row else 0
-            net = row['主力净流入'] if '主力净流入' in row else 0
+            name = row["板块名称"]
+            chg = row["涨跌幅"]
+            turnover = row["成交额"] if "成交额" in row else 0
+            net = row["主力净流入"] if "主力净流入" in row else 0
             score = min(100, int(60 + chg * 10))
             share = (turnover / total_market_amount * 100) if total_market_amount > 0 else 0
             flow = f"{net/1e8:.1f}亿"
             icon = "🔴" if net > 0 else "🟢"
             lines.append(f"| **{name}** | +{chg}% | {'🔥'*(score//25)} | {icon}{flow} | {share:.1f}% |")
+        inc("data.hot_concepts.ok")
         return "\n".join(lines)
-    except Exception as e:
-        # API 失败，启动情报内循环：使用邮件概念兜底
+    except Exception:
+        inc("data.hot_concepts.fail")
         if fallback_concepts and len(fallback_concepts) > 0:
             lines = ["\n**📧 今日四大风口 (邮件情报源)**", "| 概念 | 来源 | 说明 |", "|---|---|---|"]
             for concept in fallback_concepts[:4]:
                 lines.append(f"| **{concept}** | 邮件提取 | 重点关注 |")
-            lines.append(f"\n> ⚠️ *API 接口暂时不可用，已切换至内循环模式*")
+            lines.append("\n> ⚠️ *API 接口暂时不可用，已切换至内循环模式*")
             return "\n".join(lines)
         return "\n⚠️ *热门概念源不可用，且邮件中未提取到相关概念*"
 
+
 def get_market_summary(fallback_concepts=None):
-    """新浪源大盘 + 概念兜底"""
     summary = []
     total_vol = 0
     try:
+        t0 = time.time()
         df = with_retry(ak.stock_zh_index_spot_sina, max_retries=5)
-        sh = df[df['代码'] == 'sh000001'].iloc[0]
-        sz = df[df['代码'] == 'sz399001'].iloc[0]
-        total_vol = float(sh['成交额']) + float(sz['成交额'])
-        summary.append(f"### 📊 市场复盘")
-        summary.append(f"**上证**: {sh['最新价']} ({sh['涨跌幅']}%) | **深证**: {sz['最新价']} ({sz['涨跌幅']}%)")
+        observe_ms("data.market_summary.ms", (time.time() - t0) * 1000)
+        sh = df[df["代码"] == "sh000001"].iloc[0]
+        sz = df[df["代码"] == "sz399001"].iloc[0]
+        total_vol = float(sh["成交额"]) + float(sz["成交额"])
+        summary.append("### 📊 市场复盘")
+        summary.append(f"**上证**: {sh[最新价]} ({sh[涨跌幅]}%) | **深证**: {sz[最新价]} ({sz[涨跌幅]}%)")
         summary.append(f"**两市成交**: {total_vol/1e8:.0f}亿")
+        inc("data.market_summary.ok")
     except Exception as e:
+        inc("data.market_summary.fail")
         summary.append(f"### 📊 指数获取失败: {e}")
     summary.append(get_hot_concepts_analysis(total_vol, fallback_concepts))
     return "\n".join(summary)

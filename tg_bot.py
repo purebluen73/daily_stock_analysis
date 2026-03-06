@@ -13,16 +13,11 @@ from data_fetcher import get_500day_csv, get_stock_name, get_stock_news, get_mar
 from stock_analyzer import StockTrendAnalyzer
 from concept_db import get_concept_tag
 from llm_strategy import FusionStrategy
+from core.config_loader import load_runtime_config, validate_config
+from core.metrics import inc, observe_ms, mark_success, get_snapshot
+from core.risk_control import apply_risk_policy
 
-# 读取配置
-config = {}
-if os.path.exists("config.toml"):
-    with open("config.toml", encoding='utf-8') as f:
-        for line in f:
-            if "=" in line:
-                k, v = line.split("=", 1)
-                config[k.strip()] = v.strip().replace('"', '').replace("'", "")
-
+config = load_runtime_config()
 BOT_TOKEN = config.get("TG_BOT_TOKEN")
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_CHAT_ID = config.get("TG_CHAT_ID")
@@ -32,6 +27,27 @@ current_offset = 0  # [Ver 6.9 Fix] Global offset for cmd_restart
 is_running = False
 last_run_time = None
 last_run_count = 0
+
+
+def classify_error(err: Exception) -> str:
+    txt = str(err).lower()
+    if "timeout" in txt:
+        return "LLM_TIMEOUT"
+    if "config" in txt or "token" in txt:
+        return "CONFIG_ERROR"
+    if "data" in txt or "akshare" in txt or "decode" in txt:
+        return "DATA_SOURCE_ERROR"
+    if "file" in txt or "path" in txt:
+        return "FILE_OUTPUT_ERROR"
+    return "UNKNOWN_ERROR"
+
+
+def task_notice(chat_id, phase, task, eta='~N/A', detail=''):
+    msg = f"🔄 [{task}] {phase}\n⏱️ ETA: {eta}"
+    if detail:
+        msg += f"\n🧾 {detail}"
+    send_message(msg, chat_id)
+
 
 def send_message(text, chat_id):
     try:
@@ -52,7 +68,7 @@ def register_commands():
         {"command": "remove", "description": "删除自选股"},
         {"command": "list", "description": "查看自选股"},
         {"command": "market", "description": "大盘与情绪"},
-        {"command": "status", "description": "运行状态"},
+        {"command": "status", "description": "运行状态/健康指标"},
         {"command": "restart", "description": "重启服务 (Admin)"},
         {"command": "clear", "description": "清空消息队列 (Admin)"},
         {"command": "kill", "description": "强制重启 (Admin)"},
@@ -161,6 +177,9 @@ def cmd_analyze(chat_id, code):
     if not code or len(code) != 6 or not code.isdigit():
         return send_message("❌ 请提供有效的6位股票代码\n用法: `/analyze 600519`", chat_id)
     
+    t0 = time.time()
+    inc("bot.analyze.total")
+    task_notice(chat_id, "已接收", f"analyze:{code}", eta="~30-90s")
     send_message(f"🔍 正在分析 `{code}`，请稍候...", chat_id)
     try:
         df, csv, name = get_500day_csv(code)
@@ -186,6 +205,7 @@ def cmd_analyze(chat_id, code):
         quant = StockTrendAnalyzer().analyze(df, code)
         q = quant.to_dict()
         wyckoff = FusionStrategy().analyze(code, name, q, csv, news, _concepts, sentiment)
+        wyckoff = apply_risk_policy(wyckoff, q, config)
         
         dec = wyckoff.get("final_decision", "N/A")
         scenarios = wyckoff.get("scenarios", {})
@@ -249,7 +269,10 @@ def cmd_analyze(chat_id, code):
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(report_content)
         
-        send_message(f"✅ *分析完成*: {name} (`{code}`)\n📄 详见下方报告文件", chat_id)
+        elapsed = int(time.time() - t0)
+        observe_ms("bot.analyze.ms", elapsed * 1000)
+        mark_success("bot.analyze")
+        send_message(f"✅ *分析完成*: {name} (`{code}`)\n⏱️ 耗时: {elapsed}s\n📄 详见下方报告文件", chat_id)
         
         try:
             url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
@@ -257,7 +280,9 @@ def cmd_analyze(chat_id, code):
                 requests.post(url, data={"chat_id": chat_id}, files={"document": f}, timeout=30)
         except: pass
     except Exception as e:
-        send_message(f"❌ 分析失败: {e}", chat_id)
+        inc("bot.analyze.fail")
+        cat = classify_error(e)
+        send_message(f"❌ 分析失败[{cat}]: {e}", chat_id)
 
 
 def cmd_market(chat_id):
@@ -276,6 +301,9 @@ def cmd_run(chat_id):
         global is_running, last_run_time, last_run_count
         is_running = True
         try:
+            inc("bot.run.total")
+            run_t0 = time.time()
+            task_notice(chat_id, "已接收", "run", eta="~2-6min", detail="即将扫描邮件情报")
             send_message("📧 *邮件分析模式*\n\n1️⃣ 扫描邮件情报...", chat_id)
             import auto_feed
             import importlib
@@ -289,6 +317,7 @@ def cmd_run(chat_id):
                         email_count = len(json.load(f).get("codes", []))
                 except: pass
             
+            task_notice(chat_id, "执行中", "run", eta="~1-5min", detail=f"分析 {email_count} 只邮件股票")
             send_message(f"2️⃣ 分析 {email_count} 只邮件股票...", chat_id)
             
             import main_fusion
@@ -298,9 +327,14 @@ def cmd_run(chat_id):
             last_run_time = datetime.datetime.now()
             last_run_count = email_count
             
-            send_message(f"✅ *邮件分析完成!*\n📈 共分析 {email_count} 只邮件股票\n📄 报告: `{filename}`", chat_id)
+            elapsed = int(time.time() - run_t0)
+            observe_ms("bot.run.ms", elapsed * 1000)
+            mark_success("bot.run")
+            send_message(f"✅ *邮件分析完成!*\n📈 共分析 {email_count} 只邮件股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`", chat_id)
         except Exception as e:
-            send_message(f"❌ 分析过程出错: {e}", chat_id)
+            inc("bot.run.fail")
+            cat = classify_error(e)
+            send_message(f"❌ 分析过程出错[{cat}]: {e}", chat_id)
         finally:
             is_running = False
     # Remove Threading for stability
@@ -318,14 +352,22 @@ def cmd_watchlist(chat_id):
         global is_running
         is_running = True
         try:
+            inc("bot.watchlist.total")
+            run_t0 = time.time()
+            task_notice(chat_id, "已接收", "watchlist", eta="~2-6min", detail=f"分析 {len(codes)} 只监控股票")
             send_message(f"📋 *监控列表分析模式*\n\n正在分析 {len(codes)} 只监控股票...", chat_id)
             import main_fusion
             import importlib
             importlib.reload(main_fusion)
             filename = main_fusion.run_watchlist()
-            send_message(f"✅ *监控列表分析完成!*\n📈 共分析 {len(codes)} 只股票\n📄 报告: `{filename}`", chat_id)
+            elapsed = int(time.time() - run_t0)
+            observe_ms("bot.watchlist.ms", elapsed * 1000)
+            mark_success("bot.watchlist")
+            send_message(f"✅ *监控列表分析完成!*\n📈 共分析 {len(codes)} 只股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`", chat_id)
         except Exception as e:
-            send_message(f"❌ 分析过程出错: {e}", chat_id)
+            inc("bot.run.fail")
+            cat = classify_error(e)
+            send_message(f"❌ 分析过程出错[{cat}]: {e}", chat_id)
         finally:
             is_running = False
     # Remove Threading for stability
@@ -432,17 +474,32 @@ def cmd_status(chat_id):
     uptime = str(datetime.datetime.now() - start_time).split('.')[0]
     mem = "N/A"
     try:
-        # 简单获取内存占用
         with open(f"/proc/{os.getpid()}/status") as f:
             for line in f:
-                if "VmRSS" in line: mem = line.split()[1] + " kB"
-    except: pass
-    
+                if "VmRSS" in line:
+                    mem = line.split()[1] + " kB"
+    except Exception:
+        pass
+
+    snapshot = get_snapshot()
+    last = snapshot.get("last_success", {})
+    counters = snapshot.get("counters", {})
+
     msg = f"""
 ✅ *系统运行正常*
 ⏱️ 运行时长: {uptime}
 🧠 内存占用: {mem}
 📅 启动时间: {start_time.strftime('%Y-%m-%d %H:%M:%S')}
+
+📌 *最近成功任务*
+- run: {last.get('bot.run', 'N/A')}
+- watchlist: {last.get('bot.watchlist', 'N/A')}
+- analyze: {last.get('bot.analyze', 'N/A')}
+
+📊 *核心计数*
+- run 总次数: {counters.get('bot.run.total', 0)}
+- watchlist 总次数: {counters.get('bot.watchlist.total', 0)}
+- analyze 总次数: {counters.get('bot.analyze.total', 0)}
 """
     send_message(msg, chat_id)
 
@@ -559,8 +616,11 @@ def poll():
             time.sleep(5)
 
 if __name__ == "__main__":
-    if not BOT_TOKEN:
-        print("❌ 请在 config.toml 中配置 TG_BOT_TOKEN")
+    cfg_ok, cfg_msg = validate_config(config)
+    if not cfg_ok:
+        print(f"❌ 配置校验失败: {cfg_msg}")
+    elif not BOT_TOKEN:
+        print("❌ 请在 config.toml/.env 中配置 TG_BOT_TOKEN")
     else:
         register_commands()  # 启动时注册菜单
         poll()

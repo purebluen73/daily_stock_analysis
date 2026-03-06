@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import requests
+from core.config_loader import load_runtime_config
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -33,15 +34,7 @@ def parse_val(raw: str) -> str:
 
 
 def load_config() -> dict:
-    cfg = {}
-    if not CONFIG_PATH.exists():
-        return cfg
-    for line in CONFIG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        cfg[k.strip()] = parse_val(v)
-    return cfg
+    return load_runtime_config()
 
 
 def send_message(token: str, chat_id: str, text: str) -> None:

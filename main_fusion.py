@@ -15,12 +15,11 @@ def update_heartbeat():
 from data_fetcher import get_500day_csv, get_market_summary, get_stock_news, get_stock_name
 from stock_analyzer import StockTrendAnalyzer
 from llm_strategy import FusionStrategy
+from core.config_loader import load_runtime_config
+from core.metrics import inc, observe_ms, mark_success
+from core.risk_control import apply_risk_policy
 
-CFG = {}
-if os.path.exists("config.toml"):
-    with open("config.toml", encoding='utf-8') as f:
-        for line in f:
-            if "=" in line: k,v = line.split("=",1); CFG[k.strip()] = v.strip().replace('"','').replace("'","")
+CFG = load_runtime_config()
 
 def push_telegram(file_path):
     token = CFG.get("TG_BOT_TOKEN")
@@ -45,6 +44,7 @@ def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment)
         news = get_stock_news(code)
         quant = analyzer.analyze(df, code)
         wyckoff = brain.analyze(code, name, quant.to_dict(), csv, news, mail_concepts, market_sentiment)
+        wyckoff = apply_risk_policy(wyckoff, quant.to_dict(), CFG)
         print(f"   ✅ 完成: {name}")
         return {"is_error": False, "code": code, "name": name, "news": news, "quant": quant, "wyckoff": wyckoff}
     except Exception as e:
@@ -163,6 +163,8 @@ def run(file_path="email_stocks.json", report_type="email"):
     """
     start_time = time.time()
     print("🚀 启动 V5.8 引擎...")
+    run_t0 = time.time()
+    inc("fusion.run.total")
     
     codes, concepts, sentiment = [], [], "无"
     if os.path.exists(file_path):
@@ -258,6 +260,8 @@ def run(file_path="email_stocks.json", report_type="email"):
     
     with open(report_name, "w", encoding='utf-8') as f: f.write(report)
     print(f"📄 报告已保存: {report_name}")
+    observe_ms("fusion.run.ms", (time.time()-run_t0)*1000)
+    mark_success("fusion.run")
     push_telegram(report_name)
     return report_name
 
