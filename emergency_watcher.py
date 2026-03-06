@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-紧急控制器（独立于 tg_bot.py）
-- 专职监听 /kill
-- 收到 /kill 后强制结束 tg_bot.py，并写入 .force_restart 让 keep_alive 兜底拉起
-- 使用 watcher_offset.json 防重复处理
+紧急守护器（独立于 tg_bot.py）
+- 不再调用 Telegram getUpdates（避免与 tg_bot.py 轮询竞争导致 409 Conflict）
+- 仅做本地健康守护：监控 tg_bot.py 心跳文件 `.heartbeat`
+- 当心跳超时时，触发 `.force_restart` + 清理 tg_bot.py，由 keep_alive.sh 自动拉起
 """
 
 import datetime
@@ -15,8 +15,12 @@ import requests
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
-OFFSET_FILE = BASE_DIR / "watcher_offset.json"
+HEARTBEAT_FILE = BASE_DIR / ".heartbeat"
 FORCE_RESTART_FILE = BASE_DIR / ".force_restart"
+
+HEARTBEAT_STALE_SEC = 120
+CHECK_INTERVAL_SEC = 10
+RESTART_COOLDOWN_SEC = 300
 
 
 def parse_val(raw: str) -> str:
@@ -40,28 +44,28 @@ def load_config() -> dict:
     return cfg
 
 
-def load_offset() -> int:
-    if OFFSET_FILE.exists():
-        try:
-            return int(OFFSET_FILE.read_text(encoding="utf-8").strip())
-        except Exception:
-            return 0
-    return 0
-
-
-def save_offset(offset: int) -> None:
-    OFFSET_FILE.write_text(str(offset), encoding="utf-8")
-
-
-def send_message(api_base: str, chat_id: str, text: str) -> None:
+def send_message(token: str, chat_id: str, text: str) -> None:
+    if not token or not chat_id:
+        return
     try:
         requests.post(
-            f"{api_base}/sendMessage",
+            f"https://api.telegram.org/bot{token}/sendMessage",
             data={"chat_id": chat_id, "text": text},
             timeout=10,
         )
     except Exception:
         pass
+
+
+def list_bot_pids() -> list[str]:
+    check = subprocess.run(
+        ["pgrep", "-f", "tg_bot.py"],
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode != 0:
+        return []
+    return [x.strip() for x in check.stdout.splitlines() if x.strip()]
 
 
 def kill_bot_processes() -> tuple[int, int]:
@@ -71,19 +75,18 @@ def kill_bot_processes() -> tuple[int, int]:
         text=True,
     )
     time.sleep(1)
-    check = subprocess.run(
-        ["pgrep", "-f", "tg_bot.py"],
-        capture_output=True,
-        text=True,
-    )
-    remaining = 0
-    if check.returncode == 0 and check.stdout.strip():
-        remaining = len([x for x in check.stdout.strip().splitlines() if x.strip()])
+    remaining = len(list_bot_pids())
     return result.returncode, remaining
 
 
-def mark_force_restart() -> None:
-    payload = f"{datetime.datetime.now().isoformat()}|source=watcher|reason=telegram_kill\n"
+def heartbeat_age_sec() -> float:
+    if not HEARTBEAT_FILE.exists():
+        return 10**9
+    return max(0.0, time.time() - HEARTBEAT_FILE.stat().st_mtime)
+
+
+def mark_force_restart(reason: str) -> None:
+    payload = f"{datetime.datetime.now().isoformat()}|source=watcher|reason={reason}\n"
     FORCE_RESTART_FILE.write_text(payload, encoding="utf-8")
 
 
@@ -91,66 +94,44 @@ def main() -> None:
     cfg = load_config()
     token = cfg.get("TG_BOT_TOKEN", "")
     admin_chat_id = str(cfg.get("TG_CHAT_ID", "")).strip()
-    if not token or not admin_chat_id:
-        print("[Watcher] missing TG_BOT_TOKEN or TG_CHAT_ID in config.toml")
-        return
 
-    api_base = f"https://api.telegram.org/bot{token}"
-    offset = load_offset()
-    err_count = 0
-
-    print(f"[Watcher] started. offset={offset}")
+    print(
+        f"[Watcher] started. mode=heartbeat_guard "
+        f"stale={HEARTBEAT_STALE_SEC}s interval={CHECK_INTERVAL_SEC}s"
+    )
+    last_restart_ts = 0.0
 
     while True:
         try:
-            resp = requests.get(
-                f"{api_base}/getUpdates",
-                params={"offset": offset, "timeout": 25},
-                timeout=35,
-            )
-            data = resp.json()
-            if not data.get("ok"):
-                raise RuntimeError(f"telegram getUpdates not ok: {data}")
+            pids = list_bot_pids()
+            if not pids:
+                time.sleep(CHECK_INTERVAL_SEC)
+                continue
 
-            updates = data.get("result", [])
-            if updates:
-                for update in updates:
-                    offset = update.get("update_id", offset) + 1
-                    save_offset(offset)
+            age = heartbeat_age_sec()
+            now = time.time()
+            if age > HEARTBEAT_STALE_SEC and (now - last_restart_ts) > RESTART_COOLDOWN_SEC:
+                mark_force_restart("heartbeat_stale")
+                msg = f"🚨 [Watcher] 检测到 tg_bot 心跳超时({int(age)}s)，开始强制重启。"
+                print(msg)
+                send_message(token, admin_chat_id, msg)
 
-                    msg = update.get("message", {})
-                    text = (msg.get("text") or "").strip().lower()
-                    chat_id = str(msg.get("chat", {}).get("id", "")).strip()
+                rc, remaining = kill_bot_processes()
+                last_restart_ts = now
 
-                    if text == "/kill":
-                        if chat_id != admin_chat_id:
-                            send_message(api_base, chat_id, "⛔ 权限不足")
-                            continue
+                if remaining == 0:
+                    ok_msg = f"✅ [Watcher] 清理完成 (pkill_rc={rc})，等待 keep_alive 拉起。"
+                    print(ok_msg)
+                    send_message(token, admin_chat_id, ok_msg)
+                else:
+                    warn_msg = f"⚠️ [Watcher] 清理后仍有 {remaining} 个 tg_bot 进程 (pkill_rc={rc})。"
+                    print(warn_msg)
+                    send_message(token, admin_chat_id, warn_msg)
 
-                        mark_force_restart()
-                        send_message(api_base, admin_chat_id, "🚨 收到 /kill，开始强制清理 tg_bot 进程")
-                        rc, remaining = kill_bot_processes()
-
-                        if remaining == 0:
-                            send_message(
-                                api_base,
-                                admin_chat_id,
-                                f"✅ 清理完成 (pkill_rc={rc})，守护脚本将在 1 分钟内拉起。",
-                            )
-                        else:
-                            send_message(
-                                api_base,
-                                admin_chat_id,
-                                f"⚠️ 清理后仍有 {remaining} 个 tg_bot 相关进程 (pkill_rc={rc})，请稍后复查。",
-                            )
-
-            err_count = 0
+            time.sleep(CHECK_INTERVAL_SEC)
         except Exception as e:
-            err_count += 1
-            if err_count <= 3 or err_count % 12 == 0:
-                print(f"[Watcher] poll error x{err_count}: {e}")
-            sleep_s = min(60, 2 ** min(err_count, 6))
-            time.sleep(sleep_s)
+            print(f"[Watcher] guard error: {e}")
+            time.sleep(min(60, CHECK_INTERVAL_SEC * 2))
 
 
 if __name__ == "__main__":
