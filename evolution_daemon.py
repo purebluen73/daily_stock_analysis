@@ -240,6 +240,7 @@ def create_llm_client(config):
 def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None):
     """
     L3/L4 推理层: 给出 BUY/WAIT/SELL 模拟决策
+    [Fix V8.0.5] 注入作战方针 + 概念 + 身份提示
     """
     trajectory_ctx = "(首次观察)"
     if today_history:
@@ -257,31 +258,76 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
                 )
             )
         trajectory_ctx = "\n".join(parts)
-    prompt = f"""**【盘中静默模拟 - V8.0 进化系统】**
-你是 A 股量化系统的盘中观察者。基于以下数据，给出模拟交易决策。
 
-**当前环境 (A: 邮件方针)**:
-- 情绪: {context.get('sentiment', '未知')}
-- 温度: {context.get('temperature', '未知')}
+    battle_plan = context.get("battle_plan", "") or "无"
+    mail_concepts = context.get("mail_concepts", []) or []
+    email_codes = {str(x) for x in (context.get("email_codes", []) or [])}
+    email_stock_concepts = context.get("email_stock_concepts", {}) or {}
+    concept_db = context.get("concept_db", {}) or {}
 
-**个股实时数据** ({name} {code}):
+    code_str = str(code)
+    concept_parts = []
+    email_concept = email_stock_concepts.get(code_str, "") or email_stock_concepts.get(code, "")
+    if isinstance(email_concept, str) and email_concept.strip():
+        concept_parts.extend([x.strip() for x in email_concept.split("/") if x.strip()])
+
+    db_concepts = concept_db.get(code_str, [])
+    if isinstance(db_concepts, str):
+        concept_parts.extend([x.strip() for x in db_concepts.split("/") if x.strip()])
+    elif isinstance(db_concepts, list):
+        concept_parts.extend([str(x).strip() for x in db_concepts if str(x).strip()])
+
+    seen = set()
+    concept_parts = [c for c in concept_parts if not (c in seen or seen.add(c))]
+    stock_concept_str = "/".join(concept_parts[:3]) if concept_parts else "无概念记录"
+
+    is_email_stock = code_str in email_codes
+    concept_hit_wind = False
+    for hc in mail_concepts:
+        for c in concept_parts:
+            if hc in c or c in hc:
+                concept_hit_wind = True
+                break
+        if concept_hit_wind:
+            break
+
+    if is_email_stock and concept_hit_wind:
+        identity_hint = "🐲钦定真龙"
+    elif concept_hit_wind:
+        identity_hint = "🦖风口边缘"
+    elif is_email_stock:
+        identity_hint = "🦖邮件跟踪"
+    elif concept_parts:
+        identity_hint = "🦖概念观察"
+    else:
+        identity_hint = "🐛跟风杂毛"
+
+    prompt = f"""**【盘中静默模拟 - V8.0.5】**
+你是 A 股量化系统盘中观察者。请结合方针、身份和盘口做模拟决策。
+
+**作战方针(A)**: {battle_plan}
+**今日风口**: {'/'.join(mail_concepts) if mail_concepts else '暂无'}
+**个股身份**: {identity_hint}
+**个股概念**: {stock_concept_str}
+
+**实时数据** ({name} {code}):
 - 现价: {metrics['current_price']}
 - 量比: {metrics['vol_ratio']} (>1.8=放量攻击, <0.6=严重缩量)
 - 乖离率: {metrics['bias']}% (偏离5日线)
 - 已开盘分钟: {metrics['minutes_elapsed']}
 
-**你今天对该股的历史判断**:
+**今日历史判断**:
 {trajectory_ctx}
 
 **个股历史记忆**:
 {json.dumps(memory, ensure_ascii=False, indent=2) if memory else '无历史前科'}
 
-请基于当前数据和你之前的判断轨迹，决定是维持还是修正你的判断。
-**请严格输出以下 JSON (不要加其他文字)**:
+请严格输出 JSON：
 {{
-    "action": "BUY / WAIT / SELL",
-    "reason": "决策依据 (≤50字)",
-    "confidence": 70
+  "action": "BUY / WAIT / SELL",
+  "identity": "{identity_hint}",
+  "reason": "决策依据(<=50字，需体现方针或身份)",
+  "confidence": 70
 }}"""
 
     try:
@@ -295,15 +341,15 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
         match = re.search(r'\{[^{}]*\}', text, re.DOTALL)
         if match:
             result = json.loads(match.group())
-            # 确保必要字段
             result.setdefault("action", "WAIT")
+            result.setdefault("identity", identity_hint)
             result.setdefault("reason", "")
             result.setdefault("confidence", 50)
             return result
     except Exception as e:
         logger.error(f"LLM 盘中推理失败 ({code}): {e}")
 
-    return {"action": "WAIT", "reason": "LLM 调用失败", "confidence": 0}
+    return {"action": "WAIT", "identity": identity_hint, "reason": "LLM 调用失败", "confidence": 0}
 
 
 # ==================== 唤醒判定引擎 (8 Rules + Context Modifiers) ====================
@@ -324,14 +370,31 @@ def check_awakening(code, name, vol_ratio, bias, pct_change, metrics,
     is_opening = (9 * 60 + 30 <= t_min <= 9 * 60 + 45)
     is_closing = (14 * 60 + 30 <= t_min <= 15 * 60)
 
-    # 概念匹配: 降低量比门槛
+    # 概念匹配: 降低量比门槛（按股票概念映射，而不是全局字段）
     concept_bonus = modifiers.get("concept_match_bonus", {})
     is_concept_match = False
     if hot_concepts:
-        stock_concepts = market_context.get("concepts", [])
+        code_str = str(code)
+        stock_concept_parts = []
+
+        email_map = market_context.get("email_stock_concepts", {}) or {}
+        email_concept = email_map.get(code_str, "") or email_map.get(code, "")
+        if isinstance(email_concept, str) and email_concept.strip():
+            stock_concept_parts.extend([x.strip() for x in email_concept.split("/") if x.strip()])
+
+        concept_db = market_context.get("concept_db", {}) or {}
+        db_concepts = concept_db.get(code_str, [])
+        if isinstance(db_concepts, str):
+            stock_concept_parts.extend([x.strip() for x in db_concepts.split("/") if x.strip()])
+        elif isinstance(db_concepts, list):
+            stock_concept_parts.extend([str(x).strip() for x in db_concepts if str(x).strip()])
+
         for hc in hot_concepts:
-            if hc in str(stock_concepts):
-                is_concept_match = True
+            for sc in stock_concept_parts:
+                if hc in sc or sc in hc:
+                    is_concept_match = True
+                    break
+            if is_concept_match:
                 break
 
     # 妖股: 始终唤醒
@@ -483,9 +546,42 @@ def run_daemon():
     # 启动反爬抖动
     twin_dynamic_sleep("start")
 
-    # 加载市场上下文 (A: 昨晚方针)
-    market_context = load_json(DATA_DIR / "market_sentiment.json")
-    hot_concepts = market_context.get("concepts", [])
+    # [Fix V8.0.5] 加载真实情报链（根目录 email_stocks.json）
+    email_intel = load_json(BASE_DIR / "email_stocks.json")
+    if email_intel:
+        battle_plan = (email_intel.get("market_sentiment", "") or "").strip()
+        market_context = {
+            # 兼容旧复盘字段
+            "sentiment": battle_plan if battle_plan else "未知",
+            "temperature": "未知",
+            # 新情报字段
+            "battle_plan": battle_plan,
+            "mail_concepts": email_intel.get("mail_concepts", []) or [],
+            "email_stock_concepts": email_intel.get("stock_concepts", {}) or {},
+            "email_codes": email_intel.get("codes", []) or [],
+        }
+        logger.info(
+            f"📧 Email 情报加载成功: 方针={battle_plan[:60]}, "
+            f"概念风口={market_context['mail_concepts']}, 邮件股={len(market_context['email_codes'])}只"
+        )
+    else:
+        market_context = {
+            "sentiment": "未知",
+            "temperature": "未知",
+            "battle_plan": "",
+            "mail_concepts": [],
+            "email_stock_concepts": {},
+            "email_codes": [],
+        }
+        logger.warning("⚠️ email_stocks.json 未找到或为空，以空情报运行")
+
+    # 概念库兜底（自选股常用）
+    from concept_db import load_concept_db
+    concept_db_data = load_concept_db() or {}
+    market_context["concept_db"] = concept_db_data
+    logger.info(f"📚 概念库加载: {len(concept_db_data)} 只股票有概念映射")
+
+    hot_concepts = market_context.get("mail_concepts", [])
 
     # 获取监控池并预加载历史数据
     stocks = get_watch_list()
@@ -671,7 +767,10 @@ def run_daemon():
                     "triggers": triggers,
                     "context_fingerprint": {
                         "sentiment": market_context.get("sentiment", "未知"),
-                        "temperature": market_context.get("temperature", "未知")
+                        "temperature": market_context.get("temperature", "未知"),
+                        "battle_plan": (market_context.get("battle_plan", "") or "")[:120],
+                        "identity": simulation_result.get("identity", "未知"),
+                        "mail_concepts": market_context.get("mail_concepts", []),
                     },
                     "snapshot": {
                         "price": metrics['current_price'],

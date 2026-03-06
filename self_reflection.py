@@ -89,6 +89,25 @@ def _safe_int(value, default):
         return default
 
 
+def _safe_float(value, default=0.0):
+    try:
+        if value in (None, "", "N/A", "NA"):
+            return default
+        return float(value)
+    except Exception:
+        return default
+
+
+def _format_pct(value, default="N/A"):
+    """安全百分比格式化，避免 N/A/空值导致 float 异常。"""
+    try:
+        if value in (None, "", "N/A", "NA"):
+            return default
+        return f"{float(value):.2f}"
+    except Exception:
+        return default
+
+
 def call_llm_json_with_retry(client, model, prompt, context_tag, timeout_sec, max_retries):
     """
     带超时与重试的统一 LLM JSON 调用。
@@ -213,9 +232,9 @@ def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, m
 
     prompt = f"""**【V8.0 深度复盘任务】**
 
-**A (预判/邮件方针)**: 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
+**A (预判/邮件方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
 **B (盘中模拟决策)**: {action_b} (量比={snapshot.get('vol_ratio', 'N/A')}, 乖离={snapshot.get('ma_bias', 'N/A')}%)
-**C (实际结果)**: 涨跌幅 {result_c.get('pct_change', 'N/A')}%, 收盘 {result_c.get('close', 'N/A')}
+**C (实际结果)**: 涨跌幅 {_format_pct(result_c.get('pct_change', 'N/A'))}%, 收盘 {result_c.get('close', 'N/A')}
 **股票**: {sim.get('name', '')} ({sim.get('code', '')})
 **决策理由**: {sim.get('llm_reason', '')}
 
@@ -292,11 +311,11 @@ def llm_reflect_trajectory(client, model, sims, result_c, timeout_sec=DEFAULT_LL
     actions = [s.get("simulated_decision", "WAIT") for s in sims]
     buy_count = actions.count("BUY")
     wait_count = actions.count("WAIT")
-    pct = result_c.get("pct_change", "N/A")
+    pct = _format_pct(result_c.get("pct_change", "N/A"))
 
     prompt = f"""**【V8.0 轨迹复盘】**
 
-**A (邮件方针)**: 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
+**A (邮件方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
 **股票**: {name} ({code})
 **收盘结果(C)**: 涨跌幅 {pct}%, 收盘 {result_c.get('close', 'N/A')}
 
@@ -442,7 +461,7 @@ def update_stock_memory(reflection, sim):
     # [V8.0.2] last_calls FIFO
     _daily_c = reflection.get("_daily_data", {})
     _act = sim.get("simulated_decision", "WAIT")
-    _pct = round(float(_daily_c.get("pct_change", 0)), 2) if _daily_c else 0
+    _pct = round(_safe_float(_daily_c.get("pct_change", 0), 0.0), 2) if _daily_c else 0
     _right = (
         (_act in ("BUY", "HOLD") and _pct > 0) or
         (_act in ("WAIT", "SELL") and _pct <= 0)
@@ -510,7 +529,7 @@ def generate_report(reflections, simulations, daily_data):
         lines.append(f"- **盘中决策 (B)**: {sim.get('simulated_decision', 'N/A')}")
         lines.append(f"- **量比**: {sim.get('snapshot', {}).get('vol_ratio', 'N/A')}")
         cd = daily_data.get(code, {})
-        lines.append(f"- **收盘涨跌 (C)**: {cd.get('pct_change', 'N/A')}%")
+        lines.append(f"- **收盘涨跌 (C)**: {_format_pct(cd.get('pct_change', 'N/A'))}%")
         lines.append(f"- **判定**: {ref.get('verdict', 'N/A')}")
         lines.append(f"- **归因**: {ref.get('root_cause', 'N/A')}")
         lines.append(f"- **教训**: {ref.get('lesson', 'N/A')}")
