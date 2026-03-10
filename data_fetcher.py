@@ -89,7 +89,7 @@ def get_stock_news(symbol):
         news = []
         for _, row in df.head(3).iterrows():
             date = str(row["发布时间"])[5:16]
-            news.append(f"- [{date}] {row[新闻标题]}")
+            news.append(f"- [{date}] {row["新闻标题"]}")
         inc("news.ok")
         return "\n".join(news)
     except Exception:
