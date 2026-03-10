@@ -38,4 +38,4 @@ data/llm_calibration.json
 evolution.log
 target_stocks.json
 email_stocks.json
-config.example.toml
+config.toml
