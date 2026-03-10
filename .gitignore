@@ -36,3 +36,5 @@ data/stock_memory.json
 data/pattern_library.json
 data/llm_calibration.json
 evolution.log
+target_stocks.json
+email_stocks.json
