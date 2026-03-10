@@ -29,3 +29,10 @@ data/simulation_archive_*.json
 # local ad-hoc debug scripts
 patch_loop.py
 test_akshare*.py
+
+# runtime state files (must stay local, never reset by git)
+data/intraday_simulation.json
+data/stock_memory.json
+data/pattern_library.json
+data/llm_calibration.json
+evolution.log
