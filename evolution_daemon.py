@@ -12,6 +12,7 @@ L1-L5 五层认知架构:
 import os
 import json
 from core.config_loader import load_runtime_config
+from core.report_context_store import load_report_context, get_report_context_for_stock
 import time
 import random
 import re
@@ -230,7 +231,7 @@ def create_llm_client(config):
 
 # ==================== L3/L4: LLM 盘中推理 ====================
 
-def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None):
+def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None, report_summary="无昨晚有效报告结论"):
     """
     L3/L4 推理层: 给出 BUY/WAIT/SELL 模拟决策
     [Fix V8.0.5] 注入作战方针 + 概念 + 身份提示
@@ -314,6 +315,9 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 
 **个股历史记忆**:
 {json.dumps(memory, ensure_ascii=False, indent=2) if memory else '无历史前科'}
+
+**昨晚报告结论(R)**:
+{report_summary}
 
 请严格输出 JSON：
 {{
@@ -521,6 +525,7 @@ def run_daemon():
 
     config = load_config()
     evo_config = load_json(DATA_DIR / "evolution_config.json")
+    enable_report_context_for_intraday = bool(config.get("ENABLE_REPORT_CONTEXT_FOR_INTRADAY", True))
 
     # 打印规则摘要
     rules = evo_config.get("awakening_rules", {})
@@ -573,6 +578,14 @@ def run_daemon():
     concept_db_data = load_concept_db() or {}
     market_context["concept_db"] = concept_db_data
     logger.info(f"📚 概念库加载: {len(concept_db_data)} 只股票有概念映射")
+
+    if enable_report_context_for_intraday:
+        report_context_store = load_report_context()
+        market_context["report_context_store"] = report_context_store
+        logger.info("🧠 报告上下文接入开启: 已加载 report_strategy_context.json")
+    else:
+        market_context["report_context_store"] = {}
+        logger.info("🧠 报告上下文接入关闭: ENABLE_REPORT_CONTEXT_FOR_INTRADAY=false")
 
     hot_concepts = market_context.get("mail_concepts", [])
 
@@ -747,9 +760,32 @@ def run_daemon():
                 stock_memory_all = load_json(DATA_DIR / "stock_memory.json")
                 memory = stock_memory_all.get(code, {})
 
+                report_bundle = {"selected_type": "", "selected": {}, "email": {}, "watchlist": {}}
+                selected_report_type = ""
+                report_stock_ctx = {}
+                report_summary = "无昨晚有效报告结论"
+                if enable_report_context_for_intraday:
+                    report_bundle = get_report_context_for_stock(
+                        market_context.get("report_context_store", {}), code
+                    )
+                    selected_report_type = report_bundle.get("selected_type", "")
+                    report_stock_ctx = report_bundle.get("selected", {}) or {}
+                    if report_stock_ctx:
+                        scenarios = report_stock_ctx.get("scenarios", {}) or {}
+                        report_summary = "\n".join([
+                            f"- 选用来源: {selected_report_type or 'N/A'}",
+                            f"- 昨晚结论: {report_stock_ctx.get('final_decision', 'N/A')}",
+                            f"- 昨晚战法: {report_stock_ctx.get('trade_style', 'N/A')}",
+                            f"- 昨晚主剧本: {scenarios.get('primary', 'N/A')}",
+                            f"- 昨晚副剧本: {scenarios.get('secondary', 'N/A')}",
+                            f"- 昨晚熔断线: {scenarios.get('circuit_breaker', 'N/A')}",
+                            f"- 昨晚核心逻辑: {report_stock_ctx.get('reason', 'N/A')}",
+                        ])
+
                 simulation_result = llm_intraday_think(
                     client, model, market_context, metrics, memory, code, name,
-                    today_history=today_sim_cache.get(code, [])
+                    today_history=today_sim_cache.get(code, []),
+                    report_summary=report_summary,
                 )
 
                 # === L5: 元认知落盘 (Snapshot) ===
@@ -764,6 +800,17 @@ def run_daemon():
                         "battle_plan": (market_context.get("battle_plan", "") or "")[:120],
                         "identity": simulation_result.get("identity", "未知"),
                         "mail_concepts": market_context.get("mail_concepts", []),
+                    },
+                    "report_context_fingerprint": {
+                        "exists": bool(report_stock_ctx),
+                        "selected_type": selected_report_type,
+                        "email_exists": bool(report_bundle.get("email")),
+                        "watchlist_exists": bool(report_bundle.get("watchlist")),
+                        "final_decision": report_stock_ctx.get("final_decision", ""),
+                        "trade_style": report_stock_ctx.get("trade_style", ""),
+                        "primary": (report_stock_ctx.get("scenarios", {}) or {}).get("primary", ""),
+                        "secondary": (report_stock_ctx.get("scenarios", {}) or {}).get("secondary", ""),
+                        "circuit_breaker": (report_stock_ctx.get("scenarios", {}) or {}).get("circuit_breaker", ""),
                     },
                     "snapshot": {
                         "price": metrics['current_price'],

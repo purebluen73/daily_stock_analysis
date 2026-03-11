@@ -39,3 +39,4 @@ evolution.log
 target_stocks.json
 email_stocks.json
 config.toml
+data/report_strategy_context.json

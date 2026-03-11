@@ -6,6 +6,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 _REQUIRED_KEYS = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "TG_BOT_TOKEN", "TG_CHAT_ID"]
 
+def _as_bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    s = str(value).strip().lower()
+    if s in {"1", "true", "yes", "on"}:
+        return True
+    if s in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
 
 def _parse_kv_lines(text: str) -> Dict[str, str]:
     cfg: Dict[str, str] = {}
@@ -65,6 +78,15 @@ def load_runtime_config(env_name: str = "") -> Dict[str, str]:
     cfg.setdefault("RISK_MAX_POSITION_PCT", "20")
     cfg.setdefault("RISK_MAX_DAILY_LOSS_PCT", "3")
     cfg.setdefault("RISK_BLACK_SWAN_SWITCH", "off")
+
+    cfg["ENABLE_REPORT_CONTEXT_FOR_INTRADAY"] = _as_bool(
+        cfg.get("ENABLE_REPORT_CONTEXT_FOR_INTRADAY", True),
+        True,
+    )
+    cfg["ENABLE_REPORT_CONTEXT_FOR_REFLECTION"] = _as_bool(
+        cfg.get("ENABLE_REPORT_CONTEXT_FOR_REFLECTION", True),
+        True,
+    )
     return cfg
 
 

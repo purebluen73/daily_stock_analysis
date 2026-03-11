@@ -3,8 +3,10 @@ from concept_db import get_concept_tag
 import json
 import os
 import datetime
+from datetime import datetime as dt
 import requests
 import time
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # === Heartbeat for Watchdog ===
@@ -18,8 +20,10 @@ from llm_strategy import FusionStrategy
 from core.config_loader import load_runtime_config
 from core.metrics import inc, observe_ms, mark_success
 from core.risk_control import apply_risk_policy
+from core.report_context_store import write_report_context
 
 CFG = load_runtime_config()
+SGT = ZoneInfo("Asia/Singapore")
 
 def push_telegram(file_path):
     token = CFG.get("TG_BOT_TOKEN")
@@ -260,6 +264,29 @@ def run(file_path="email_stocks.json", report_type="email"):
     
     with open(report_name, "w", encoding='utf-8') as f: f.write(report)
     print(f"📄 报告已保存: {report_name}")
+
+    quality_passed = not any(has_quality_issue(r) for r in results)
+    try:
+        context_result = write_report_context(
+            results=results,
+            report_type=report_type,
+            source_file=file_path,
+            market_sentiment=sentiment,
+            mail_concepts=concepts,
+            report_name=report_name,
+            trade_date=dt.now(SGT).strftime("%Y-%m-%d"),
+            quality_passed=quality_passed,
+        )
+        print(
+            f"🧠 报告结构化上下文已处理: path={context_result['path']}, "
+            f"status={context_result['status']}, "
+            f"upgraded_latest={context_result['upgraded_latest']}, "
+            f"duplicate={context_result['is_duplicate']}, "
+            f"valid_stocks={context_result['valid_stock_count']}"
+        )
+    except Exception as e:
+        print(f"⚠️ 报告结构化上下文写入失败(不影响主报告): {e}")
+
     observe_ms("fusion.run.ms", (time.time()-run_t0)*1000)
     mark_success("fusion.run")
     push_telegram(report_name)

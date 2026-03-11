@@ -1,9 +1,10 @@
 """
 [V8.0] 盘后自我复盘系统 (Self Reflection)
-A-B-C 三元复盘逻辑:
+A-B-C-R 四元复盘逻辑:
   A = 昨晚邮件方针 (预判)
   B = 盘中模拟决策 (实操)
   C = 收盘实际结果 (上帝视角)
+  R = 昨晚报告结论 (战法/剧本/熔断线)
 
 运行方式: crontab 23:00 自动执行 或 /force_review 手动触发
 """
@@ -11,6 +12,7 @@ import os
 import json
 from core.config_loader import load_runtime_config
 from core.memory_guard import guarded_save
+from core.report_context_store import load_report_context, get_report_context_for_stock
 import re
 import logging
 import time
@@ -100,6 +102,82 @@ def _format_pct(value, default="N/A"):
         return f"{float(value):.2f}"
     except Exception:
         return default
+
+
+def _to_bool(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _safe_enum(value, allowed, default):
+    normalized = str(value or "").strip().upper()
+    return normalized if normalized in allowed else default
+
+
+def _build_report_summary(report_bundle):
+    selected_type = report_bundle.get("selected_type", "")
+    selected = report_bundle.get("selected", {}) or {}
+    if not selected:
+        return "无昨晚有效报告结论", selected_type, selected
+
+    scenarios = selected.get("scenarios", {}) or {}
+    summary = "\n".join([
+        f"- 选用来源: {selected_type or 'N/A'}",
+        f"- 昨晚结论: {selected.get('final_decision', 'N/A')}",
+        f"- 昨晚战法: {selected.get('trade_style', 'N/A')}",
+        f"- 昨晚主剧本: {scenarios.get('primary', 'N/A')}",
+        f"- 昨晚副剧本: {scenarios.get('secondary', 'N/A')}",
+        f"- 昨晚熔断线: {scenarios.get('circuit_breaker', 'N/A')}",
+        f"- 昨晚核心逻辑: {selected.get('reason', 'N/A')}",
+    ])
+    return summary, selected_type, selected
+
+
+def _normalize_reflection_payload(reflection):
+    if not isinstance(reflection, dict):
+        return None
+
+    verdict_enum = {"CORRECT", "WRONG", "MISSED", "LUCKY"}
+    report_verdict_enum = {"ALIGNED", "CONFLICT", "MISSING", "UNKNOWN"}
+    execution_alignment_enum = {"ALIGNED", "DEVIATED", "UNKNOWN"}
+
+    pattern_update = reflection.get("pattern_update")
+    if not isinstance(pattern_update, dict):
+        pattern_update = {}
+    memory_update = reflection.get("memory_update")
+    if not isinstance(memory_update, dict):
+        memory_update = {}
+
+    return {
+        **reflection,
+        "verdict": _safe_enum(reflection.get("verdict"), verdict_enum, "MISSED"),
+        "consistency": str(reflection.get("consistency", "")).strip() or "N/A",
+        "profit_if_acted": str(reflection.get("profit_if_acted", "")).strip() or "N/A",
+        "root_cause": str(reflection.get("root_cause", "")).strip() or "N/A",
+        "lesson": str(reflection.get("lesson", "")).strip() or "N/A",
+        "report_verdict": _safe_enum(
+            reflection.get("report_verdict"), report_verdict_enum, "UNKNOWN"
+        ),
+        "execution_alignment": _safe_enum(
+            reflection.get("execution_alignment"), execution_alignment_enum, "UNKNOWN"
+        ),
+        "report_error_reason": str(reflection.get("report_error_reason", "")).strip() or "none",
+        "execution_error_reason": str(reflection.get("execution_error_reason", "")).strip() or "none",
+        "pattern_update": {
+            "should_update": _to_bool(pattern_update.get("should_update")),
+            "pattern_key": str(pattern_update.get("pattern_key", "")).strip(),
+            "is_success": _to_bool(pattern_update.get("is_success")),
+            "description": str(pattern_update.get("description", "")).strip(),
+        },
+        "memory_update": {
+            "should_update": _to_bool(memory_update.get("should_update")),
+            "tag": str(memory_update.get("tag", "")).strip(),
+            "note": str(memory_update.get("note", "")).strip(),
+        },
+    }
 
 
 def call_llm_json_with_retry(client, model, prompt, context_tag, timeout_sec, max_retries):
@@ -217,7 +295,7 @@ def get_daily_close_data(codes):
 
 def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, max_retries=DEFAULT_LLM_MAX_RETRIES):
     """
-    调用 LLM 进行 A-B-C 三元复盘归因分析
+    调用 LLM 进行复盘归因分析（兼容旧路径，当前主流程使用轨迹版）
     返回结构化反思结果
     """
     plan_a = sim.get('context_fingerprint', {})
@@ -278,7 +356,15 @@ def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, m
     )
 
 
-def llm_reflect_trajectory(client, model, sims, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, max_retries=DEFAULT_LLM_MAX_RETRIES):
+def llm_reflect_trajectory(
+    client,
+    model,
+    sims,
+    result_c,
+    report_summary="无昨晚有效报告结论",
+    timeout_sec=DEFAULT_LLM_TIMEOUT,
+    max_retries=DEFAULT_LLM_MAX_RETRIES,
+):
     """
     轨迹级复盘：一只股票的全天决策故事
     替代逐条 llm_reflect，提供更深层的行为归因
@@ -312,6 +398,8 @@ def llm_reflect_trajectory(client, model, sims, result_c, timeout_sec=DEFAULT_LL
 **A (邮件方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
 **股票**: {name} ({code})
 **收盘结果(C)**: 涨跌幅 {pct}%, 收盘 {result_c.get('close', 'N/A')}
+**R (昨晚报告结论)**:
+{report_summary}
 
 **全天决策轨迹(B)** ({len(sims)}次观察, BUY={buy_count} WAIT={wait_count}):
 {chr(10).join(trajectory_lines)}
@@ -321,11 +409,16 @@ def llm_reflect_trajectory(client, model, sims, result_c, timeout_sec=DEFAULT_LL
 2. 决策方向变化(BUY→WAIT 或 WAIT→BUY)的时机和理由对不对？
 3. 如果全天单一方向(如全WAIT)：是正确回避还是错失窗口？
 4. 该股的"盘中脾气"规律？(早盘诱多→午后杀, 或低开→尾盘逆转)
+5. 比较 B 与 R：盘中决策是否沿着昨晚报告主剧本执行，还是偏离到副剧本/熔断线？
 
 **请严格输出 JSON**:
 {{
     "verdict": "CORRECT / WRONG / MISSED / LUCKY",
     "consistency": "B 是否遵守 A 的方针 (是/否 + 原因)",
+    "report_verdict": "ALIGNED / CONFLICT / MISSING / UNKNOWN",
+    "execution_alignment": "ALIGNED / DEVIATED / UNKNOWN",
+    "report_error_reason": "若 report_verdict=CONFLICT，填写冲突原因；否则填 none",
+    "execution_error_reason": "若 execution_alignment=DEVIATED，填写偏离原因；否则填 none",
     "profit_if_acted": "估算盈亏百分比",
     "root_cause": "归因分析 (环境/形态/随机)",
     "pattern_update": {{
@@ -528,6 +621,16 @@ def generate_report(reflections, simulations, daily_data):
         cd = daily_data.get(code, {})
         lines.append(f"- **收盘涨跌 (C)**: {_format_pct(cd.get('pct_change', 'N/A'))}%")
         lines.append(f"- **判定**: {ref.get('verdict', 'N/A')}")
+        lines.append(
+            f"- **R 对齐**: report={ref.get('report_verdict', 'UNKNOWN')} | "
+            f"execution={ref.get('execution_alignment', 'UNKNOWN')}"
+        )
+        report_error_reason = ref.get("report_error_reason", "none")
+        execution_error_reason = ref.get("execution_error_reason", "none")
+        if report_error_reason and str(report_error_reason).lower() != "none":
+            lines.append(f"- **报告偏差原因**: {report_error_reason}")
+        if execution_error_reason and str(execution_error_reason).lower() != "none":
+            lines.append(f"- **执行偏差原因**: {execution_error_reason}")
         lines.append(f"- **归因**: {ref.get('root_cause', 'N/A')}")
         lines.append(f"- **教训**: {ref.get('lesson', 'N/A')}")
         lines.append("")
@@ -615,6 +718,12 @@ def judge_day():
     llm_timeout_sec = _safe_int(config.get("REFLECTION_LLM_TIMEOUT_SEC", DEFAULT_LLM_TIMEOUT), DEFAULT_LLM_TIMEOUT)
     llm_max_retries = _safe_int(config.get("REFLECTION_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES), DEFAULT_LLM_MAX_RETRIES)
     max_runtime_sec = _safe_int(config.get("REFLECTION_MAX_RUNTIME_SEC", DEFAULT_MAX_RUNTIME_SEC), DEFAULT_MAX_RUNTIME_SEC)
+    enable_report_context_for_reflection = bool(config.get("ENABLE_REPORT_CONTEXT_FOR_REFLECTION", True))
+    report_context_store = {}
+    if enable_report_context_for_reflection:
+        report_context_store = load_report_context()
+    else:
+        logger.info("🧠 报告上下文接入关闭: ENABLE_REPORT_CONTEXT_FOR_REFLECTION=false")
 
     client = create_llm_client(config)
     model = config.get("LLM_MODEL", "gpt-4o-mini")
@@ -654,15 +763,32 @@ def judge_day():
 
         name = sims_group[0].get("name", "")
         logger.info(f"🔍 轨迹复盘: {name} ({code}) [{len(sims_group)}条记录]...")
+        report_bundle = {"selected_type": "", "selected": {}, "email": {}, "watchlist": {}}
+        report_summary = "无昨晚有效报告结论"
+        selected_report_type = ""
+        selected_report_ctx = {}
+        if enable_report_context_for_reflection:
+            report_bundle = get_report_context_for_stock(report_context_store, code)
+            report_summary, selected_report_type, selected_report_ctx = _build_report_summary(report_bundle)
+
         t0 = time.time()
         reflection = llm_reflect_trajectory(
             client,
             model,
             sims_group,
             result_c,
+            report_summary=report_summary,
             timeout_sec=llm_timeout_sec,
             max_retries=llm_max_retries,
         )
+        reflection = _normalize_reflection_payload(reflection)
+        if reflection:
+            reflection["_report_context_fingerprint"] = {
+                "exists": bool(selected_report_ctx),
+                "selected_type": selected_report_type,
+                "email_exists": bool(report_bundle.get("email")),
+                "watchlist_exists": bool(report_bundle.get("watchlist")),
+            }
         llm_elapsed = time.time() - t0
         llm_elapsed_sum += llm_elapsed
         processed += 1
