@@ -66,9 +66,27 @@ class FusionStrategy:
             normalized[mapped_key] = value
         return normalized
 
-    def _build_dynamic_thresholds(self, quant_data, history_csv):
+    def _get_price_limit_pct(self, symbol, name=""):
+        code = str(symbol or "")
+        stock_name = str(name or "").upper()
+
+        # ST stocks are typically under 5% daily price limit on mainland exchanges.
+        if "ST" in stock_name:
+            return 5.0
+
+        # ChiNext/STAR use 20%. Beijing board can reach 30%.
+        if code.startswith(("300", "301", "688", "689")):
+            return 20.0
+        if code.startswith(("4", "8")):
+            return 30.0
+
+        # Default main board limit.
+        return 10.0
+
+    def _build_dynamic_thresholds(self, symbol, name, quant_data, history_csv):
         current_price = self._safe_float(quant_data.get("current_price"), 0.0)
         semantic_tags = quant_data.get("semantic_tags", {}) or {}
+        board_limit_pct = self._get_price_limit_pct(symbol, name)
 
         support_levels = quant_data.get("support_levels") or []
         resistance_levels = quant_data.get("resistance_levels") or []
@@ -108,12 +126,19 @@ class FusionStrategy:
                 else:
                     final_stop_loss = 0.01
 
+            # Hard guardrail: dynamic thresholds must never exceed board price limits.
+            weak_cap = max(0.8, board_limit_pct - 0.9)
+            weak_open_pct = self._clamp(weak_open_pct, 0.8, weak_cap)
+            panic_gap_pct = self._clamp(panic_gap_pct, weak_open_pct + 0.8, board_limit_pct)
+
             if panic_gap_pct <= weak_open_pct + 0.8:
-                panic_gap_pct = weak_open_pct + 0.9
+                weak_open_pct = self._clamp(weak_open_pct, 0.8, max(0.8, board_limit_pct - 0.8))
+                panic_gap_pct = self._clamp(board_limit_pct, weak_open_pct + 0.8, board_limit_pct)
 
             return {
                 "weak_open_pct": round(weak_open_pct, 2),
                 "panic_gap_pct": round(panic_gap_pct, 2),
+                "board_limit_pct": round(board_limit_pct, 2),
                 "reclaim_price": round(reclaim_price, 2),
                 "breakout_confirm_price": round(breakout_confirm_price, 2),
                 "stop_loss_price": round(final_stop_loss, 2),
@@ -124,6 +149,8 @@ class FusionStrategy:
                     "one_word_days": int(one_word_days),
                     "is_demon": is_demon,
                     "is_impulse": is_impulse,
+                    "symbol": str(symbol or ""),
+                    "price_limit_pct": round(board_limit_pct, 2),
                     "vol_ratio_today": round(vol_ratio_today, 2),
                     "vol_ratio_5d": round(vol_ratio_5d, 2),
                     "used_fallback": bool(used_fallback),
@@ -282,7 +309,7 @@ class FusionStrategy:
         except Exception:
             current_date = datetime.date.today().strftime("%Y-%m-%d")
 
-        dynamic_thresholds = self._build_dynamic_thresholds(quant_data, history_csv)
+        dynamic_thresholds = self._build_dynamic_thresholds(symbol, name, quant_data, history_csv)
         dt_meta = dynamic_thresholds.get("_meta", {})
         used_fallback_literal = "true" if dt_meta.get("used_fallback") else "false"
 
@@ -405,11 +432,13 @@ class FusionStrategy:
         **严禁"废话文学"！** 不准写"若高开则A，若低开则B"的平铺式剧本。必须**敢于表态、分清主次**。
 
         **动态阈值锚点 (必须引用，不得再使用固定 -3%/-5%)**:
+        * 该股涨跌停上限: ±{dynamic_thresholds['board_limit_pct']}%
         * 弱分歧低开阈值: -{dynamic_thresholds['weak_open_pct']}%
         * 失控低开阈值: -{dynamic_thresholds['panic_gap_pct']}%
         * 弱转强确认价: {dynamic_thresholds['reclaim_price']}
         * 续强确认价: {dynamic_thresholds['breakout_confirm_price']}
         * 熔断价: {dynamic_thresholds['stop_loss_price']}
+        * **硬约束**：任何“低开/高开/涨跌幅阈值”描述都不得超过该股涨跌停上限。
 
         请按以下结构输出（必须引用具体点位 支撑{quant_data['support_levels']} / 压力{quant_data['resistance_levels']}）：
 
@@ -453,6 +482,7 @@ class FusionStrategy:
             "dynamic_thresholds": {{
                 "weak_open_pct": {dynamic_thresholds['weak_open_pct']},
                 "panic_gap_pct": {dynamic_thresholds['panic_gap_pct']},
+                "board_limit_pct": {dynamic_thresholds['board_limit_pct']},
                 "reclaim_price": {dynamic_thresholds['reclaim_price']},
                 "breakout_confirm_price": {dynamic_thresholds['breakout_confirm_price']},
                 "stop_loss_price": {dynamic_thresholds['stop_loss_price']},
