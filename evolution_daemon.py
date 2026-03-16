@@ -20,6 +20,7 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
+from zoneinfo import ZoneInfo
 
 import akshare as ak
 import pandas as pd
@@ -60,6 +61,10 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / "data"
+EMAIL_STOCKS_PATH = BASE_DIR / "email_stocks.json"
+ROTATION_POOL_PATH = DATA_DIR / "rotation_pool.json"
+ROTATION_POOL_MAX_AGE_HOURS = int(os.getenv("ROTATION_POOL_MAX_AGE_HOURS", "36"))
+SGT = ZoneInfo("Asia/Singapore")
 
 
 # ==================== 工具函数 ====================
@@ -110,37 +115,89 @@ def is_trading_time():
     return morning or afternoon
 
 
+def _extract_codes(payload, key="codes"):
+    """从 dict/list 结构中抽取 6 位股票代码。"""
+    if isinstance(payload, list):
+        raw = payload
+    elif isinstance(payload, dict):
+        raw = payload.get(key, [])
+    else:
+        raw = []
+
+    out = []
+    for item in raw:
+        code = str(item).strip()
+        if re.fullmatch(r"\d{6}", code):
+            out.append(code)
+    return out
+
+
+def _is_rotation_pool_fresh(rotation_data):
+    """
+    轮动池新鲜度判断：
+    1) trade_date == today（SGT）
+    2) 或 generated_at 距今 <= ROTATION_POOL_MAX_AGE_HOURS
+    """
+    if not isinstance(rotation_data, dict):
+        return False
+
+    now = datetime.now(SGT)
+
+    trade_date = str(rotation_data.get("trade_date", "")).strip()
+    if trade_date:
+        try:
+            td = datetime.strptime(trade_date, "%Y-%m-%d").date()
+            if td == now.date():
+                return True
+        except Exception:
+            pass
+
+    generated_at = str(rotation_data.get("generated_at", "")).strip()
+    if generated_at:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                gt = datetime.strptime(generated_at[:19], fmt)
+                age_hours = (now.replace(tzinfo=None) - gt).total_seconds() / 3600
+                if age_hours <= ROTATION_POOL_MAX_AGE_HOURS:
+                    return True
+            except Exception:
+                continue
+
+    return False
+
+
 def get_watch_list():
     """
-    获取监控池:
+    获取监控池（统一链路）:
     - B类: 自选股 (target_stocks.json)
-    - A类: 邮件股 (data/market_sentiment.json 中的 hot_stocks)
+    - A类当日: email_stocks.json.codes
+    - A类轮动: data/rotation_pool.json.selected_codes（新鲜时）
+    - 兼容 fallback: data/market_sentiment.json.hot_stocks
     """
-    stocks = set()
+    target_codes = _extract_codes(load_json(BASE_DIR / "target_stocks.json"), key="codes")
+    email_codes = _extract_codes(load_json(EMAIL_STOCKS_PATH), key="codes")
 
-    # B类: 自选股
-    target_path = BASE_DIR / "target_stocks.json"
-    if target_path.exists():
-        try:
-            with open(target_path) as f:
-                data = json.load(f)
-                for code in data.get("codes", []):
-                    stocks.add(str(code).strip())
-        except Exception:
-            pass
+    rotation_codes = []
+    rotation_data = load_json(ROTATION_POOL_PATH)
+    if _is_rotation_pool_fresh(rotation_data):
+        rotation_codes = _extract_codes(rotation_data, key="selected_codes")
+        if not rotation_codes:
+            rotation_codes = _extract_codes(rotation_data, key="codes")
+    else:
+        logger.info("ℹ️ rotation_pool 不新鲜或不存在，跳过轮动扩池")
 
-    # A类: 邮件热门股
-    sentiment_path = DATA_DIR / "market_sentiment.json"
-    if sentiment_path.exists():
-        try:
-            with open(sentiment_path) as f:
-                data = json.load(f)
-                for code in data.get("hot_stocks", []):
-                    stocks.add(str(code).strip())
-        except Exception:
-            pass
+    legacy_hot = []
+    legacy = load_json(DATA_DIR / "market_sentiment.json")
+    if isinstance(legacy, dict):
+        legacy_hot = _extract_codes({"codes": legacy.get("hot_stocks", [])}, key="codes")
 
-    return list(stocks)
+    stocks = sorted(set(target_codes) | set(email_codes) | set(rotation_codes) | set(legacy_hot))
+
+    logger.info(
+        "📋 监控池组成: target=%d email=%d rotation=%d legacy=%d total=%d",
+        len(target_codes), len(email_codes), len(rotation_codes), len(legacy_hot), len(stocks)
+    )
+    return stocks
 
 
 def fetch_history_batch(codes):
