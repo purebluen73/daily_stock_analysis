@@ -113,6 +113,7 @@ def build_stock_context_item(item):
     return {
         "code": code,
         "name": name,
+        "source": str(item.get("source", "unknown")),
         "trade_style": w.get("trade_style", ""),
         "final_decision": w.get("final_decision", ""),
         "confidence": w.get("confidence", 0),

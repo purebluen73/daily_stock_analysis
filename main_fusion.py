@@ -1,19 +1,14 @@
 import pathlib
-from concept_db import get_concept_tag
 import json
 import os
 import datetime
-from datetime import datetime as dt
 import requests
 import time
+from datetime import datetime as dt
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# === Heartbeat for Watchdog ===
-HEARTBEAT_FILE = pathlib.Path(__file__).parent / '.heartbeat'
-def update_heartbeat(): 
-    try: HEARTBEAT_FILE.touch()
-    except: pass
+from concept_db import get_concept_tag
 from data_fetcher import get_500day_csv, get_market_summary, get_stock_news, get_stock_name
 from stock_analyzer import StockTrendAnalyzer
 from llm_strategy import FusionStrategy
@@ -21,23 +16,48 @@ from core.config_loader import load_runtime_config
 from core.metrics import inc, observe_ms, mark_success
 from core.risk_control import apply_risk_policy
 from core.report_context_store import write_report_context
+from core.rotation_pool import build_rotation_pool
+
+# === Heartbeat for Watchdog ===
+HEARTBEAT_FILE = pathlib.Path(__file__).parent / ".heartbeat"
+
+
+def update_heartbeat():
+    try:
+        HEARTBEAT_FILE.touch()
+    except Exception:
+        pass
+
 
 CFG = load_runtime_config()
 SGT = ZoneInfo("Asia/Singapore")
+ROTATION_TIME_BUDGET_SEC = int(os.getenv("ROTATION_TIME_BUDGET_SEC", "420"))
+ROTATION_LOOKBACK_DAYS = int(os.getenv("ROTATION_LOOKBACK_DAYS", "5"))
+ROTATION_MAX_POOL = int(os.getenv("ROTATION_MAX_POOL", "10"))
+
 
 def push_telegram(file_path):
     token = CFG.get("TG_BOT_TOKEN")
     chat_id = CFG.get("TG_CHAT_ID")
-    if not token or not chat_id: return
+    if not token or not chat_id:
+        return
+
     try:
         url = f"https://api.telegram.org/bot{token}/sendDocument"
-        requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data={
-            "chat_id": chat_id, "text": f"📅 A股威科夫战法日报 ({datetime.date.today()})\n包含分时实战剧本 👇"
-        }, timeout=10)
-        with open(file_path, 'rb') as f:
-            requests.post(url, data={'chat_id': chat_id}, files={'document': f}, timeout=30)
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data={
+                "chat_id": chat_id,
+                "text": f"📅 A股威科夫战法日报 ({datetime.date.today()})\n包含分时实战剧本 👇",
+            },
+            timeout=10,
+        )
+        with open(file_path, "rb") as f:
+            requests.post(url, data={"chat_id": chat_id}, files={"document": f}, timeout=30)
         print("✅ 推送成功")
-    except Exception as e: print(f"❌ 推送失败: {e}")
+    except Exception as e:
+        print(f"❌ 推送失败: {e}")
+
 
 def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment):
     try:
@@ -45,15 +65,29 @@ def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment)
         if df is None:
             name = get_stock_name(code)
             raise ValueError("数据停更/退市")
+
         news = get_stock_news(code)
         quant = analyzer.analyze(df, code)
         wyckoff = brain.analyze(code, name, quant.to_dict(), csv, news, mail_concepts, market_sentiment)
         wyckoff = apply_risk_policy(wyckoff, quant.to_dict(), CFG)
         print(f"   ✅ 完成: {name}")
-        return {"is_error": False, "code": code, "name": name, "news": news, "quant": quant, "wyckoff": wyckoff}
+        return {
+            "is_error": False,
+            "code": code,
+            "name": name,
+            "news": news,
+            "quant": quant,
+            "wyckoff": wyckoff,
+        }
     except Exception as e:
         print(f"   ❌ 失败: {code} {e}")
-        return {"is_error": True, "code": code, "name": code, "error": str(e)}
+        return {
+            "is_error": True,
+            "code": code,
+            "name": code,
+            "error": str(e),
+        }
+
 
 def _is_na(v):
     if v is None:
@@ -62,14 +96,15 @@ def _is_na(v):
         return v.strip().upper() in {"N/A", "NA", "NONE", ""}
     return False
 
+
 def has_quality_issue(item):
     """强制审核：检查会污染报告/复盘的 N/A 字段。"""
     if item.get("is_error"):
         return True
+
     w = item.get("wyckoff", {}) or {}
     scenarios = w.get("scenarios", {}) or {}
 
-    # 兼容老字段名
     primary = scenarios.get("primary", scenarios.get("open"))
     secondary = scenarios.get("secondary", scenarios.get("intraday"))
     circuit = scenarios.get("circuit_breaker", scenarios.get("close"))
@@ -88,48 +123,102 @@ def has_quality_issue(item):
     ]
     return any(_is_na(x) for x in required)
 
-def generate_report(results, market_sum, duration, sentiment):
-    # Load stock-concept mapping
-    stock_concepts = {}
+
+def _load_codes_file(path):
+    if not os.path.exists(path):
+        return []
     try:
-        if os.path.exists("email_stocks.json"):
-            with open("email_stocks.json") as f: stock_concepts = json.load(f).get("stock_concepts", {})
-    except: pass
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [str(x).strip() for x in data if str(x).strip()]
+        if isinstance(data, dict):
+            return [str(x).strip() for x in data.get("codes", []) if str(x).strip()]
+    except Exception:
+        return []
+    return []
+
+
+def _rotation_budget_ok(start_ts):
+    elapsed = time.time() - start_ts
+    remain = ROTATION_TIME_BUDGET_SEC - elapsed
+    if remain < 120:
+        print(f"⏱️ 跳过轮动分析：预算不足，elapsed={elapsed:.1f}s remain={remain:.1f}s")
+        return False
+    return True
+
+
+def generate_report(results, market_sum, duration, sentiment, rotation_meta=None):
     md = [f"# 📅 A股威科夫龙头战法日报 ({datetime.date.today()})"]
     md.append(f"⏱️ 耗时: {duration:.1f}s | 分析: {len(results)}只")
     md.append(market_sum)
-    
-    # === 新增：作战方针与图例 ===
+
     md.append(f"\n### ⚔️ 今日作战方针\n> **{sentiment}**\n")
-    md.append("""### 📖 威科夫阶段速查表
+
+    if rotation_meta and rotation_meta.get("selected_codes"):
+        md.append("\n### 🔁 轮动低吸池（近5日）")
+        md.append(
+            f"- 候选数: {len(rotation_meta.get('selected_codes', []))} | "
+            f"lookback: {rotation_meta.get('lookback_days')} 天"
+        )
+        if rotation_meta.get("rotation_meta"):
+            top_meta = []
+            for item in rotation_meta.get("rotation_meta", [])[:8]:
+                concept = item.get("concept", "")
+                concept_tag = f"({concept})" if concept else ""
+                top_meta.append(f"{item.get('code')}[{item.get('score')}] {concept_tag}".strip())
+            md.append(f"- Top: {'; '.join(top_meta)}")
+        else:
+            md.append(f"- 标的: {', '.join(rotation_meta.get('selected_codes', []))}")
+
+    md.append(
+        """### 📖 威科夫阶段速查表
 * **Phase A**: 停止行为 (PS, SC, AR)
 * **Phase B**: 因果构建 (震荡吸筹)
 * **Phase C**: 测试确认 (Spring/LPS)
 * **Phase D**: 趋势形成 (SOS/JAC)
 * **Phase E**: 主升/主跌 (Markup)
----""")
-    
-    results.sort(key=lambda x: (not x.get('quant', {}).is_demon if not x.get('is_error') else True, x['code']))
-    
-    for item in results:
-        if item.get('is_error'):
-            md.append(f"## ❌ {item['name']}\n> 🚫 {item['error']}\n---"); continue
-            
-        q = item['quant']
-        w = item['wyckoff']
-        scenarios = w.get('scenarios', {})
-        
-        icon = "⚪"
-        dec = w.get('final_decision','WAIT')
-        if "BUY" in dec: icon = "🟢"
-        if "HOLD" in dec: icon = "🔥"
-        if "SELL" in dec: icon = "⚫"
-        
-        demon_tag = "👹 **妖股认证 (6天4板)**" if q.is_demon else ""
-        
-        card = f"""
-## {icon} {item['name']} ({item['code']}) {get_concept_tag(item["code"])} {demon_tag}
+---"""
+    )
 
+    results.sort(
+        key=lambda x: (
+            not getattr(x.get("quant"), "is_demon", False) if not x.get("is_error") else True,
+            x["code"],
+        )
+    )
+
+    for item in results:
+        if item.get("is_error"):
+            md.append(f"## ❌ {item['name']}\n> 🚫 {item['error']}\n---")
+            continue
+
+        q = item["quant"]
+        w = item["wyckoff"]
+        scenarios = w.get("scenarios", {})
+
+        icon = "⚪"
+        dec = w.get("final_decision", "WAIT")
+        if "BUY" in dec:
+            icon = "🟢"
+        if "HOLD" in dec:
+            icon = "🔥"
+        if "SELL" in dec:
+            icon = "⚫"
+
+        source = item.get("source", "unknown")
+        source_desc = {
+            "email": "A类-当日邮件",
+            "rotation_pool": "A类-轮动池",
+            "watchlist": "B类-自选池",
+        }.get(source, source)
+
+        demon_tag = "👹 **妖股认证 (6天4板)**" if q.is_demon else ""
+
+        card = f"""
+## {icon} {item['name']} ({item['code']}) {get_concept_tag(item['code'])} {demon_tag}
+
+**🧭 来源**: `{source}` ({source_desc})
 **🎯 交易风格**: **{w.get('trade_style', 'N/A')}**
 **💡 决策**: `{dec}` (置信度: {w.get('confidence')}% | 乖离: {q.bias_ma5:.2f}%)
 
@@ -158,62 +247,94 @@ def generate_report(results, market_sum, duration, sentiment):
 """
         md.append(card)
         md.append("---")
+
     return "\n".join(md)
+
 
 def run(file_path="email_stocks.json", report_type="email"):
     """
     运行分析
-    report_type: "email" -> X月X日分析.md, "watchlist" -> X月X日监控列表分析.md
+    report_type:
+    - email -> X月X日分析.md
+    - watchlist -> X月X日自选股报告.md
     """
     start_time = time.time()
-    print("🚀 启动 V5.8 引擎...")
+    print("🚀 启动 V10 引擎...")
     run_t0 = time.time()
     inc("fusion.run.total")
-    
+
     codes, concepts, sentiment = [], [], "无"
     if os.path.exists(file_path):
         try:
-            with open(file_path) as f:
+            with open(file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                if isinstance(data, list): codes = data
+                if isinstance(data, list):
+                    codes = [str(x).strip() for x in data if str(x).strip()]
                 elif isinstance(data, dict):
-                    codes = data.get("codes", [])
+                    codes = [str(x).strip() for x in data.get("codes", []) if str(x).strip()]
                     concepts = data.get("mail_concepts", [])
                     sentiment = data.get("market_sentiment", "无")
-        except: pass
-    
-    if not codes: print(f"⚠️ {file_path} 无数据"); return None
+        except Exception:
+            pass
 
-    print(f"📋 目标: {len(codes)} 只 | 🔥 方针: {sentiment}")
-    
-    # === [Ver 6.3] 情报共享：如果跑的是监控列表，强制去偷看一眼邮件情报 ===
+    if not codes:
+        print(f"⚠️ {file_path} 无数据")
+        return None
+
+    print(f"📋 初始目标: {len(codes)} 只 | 🔥 方针: {sentiment}")
+
     if report_type == "watchlist":
         try:
-            with open("email_stocks.json") as f:
+            with open("/opt/daily_stock_analysis/email_stocks.json", "r", encoding="utf-8") as f:
                 email_data = json.load(f)
                 sentiment = email_data.get("market_sentiment", "无")
-                concepts = email_data.get("mail_concepts", [])  # [Fix] 读取热门概念
-                print(f"🕵️ 偷看邮件情报成功，注入方针: {sentiment}，概念: {concepts}")
-        except: 
+                concepts = email_data.get("mail_concepts", [])
+                print(f"🕵️ 注入邮件情报成功: {sentiment} | 概念: {concepts}")
+        except Exception:
             print("⚠️ 无法读取邮件情报，将使用默认方针")
+
+    source_map = {}
+    default_source = "watchlist" if report_type == "watchlist" else "email"
+    for c in codes:
+        source_map[c] = default_source
+
+    rotation_meta = None
+    if report_type == "email" and _rotation_budget_ok(start_time):
+        watchlist_codes = _load_codes_file("/opt/daily_stock_analysis/target_stocks.json")
+        exclude_codes = set(codes) | set(watchlist_codes)
+
+        rotation_meta = build_rotation_pool(
+            lookback_days=ROTATION_LOOKBACK_DAYS,
+            max_pool_size=ROTATION_MAX_POOL,
+            exclude_codes=exclude_codes,
+        )
+
+        rotation_codes = [str(x).strip() for x in rotation_meta.get("selected_codes", []) if str(x).strip()]
+        if rotation_codes:
+            print(f"🔁 轮动池追加: {len(rotation_codes)} 只 -> {rotation_codes}")
+            for rc in rotation_codes:
+                if rc not in source_map:
+                    source_map[rc] = "rotation_pool"
+                    codes.append(rc)
 
     analyzer = StockTrendAnalyzer()
     brain = FusionStrategy()
-    
-    # 传递 concepts 给 data_fetcher 做兜底
+
     market = get_market_summary(fallback_concepts=concepts)
-    
+
     results = []
-    update_heartbeat()  # [Watchdog] Before starting LLM analysis
-    print("⚡ 5线程并发执行...")
+    update_heartbeat()
+    print(f"⚡ 5线程并发执行，总标的: {len(codes)}")
     with ThreadPoolExecutor(max_workers=5) as ex:
         futures = {ex.submit(process_single_stock, c, analyzer, brain, concepts, sentiment): c for c in codes}
-        for f in as_completed(futures):  # 无超时，依赖外部心跳监控
-            update_heartbeat()  # [Watchdog] Signal alive during analysis
-            res = f.result()  # 无超时
-            if res: results.append(res)
+        for f in as_completed(futures):
+            update_heartbeat()
+            res = f.result()
+            if res:
+                code = str(res.get("code", "")).strip()
+                res["source"] = source_map.get(code, default_source)
+                results.append(res)
 
-    # === [V8.1] 强制审核：发现 N/A 结果则重抓重写，避免污染复盘素材 ===
     max_retry_rounds = 2
     for round_idx in range(1, max_retry_rounds + 1):
         bad_items = [r for r in results if has_quality_issue(r)]
@@ -221,20 +342,30 @@ def run(file_path="email_stocks.json", report_type="email"):
             break
 
         bad_codes = [r.get("code") for r in bad_items]
-        print(f"🔎 强制审核发现 {len(bad_codes)} 只存在 N/A/异常，开始第 {round_idx} 轮重试: {bad_codes}")
+        print(f"🔎 强制审核发现 {len(bad_codes)} 只异常，第 {round_idx} 轮重试: {bad_codes}")
 
         code_to_item = {r.get("code"): r for r in results}
         for code in bad_codes:
             retry_item = process_single_stock(code, analyzer, brain, concepts, sentiment)
-            # 用最新重试结果覆盖旧结果
+            retry_item["source"] = source_map.get(str(code), default_source)
             code_to_item[code] = retry_item
             update_heartbeat()
             time.sleep(0.2)
 
-        # 保持原 codes 顺序，避免报告排序抖动
-        results = [code_to_item.get(c, {"is_error": True, "code": c, "name": c, "error": "重试映射缺失"}) for c in codes]
+        results = [
+            code_to_item.get(
+                c,
+                {
+                    "is_error": True,
+                    "code": c,
+                    "name": c,
+                    "error": "重试映射缺失",
+                    "source": source_map.get(c, default_source),
+                },
+            )
+            for c in codes
+        ]
 
-    # 多轮重试后仍不达标的项，强制降级为错误卡片，禁止输出 N/A 内容
     final_bad = [r for r in results if has_quality_issue(r)]
     if final_bad:
         for i, item in enumerate(results):
@@ -245,24 +376,23 @@ def run(file_path="email_stocks.json", report_type="email"):
                     "is_error": True,
                     "code": code,
                     "name": name,
-                    "error": "质量审核失败：多轮重试后仍存在 N/A 字段"
+                    "error": "质量审核失败：多轮重试后仍存在 N/A 字段",
+                    "source": item.get("source", default_source),
                 }
-        print(f"⚠️ 仍有 {len(final_bad)} 只未通过质量审核，已转为错误卡片，阻止 N/A 报告入库")
-            
+        print(f"⚠️ 仍有 {len(final_bad)} 只未通过质量审核，已转错误卡片")
+
     duration = time.time() - start_time
-    
-    # [Ver 6.4] 文件名规范化
+
     today = datetime.date.today()
     if report_type == "watchlist":
-        # 模式 B：监控列表 -> X月XX日自选股报告.md
         report_name = f"{today.month}月{today.day}日自选股报告.md"
     else:
-        # 模式 A：邮件分析 -> X月XX日分析.md
         report_name = f"{today.month}月{today.day}日分析.md"
-    
-    report = generate_report(results, market, duration, sentiment)
-    
-    with open(report_name, "w", encoding='utf-8') as f: f.write(report)
+
+    report = generate_report(results, market, duration, sentiment, rotation_meta=rotation_meta)
+
+    with open(report_name, "w", encoding="utf-8") as f:
+        f.write(report)
     print(f"📄 报告已保存: {report_name}")
 
     quality_passed = not any(has_quality_issue(r) for r in results)
@@ -287,14 +417,16 @@ def run(file_path="email_stocks.json", report_type="email"):
     except Exception as e:
         print(f"⚠️ 报告结构化上下文写入失败(不影响主报告): {e}")
 
-    observe_ms("fusion.run.ms", (time.time()-run_t0)*1000)
+    observe_ms("fusion.run.ms", (time.time() - run_t0) * 1000)
     mark_success("fusion.run")
     push_telegram(report_name)
     return report_name
 
+
 def run_watchlist():
     """分析监控列表"""
     return run("target_stocks.json", report_type="watchlist")
+
 
 if __name__ == "__main__":
     run()

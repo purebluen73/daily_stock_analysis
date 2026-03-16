@@ -40,3 +40,5 @@ target_stocks.json
 email_stocks.json
 config.toml
 data/report_strategy_context.json
+data/email_history.json
+data/rotation_pool.json
