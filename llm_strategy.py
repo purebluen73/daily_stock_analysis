@@ -328,7 +328,8 @@ class FusionStrategy:
                             continue
                         _wr_val = _pv.get("win_rate")
                         _tc = _pv.get("total_calls", 0)
-                        if _wr_val is None or _tc < 3:
+                        # V8.1: 降至 2（仅影响报告侧分级措辞，非盘中主链路）
+                        if _wr_val is None or _tc < 2:
                             continue
                         _wr = _wr_val * 100
                         _sc = _pv.get("success_calls", 0)

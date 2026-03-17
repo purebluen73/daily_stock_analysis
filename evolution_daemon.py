@@ -286,9 +286,35 @@ def create_llm_client(config):
         return None
 
 
+_MAX_PATTERN_WARNINGS = 8  # 限制注入 prompt 的最大行数
+
+def _build_pattern_warnings(pattern_library):
+    """从 pattern_library 提取有效信号，按影响力排序，限制 Top-N。"""
+    if not pattern_library:
+        return ""
+    items = []
+    for pk, pv in pattern_library.items():
+        if not isinstance(pv, dict) or str(pk).startswith("__"):
+            continue
+        tc = pv.get("total_calls", 0)
+        if tc < 2:
+            continue
+        wr = pv.get("win_rate", 0) * 100
+        desc = str(pv.get("description", pk))[:30]
+        if wr < 30:
+            items.append((0, -tc, pk, f"⚠️强烈反对: {pk}({desc}) {tc}次胜率{wr:.0f}%"))
+        elif wr < 50:
+            items.append((1, -tc, pk, f"📊参考: {pk}({desc}) {tc}次胜率{wr:.0f}%"))
+        elif wr > 70:
+            items.append((2, -tc, pk, f"✅支持: {pk}({desc}) {tc}次胜率{wr:.0f}%"))
+    items.sort(key=lambda x: (x[0], x[1], x[2]))
+    selected = items[:_MAX_PATTERN_WARNINGS]
+    return "\n".join(x[3] for x in selected)
+
+
 # ==================== L3/L4: LLM 盘中推理 ====================
 
-def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None, report_summary="无昨晚有效报告结论"):
+def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None, report_summary="无昨晚有效报告结论", pattern_warnings=""):
     """
     L3/L4 推理层: 给出 BUY/WAIT/SELL 模拟决策
     [Fix V8.0.5] 注入作战方针 + 概念 + 身份提示
@@ -376,6 +402,14 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 **昨晚报告结论(R)**:
 {report_summary}
 
+**历史模式胜率 (V8.1)**:
+{pattern_warnings if pattern_warnings else "无历史模式信号"}
+
+**置信度校准**:
+- "⚠️强烈反对"类模式出现时，BUY confidence 不超过 40
+- WAIT 无明确利空时 confidence 应在 60-85，不给 95+
+- 只有确定性极高(涨停封死/跌停无量)才给 90+
+
 请严格输出 JSON：
 {{
   "action": "BUY / WAIT / SELL",
@@ -384,26 +418,33 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
   "confidence": 70
 }}"""
 
-    try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-            max_tokens=500
-        )
-        text = resp.choices[0].message.content
-        match = re.search(r'\{[^{}]*\}', text, re.DOTALL)
-        if match:
-            result = json.loads(match.group())
-            result.setdefault("action", "WAIT")
-            result.setdefault("identity", identity_hint)
-            result.setdefault("reason", "")
-            result.setdefault("confidence", 50)
-            return result
-    except Exception as e:
-        logger.error(f"LLM 盘中推理失败 ({code}): {e}")
+    max_retries = 2
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_tokens=500,
+                timeout=30,
+            )
+            text = resp.choices[0].message.content
+            match = re.search(r'\{[^{}]*\}', text, re.DOTALL)
+            if match:
+                result = json.loads(match.group())
+                result.setdefault("action", "WAIT")
+                result.setdefault("identity", identity_hint)
+                result.setdefault("reason", "")
+                result.setdefault("confidence", 50)
+                return result
+            logger.warning(f"⚠️ LLM 无 JSON ({code}) attempt={attempt}/{max_retries}")
+        except Exception as e:
+            logger.warning(f"⚠️ LLM 异常 ({code}) attempt={attempt}/{max_retries}: {e}")
 
-    return {"action": "WAIT", "identity": identity_hint, "reason": "LLM 调用失败", "confidence": 0}
+        if attempt < max_retries:
+            time.sleep(0.5 * (2 ** (attempt - 1)))
+
+    return {"action": "WAIT", "identity": identity_hint, "reason": "LLM降级", "confidence": 0}
 
 
 # ==================== 唤醒判定引擎 (8 Rules + Context Modifiers) ====================
@@ -817,6 +858,15 @@ def run_daemon():
                 stock_memory_all = load_json(DATA_DIR / "stock_memory.json")
                 memory = stock_memory_all.get(code, {})
 
+                pattern_library = load_json(DATA_DIR / "pattern_library.json")
+                pattern_warnings = _build_pattern_warnings(pattern_library)
+                warn_lines = [x for x in pattern_warnings.splitlines() if x.strip()]
+                top_keys = []
+                for w in warn_lines[:3]:
+                    m = re.search(r":\s*([^()]+)", w)
+                    top_keys.append(m.group(1).strip() if m else w[:24])
+                logger.info("📎 pattern_warnings_count=%d top_keys=%s", len(warn_lines), top_keys)
+
                 report_bundle = {"selected_type": "", "selected": {}, "email": {}, "watchlist": {}}
                 selected_report_type = ""
                 report_stock_ctx = {}
@@ -843,6 +893,7 @@ def run_daemon():
                     client, model, market_context, metrics, memory, code, name,
                     today_history=today_sim_cache.get(code, []),
                     report_summary=report_summary,
+                    pattern_warnings=pattern_warnings,
                 )
 
                 # === L5: 元认知落盘 (Snapshot) ===

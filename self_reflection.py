@@ -38,6 +38,41 @@ DEFAULT_LLM_TIMEOUT = 180
 DEFAULT_LLM_MAX_RETRIES = 2
 DEFAULT_MAX_RUNTIME_SEC = 5400
 
+# [V8.1] Pattern taxonomy (enum-only keys)
+PATTERN_TAXONOMY = {
+    "morning_trap_rebound": "Morning trap rebound that fails to confirm",
+    "false_reclaim_support": "False reclaim above support then fade",
+    "pressure_reject": "Rejected near resistance/pressure zone",
+    "afternoon_fade": "Afternoon bounce fades into close",
+    "weak_market_drag": "Weak market drags followers down",
+    "gap_down_panic_reversal": "Gap-down panic then intraday repair",
+    "vol_spike_fake_breakout": "Volume spike without follow-through",
+    "vol_spike_breakout": "Volume spike with valid breakout",
+    "trend_break_waterfall": "Trend break then waterfall selloff",
+    "gap_up_fail": "Gap-up exhaustion and fade",
+    "opening_pulse_fail": "Opening pulse quickly fails",
+    "opening_pulse_breakout": "Opening pulse confirms breakout",
+    "low_vol_grind_up": "Low-volume grind-up structure",
+    "high_open_fade": "High-open then intraday fade",
+    "oversold_repair": "Oversold repair bounce",
+    "resistance_breakout": "Resistance breakout with follow-up",
+    "support_breakdown": "Support breakdown confirmation",
+    "range_fake_break": "Range fake break then mean reversion",
+    "late_session_reversal": "Late-session reversal",
+    "news_driven_spike": "News-driven short spike",
+}
+
+ALLOWED_MEMORY_TAGS = {
+    "trap_prone",
+    "independent_alpha",
+    "early_panic_reversal",
+    "afternoon_only_breakout",
+    "pressure_rejection_no_chase",
+    "high_open_pulse_fade",
+    "oversold_repair_only",
+    "low_buy_responsive",
+}
+
 
 # ==================== 工具函数 ====================
 
@@ -340,7 +375,7 @@ def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, m
     }},
     "memory_update": {{
         "should_update": true/false,
-        "tag": "标签 (如 'trap_prone' / 'independent_alpha')",
+        "tag": "从以下选择: trap_prone / independent_alpha / early_panic_reversal / afternoon_only_breakout / pressure_rejection_no_chase / high_open_pulse_fade / oversold_repair_only / low_buy_responsive",
         "note": "记忆备注"
     }},
     "lesson": "一句话总结教训 (≤30字)"
@@ -429,7 +464,7 @@ def llm_reflect_trajectory(
     }},
     "memory_update": {{
         "should_update": true/false,
-        "tag": "标签 (如 'trap_prone' / 'independent_alpha')",
+        "tag": "从以下选择: trap_prone / independent_alpha / early_panic_reversal / afternoon_only_breakout / pressure_rejection_no_chase / high_open_pulse_fade / oversold_repair_only / low_buy_responsive",
         "note": "记忆备注"
     }},
     "lesson": "一句话总结教训 (≤30字)"
@@ -459,25 +494,60 @@ def _pick_representative_action(sims_group):
 
 # ==================== 记忆更新 ====================
 
+def _fuzzy_match_pattern_key(raw_key):
+    """模糊匹配：至少 2 个 token 交集才视为有效。"""
+    if not raw_key:
+        return None
+    raw_tokens = set(raw_key.replace("-", "_").split("_"))
+    best_key, best_score = None, 0
+    for enum_key in PATTERN_TAXONOMY:
+        score = len(raw_tokens & set(enum_key.split("_")))
+        if score > best_score:
+            best_score = score
+            best_key = enum_key
+    return best_key if best_score >= 2 else None
+
+
 def update_pattern_library(reflection, sim):
-    """根据复盘结果更新 pattern_library.json"""
+    """根据复盘结果更新 pattern_library.json
+    V8.1: 枚举化 + success 口径统一（不信任 LLM 的 is_success）
+    """
     pattern_update = reflection.get("pattern_update", {})
     if not pattern_update.get("should_update"):
         return
 
-    pattern_key = pattern_update.get("pattern_key", "unknown")
-    is_success = pattern_update.get("is_success", False)
+    raw_key = str(pattern_update.get("pattern_key", "")).strip().lower()
+    verdict = str(reflection.get("verdict", "")).upper()
+
+    # V8.1 Blocker Fix: verdict → success 确定性映射
+    # CORRECT → success=True, WRONG/MISSED → success=False, LUCKY → 不计入样本
+    verdict_map = {"CORRECT": True, "WRONG": False, "MISSED": False}
+    if verdict not in verdict_map:
+        logger.info(f"📚 Pattern skip: verdict={verdict} 不计入样本 (key={raw_key})")
+        return
+    is_success = verdict_map[verdict]
+
+    # V8.1: 枚举校验
+    if raw_key in PATTERN_TAXONOMY:
+        pattern_key = raw_key
+    else:
+        pattern_key = _fuzzy_match_pattern_key(raw_key)
+        if pattern_key:
+            logger.info(f"📚 Pattern key 归并: '{raw_key}' → '{pattern_key}'")
+        else:
+            logger.warning(f"⚠️ Pattern key '{raw_key}' 不在枚举表中且无法归并，跳过")
+            return
 
     library = load_json(DATA_DIR / "pattern_library.json")
 
     if pattern_key not in library:
         library[pattern_key] = {
-            "description": pattern_update.get("description", ""),
+            "description": PATTERN_TAXONOMY.get(pattern_key, pattern_update.get("description", "")),
             "total_calls": 0,
             "success_calls": 0,
             "win_rate": 0.0,
             "last_updated": "",
-            "examples": []
+            "examples": [],
         }
 
     entry = library[pattern_key]
@@ -487,27 +557,29 @@ def update_pattern_library(reflection, sim):
     entry["win_rate"] = round(entry["success_calls"] / entry["total_calls"], 3)
     entry["last_updated"] = datetime.now().strftime("%Y-%m-%d")
 
-    # 保留最近 10 个案例
+    # 保留 raw_verdict 用于审计追踪
     entry["examples"].append({
         "date": sim.get("timestamp", ""),
         "code": sim.get("code", ""),
         "action": sim.get("simulated_decision", ""),
-        "result": reflection.get("verdict", "")
+        "raw_verdict": verdict,
+        "is_success": is_success,
     })
     entry["examples"] = entry["examples"][-10:]
 
-    # 自动判定 verdict
     if entry["total_calls"] >= 5:
-        if entry["win_rate"] < 0.3:
-            entry["verdict"] = "AVOID"
-        elif entry["win_rate"] > 0.7:
-            entry["verdict"] = "TRUST"
-        else:
-            entry["verdict"] = "NEUTRAL"
+        entry["verdict"] = (
+            "AVOID" if entry["win_rate"] < 0.3
+            else "TRUST" if entry["win_rate"] > 0.7
+            else "NEUTRAL"
+        )
 
     ok = guarded_save(DATA_DIR / "pattern_library.json", library, kind="pattern")
     if ok:
-        logger.info(f"📚 Pattern 更新: {pattern_key} (胜率: {entry['win_rate']})")
+        logger.info(
+            f"📚 Pattern 更新: {pattern_key} total={entry['total_calls']} "
+            f"wr={entry['win_rate']} verdict_src={verdict}"
+        )
     else:
         logger.error(f"🚫 Pattern 写入被隔离: {pattern_key}")
 
@@ -535,8 +607,11 @@ def update_stock_memory(reflection, sim):
 
     entry = memories[code]
 
-    # 添加标签 (去重)
-    tag = memory_update.get("tag", "")
+    # 添加标签 (去重 + 枚举校验)
+    tag = str(memory_update.get("tag", "")).strip()
+    if tag and tag not in ALLOWED_MEMORY_TAGS:
+        logger.warning(f"⚠️ invalid_tag_skipped code={code} tag={tag}")
+        tag = ""
     if tag and tag not in entry["tags"]:
         entry["tags"].append(tag)
 
