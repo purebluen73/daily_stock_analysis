@@ -1,0 +1,1242 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import logging
+import random
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import akshare as ak
+import requests
+from openai import OpenAI
+
+from core.config_loader import load_runtime_config
+
+BASE_DIR = Path("/opt/daily_stock_analysis")
+DATA_DIR = BASE_DIR / "data"
+LOG_FILE = BASE_DIR / "evening_review.log"
+CACHE_FILE = DATA_DIR / "evening_review_cache.json"
+
+MARKET_TZ = dt.timezone(dt.timedelta(hours=8))
+TELEGRAM_CHAR_LIMIT = 3500
+LLM_MAX_RETRIES = 3
+TELEGRAM_MAX_RETRIES = 3
+TELEGRAM_DOC_CAPTION_LIMIT = 1024
+AK_MAX_RETRIES = 2
+AK_RETRY_BASE_SECONDS = 1.2
+MIN_SPOT_TOTAL = 1000
+MIN_CONCEPT_COUNT = 10
+
+TARGET_INDICES = {
+    "SH000001": {"name": "上证指数", "aliases": {"SH000001", "000001", "上证指数", "上证综指", "sh000001"}},
+    "SZ399001": {"name": "深证成指", "aliases": {"SZ399001", "399001", "深证成指", "sz399001"}},
+    "SZ399006": {"name": "创业板指", "aliases": {"SZ399006", "399006", "创业板指", "sz399006"}},
+}
+
+SYSTEM_PROMPT = (
+    "你是一个A股晚间解盘分析师，风格参考向北（邢者团队晚间解盘）。\n\n"
+    "你的分析框架：\n"
+    "第一层：情绪定调\n- 用成交额、红盘家数、K线形态、涨跌停情况判断市场情绪\n- 情绪5级：亢奋/正常/分歧/低迷/极度恐慌\n- 不使用任何传统技术指标（MACD/KDJ/RSI等）\n\n"
+    "第二层：题材轮动\n- 识别当日最强2-4个方向\n- 判断每个方向的生命周期：发酵爆发/强势抱团/高位分歧/退潮\n- 判断依据：龙头能否新高、有无补涨、跟风能否接力、板块容量\n\n"
+    "第三层：个股分层\n- 每个方向内按角色分层：容量核心 > 趋势大票 > 弹性票 > 补涨 > 观察\n- 每方向3-8只个股\n\n"
+    "策略输出：\n- 必须使用条件句（\"如果...则...\"、\"先看...再说\"）\n- 给出仓位建议（基于情绪级别：亢奋50%/正常80%/分歧60%/低迷20%/极度恐慌10%）\n- 给出明日关注点\n\n"
+    "风格要求：\n- 口语化，短句为主\n- 用\"看\"\"先看\"\"看看反馈\"引出标的\n- 禁用技术指标术语\n- 好行情不夸大，差行情可直白\n\n"
+    "输出格式要求：\n先输出JSON块（用```json包裹），然后输出正文。\n\n"
+    "JSON结构：\n{\n  \"title\": \"2-6字情绪标题\",\n  \"emotion\": \"亢奋|正常|分歧|低迷|极度恐慌\",\n  \"emotion_phase\": \"走强|稳定|转暖|转弱|冰点\",\n  \"confidence\": \"高|中|低\",\n  \"position_pct\": 0-100,\n  \"bias\": \"做多|条件做多|观望|防御|空仓|持股等待\"\n}\n\n"
+    "正文以\"嗨，大家好。\"开头。\n"
+    "正文以\"声明：文章只是个人复盘手记，文内提到的票仅为逻辑分享和盘面结构梳理，不构成投资或投机建议，买卖自行决策，结果自己负责。\"结尾。"
+)
+
+
+def setup_logger() -> logging.Logger:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+
+    logger = logging.getLogger("evening_review")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.handlers.clear()
+
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+
+    file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+
+    return logger
+
+
+def cfg_get(cfg: dict[str, str] | None, key: str, default: Any = None) -> Any:
+    if not cfg:
+        return default
+    value = cfg.get(key)
+    if isinstance(value, str):
+        value = value.strip()
+    return value if value not in (None, "") else default
+
+
+def to_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        if v != v:  # NaN
+            return None
+        return v
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    text = (
+        text.replace(",", "")
+        .replace("%", "")
+        .replace("＋", "+")
+        .replace("－", "-")
+        .replace("\u00a0", "")
+        .strip()
+    )
+    if not text or text.lower() in {"--", "nan", "none", "null"}:
+        return None
+
+    unit_match = re.fullmatch(r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*(万亿|亿|万)?", text)
+    if unit_match:
+        base = float(unit_match.group(1))
+        unit = unit_match.group(2)
+        multiplier = 1.0
+        if unit == "万":
+            multiplier = 1e4
+        elif unit == "亿":
+            multiplier = 1e8
+        elif unit == "万亿":
+            multiplier = 1e12
+        return base * multiplier
+
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def norm_code(value: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", str(value or "")).upper()
+
+
+def format_amount(value: float | None) -> str:
+    if value is None:
+        return "N/A"
+    return f"{value / 1e8:.2f}亿"
+
+
+def format_float(value: Any, digits: int = 2) -> str:
+    number = to_float(value)
+    if number is None:
+        return "N/A"
+    return f"{number:.{digits}f}"
+
+
+def format_int(value: Any) -> str:
+    number = to_float(value)
+    if number is None:
+        return "N/A"
+    return str(int(number))
+
+
+def pick_column(df: Any, candidates: list[str] | tuple[str, ...]) -> str | None:
+    if df is None or getattr(df, "empty", True):
+        return None
+    col_map = {str(col).strip().lower(): col for col in df.columns}
+    for candidate in candidates:
+        match = col_map.get(str(candidate).strip().lower())
+        if match is not None:
+            return match
+    return None
+
+
+def match_target_index(raw_code: str, raw_name: str) -> str | None:
+    name_upper = str(raw_name or "").strip().upper()
+    for code, meta in TARGET_INDICES.items():
+        for alias in meta["aliases"]:
+            alias_text = str(alias).strip()
+            if raw_code and raw_code == norm_code(alias_text):
+                return code
+            if name_upper and name_upper == alias_text.upper():
+                return code
+    return None
+
+
+def safe_collect(step: str, logger: logging.Logger, func: Callable[[], Any], fallback: Any) -> Any:
+    try:
+        logger.info("Collecting %s", step)
+        return func()
+    except Exception as exc:
+        logger.exception("%s failed: %s", step, exc)
+        return fallback() if callable(fallback) else fallback
+
+
+def retry_fetch(
+    step: str,
+    source: str,
+    logger: logging.Logger,
+    fetcher: Callable[[], Any],
+    retries: int = AK_MAX_RETRIES,
+) -> Any:
+    last_error: Exception | None = None
+
+    for attempt in range(1, retries + 1):
+        started_at = time.monotonic()
+        try:
+            result = fetcher()
+            logger.info(
+                "%s source=%s attempt=%s/%s success in %.2fs",
+                step,
+                source,
+                attempt,
+                retries,
+                time.monotonic() - started_at,
+            )
+            return result
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "%s source=%s attempt=%s/%s failed in %.2fs: %s",
+                step,
+                source,
+                attempt,
+                retries,
+                time.monotonic() - started_at,
+                exc,
+            )
+            if attempt >= retries:
+                break
+            sleep_seconds = min((AK_RETRY_BASE_SECONDS * attempt) + random.uniform(0.2, 0.8), 8.0)
+            time.sleep(sleep_seconds)
+
+    raise RuntimeError(f"{step} source={source} failed after {retries} attempts: {last_error}") from last_error
+
+
+def normalize_cached_spot_data(raw: dict[str, Any] | None) -> dict[str, Any]:
+    base = {
+        "total": None,
+        "advancers": None,
+        "decliners": None,
+        "flat": None,
+        "limit_up": None,
+        "limit_down": None,
+        "spot_lookup": {},
+        "source": "cache",
+    }
+    if not isinstance(raw, dict):
+        return base
+    merged = {**base, **raw}
+    if not isinstance(merged.get("spot_lookup"), dict):
+        merged["spot_lookup"] = {}
+    return merged
+
+
+def load_market_cache(logger: logging.Logger) -> dict[str, Any]:
+    if not CACHE_FILE.exists():
+        return {}
+
+    try:
+        raw = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Failed to load market cache %s: %s", CACHE_FILE, exc)
+        return {}
+
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_market_cache(cache_payload: dict[str, Any], logger: logging.Logger) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    temp_path = CACHE_FILE.with_name(f"{CACHE_FILE.name}.tmp")
+    temp_path.write_text(json.dumps(cache_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path.replace(CACHE_FILE)
+    logger.info("Market cache updated: %s", CACHE_FILE)
+
+
+def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _fallback() -> dict[str, Any]:
+        if isinstance(cached, dict) and cached.get("indices"):
+            logger.warning("Using cached index_data fallback")
+            return cached
+        return {"indices": {}, "turnover_total": None}
+
+    def _run() -> dict[str, Any]:
+        df = retry_fetch("index_data", "index_sina", logger, ak.stock_zh_index_spot_sina)
+        if df is None or df.empty:
+            raise RuntimeError("index_sina returned empty dataframe")
+
+        code_col = pick_column(df, ["代码", "symbol", "指数代码"])
+        name_col = pick_column(df, ["名称", "name", "指数名称"])
+        price_col = pick_column(df, ["最新价", "最新", "最新点位", "最新价格"])
+        change_pct_col = pick_column(df, ["涨跌幅", "涨跌幅%"])
+        change_col = pick_column(df, ["涨跌额", "涨跌"])
+        amount_col = pick_column(df, ["成交额", "成交金额", "amount"])
+
+        indices: dict[str, dict[str, Any]] = {}
+
+        for row in df.to_dict("records"):
+            raw_code = norm_code(row.get(code_col)) if code_col else ""
+            raw_name = str(row.get(name_col) or "").strip() if name_col else ""
+
+            matched = match_target_index(raw_code, raw_name)
+            if not matched:
+                continue
+
+            item = {
+                "name": TARGET_INDICES[matched]["name"],
+                "price": to_float(row.get(price_col)) if price_col else None,
+                "change_pct": to_float(row.get(change_pct_col)) if change_pct_col else None,
+                "change": to_float(row.get(change_col)) if change_col else None,
+                "amount": to_float(row.get(amount_col)) if amount_col else None,
+            }
+
+            if matched not in indices:
+                indices[matched] = item
+            else:
+                merged = indices[matched]
+                for key, value in item.items():
+                    if merged.get(key) is None and value is not None:
+                        merged[key] = value
+
+        cached_indices = (cached or {}).get("indices", {}) if isinstance(cached, dict) else {}
+        if isinstance(cached_indices, dict):
+            for code in TARGET_INDICES:
+                cached_item = cached_indices.get(code)
+                if not isinstance(cached_item, dict):
+                    continue
+                if code not in indices:
+                    indices[code] = cached_item
+                    continue
+                merged = indices[code]
+                for key, value in cached_item.items():
+                    if merged.get(key) is None and value is not None:
+                        merged[key] = value
+
+        priced_count = sum(
+            1
+            for code in TARGET_INDICES
+            if isinstance(indices.get(code, {}).get("price"), (int, float))
+        )
+        if priced_count < 2:
+            raise RuntimeError(f"index_data quality too low: priced_count={priced_count}")
+
+        turnover_values = [
+            indices.get("SH000001", {}).get("amount"),
+            indices.get("SZ399001", {}).get("amount"),
+        ]
+        valid_turnover = [v for v in turnover_values if isinstance(v, (int, float))]
+        turnover_total = sum(valid_turnover) if valid_turnover else None
+        if turnover_total is None and isinstance(cached, dict):
+            turnover_total = to_float(cached.get("turnover_total"))
+
+        return {"indices": indices, "turnover_total": turnover_total, "source": "index_sina"}
+
+    return safe_collect("index_data", logger, _run, _fallback)
+
+
+def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
+    if df is None or df.empty:
+        raise RuntimeError(f"{source} returned empty dataframe")
+
+    code_col = pick_column(df, ["代码", "symbol", "证券代码"])
+    name_col = pick_column(df, ["名称", "name", "证券简称"])
+    change_pct_col = pick_column(df, ["涨跌幅", "涨跌幅%", "涨跌幅(%)"])
+
+    if not code_col or not change_pct_col:
+        raise KeyError(f"{source} missing required columns: {list(df.columns)}")
+
+    advancers = 0
+    decliners = 0
+    flat = 0
+    limit_up = 0
+    limit_down = 0
+    spot_lookup: dict[str, dict[str, Any]] = {}
+
+    records = df.to_dict("records")
+    for row in records:
+        code = norm_code(row.get(code_col))
+        if not code:
+            continue
+
+        name = str(row.get(name_col) or "").strip() if name_col else ""
+        change_pct = to_float(row.get(change_pct_col))
+
+        if change_pct is None:
+            pass
+        elif change_pct == 0:
+            flat += 1
+        elif change_pct > 0:
+            advancers += 1
+        else:
+            decliners += 1
+
+        if change_pct is not None:
+            if change_pct >= 9.8:
+                limit_up += 1
+            if change_pct <= -9.8:
+                limit_down += 1
+
+        spot_lookup[code] = {"code": code, "name": name or None, "change_pct": change_pct}
+
+    total = len(records)
+    if total < MIN_SPOT_TOTAL:
+        raise RuntimeError(f"{source} quality too low: total={total}")
+
+    return {
+        "total": total,
+        "advancers": advancers,
+        "decliners": decliners,
+        "flat": flat,
+        "limit_up": limit_up,
+        "limit_down": limit_down,
+        "spot_lookup": spot_lookup,
+        "source": source,
+    }
+
+
+def collect_spot_data(logger: logging.Logger, cached: dict[str, Any] | None = None) -> dict[str, Any]:
+    cached_spot = normalize_cached_spot_data(cached)
+
+    def _fallback() -> dict[str, Any]:
+        if cached_spot.get("total"):
+            logger.warning("Using cached spot_data fallback")
+            return cached_spot
+        return cached_spot
+
+    def _run() -> dict[str, Any]:
+        sources: list[tuple[str, Callable[[], Any]]] = [
+            ("spot_em", ak.stock_zh_a_spot_em),
+            ("spot_legacy", ak.stock_zh_a_spot),
+        ]
+
+        errors: list[str] = []
+        for source, fetcher in sources:
+            try:
+                df = retry_fetch("spot_data", source, logger, fetcher)
+                parsed = parse_spot_dataframe(df, source)
+                logger.info(
+                    "spot_data selected source=%s total=%s advancers=%s decliners=%s",
+                    source,
+                    parsed.get("total"),
+                    parsed.get("advancers"),
+                    parsed.get("decliners"),
+                )
+                return parsed
+            except Exception as exc:
+                errors.append(f"{source}: {exc}")
+                logger.warning("spot_data source %s failed: %s", source, exc)
+
+        if cached_spot.get("total"):
+            logger.warning("All live spot sources failed; fallback to cache")
+            return cached_spot
+        raise RuntimeError(f"spot_data all sources failed: {' | '.join(errors)}")
+
+    return safe_collect("spot_data", logger, _run, _fallback)
+
+
+def collect_concept_constituents(
+    concept_name: str, spot_lookup: dict[str, Any], logger: logging.Logger
+) -> list[dict[str, Any]]:
+    try:
+        cons_df = retry_fetch(
+            "concept_constituents",
+            f"concept_cons_em:{concept_name}",
+            logger,
+            lambda: ak.stock_board_concept_cons_em(symbol=concept_name),
+            retries=1,
+        )
+    except Exception as exc:
+        logger.warning("Concept constituents failed for %s: %s", concept_name, exc)
+        return []
+
+    if cons_df is None or cons_df.empty:
+        return []
+
+    code_col = pick_column(cons_df, ["代码", "股票代码", "symbol"])
+    name_col = pick_column(cons_df, ["名称", "股票名称", "name"])
+    change_pct_col = pick_column(cons_df, ["涨跌幅", "涨跌幅%", "涨跌幅(%)"])
+
+    if not code_col:
+        return []
+
+    ranked: list[dict[str, Any]] = []
+    for row in cons_df.to_dict("records"):
+        code = norm_code(row.get(code_col))
+        if not code:
+            continue
+
+        spot_item = spot_lookup.get(code, {})
+        name = (
+            spot_item.get("name")
+            or (str(row.get(name_col) or "").strip() if name_col else "")
+            or code
+        )
+        change_pct = spot_item.get("change_pct")
+        if change_pct is None and change_pct_col:
+            change_pct = to_float(row.get(change_pct_col))
+        if change_pct is None:
+            continue
+
+        ranked.append({"code": code, "name": name, "change_pct": float(change_pct)})
+
+    ranked.sort(key=lambda item: item["change_pct"], reverse=True)
+    return ranked[:5]
+
+
+def parse_concepts_from_em(df: Any, spot_lookup: dict[str, Any], logger: logging.Logger) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        raise RuntimeError("concept_em returned empty dataframe")
+
+    name_col = pick_column(df, ["板块名称", "名称", "name"])
+    change_pct_col = pick_column(df, ["涨跌幅", "涨跌幅%", "涨跌幅(%)"])
+    leader_name_col = pick_column(df, ["领涨股票", "领涨股", "龙头股"])
+    leader_pct_col = pick_column(df, ["领涨股-涨跌幅", "领涨股票-涨跌幅", "领涨涨跌幅"])
+
+    if not name_col:
+        raise KeyError(f"concept_em missing name column: {list(df.columns)}")
+
+    concepts_raw: list[dict[str, Any]] = []
+    for row in df.to_dict("records"):
+        name = str(row.get(name_col) or "").strip()
+        if not name:
+            continue
+        concepts_raw.append(
+            {
+                "name": name,
+                "change_pct": to_float(row.get(change_pct_col)) if change_pct_col else None,
+                "leader_name": str(row.get(leader_name_col) or "").strip() if leader_name_col else "",
+                "leader_pct": to_float(row.get(leader_pct_col)) if leader_pct_col else None,
+            }
+        )
+
+    concepts_raw.sort(
+        key=lambda item: item["change_pct"] if item["change_pct"] is not None else -float("inf"),
+        reverse=True,
+    )
+
+    concepts: list[dict[str, Any]] = []
+    for concept in concepts_raw[:15]:
+        top_gainers = collect_concept_constituents(concept["name"], spot_lookup, logger)
+        if not top_gainers and concept.get("leader_name"):
+            top_gainers = [
+                {
+                    "code": norm_code(concept["leader_name"]) or concept["leader_name"],
+                    "name": concept["leader_name"],
+                    "change_pct": concept.get("leader_pct"),
+                }
+            ]
+        if not top_gainers:
+            top_gainers = [
+                {
+                    "code": norm_code(concept["name"]) or concept["name"],
+                    "name": concept["name"],
+                    "change_pct": concept.get("change_pct"),
+                }
+            ]
+
+        concepts.append(
+            {
+                "name": concept["name"],
+                "change_pct": concept["change_pct"],
+                "top_gainers": top_gainers,
+                "source": "concept_em",
+            }
+        )
+
+    valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
+    if valid_change_count < MIN_CONCEPT_COUNT:
+        raise RuntimeError(f"concept_em quality too low: valid_change_count={valid_change_count}")
+    return concepts
+
+
+def parse_concepts_from_industry_summary(df: Any) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        raise RuntimeError("industry_summary_ths returned empty dataframe")
+
+    name_col = pick_column(df, ["板块", "板块名称", "名称"])
+    change_pct_col = pick_column(df, ["涨跌幅", "涨跌幅%", "涨跌幅(%)"])
+    leader_name_col = pick_column(df, ["领涨股", "领涨股票"])
+    leader_pct_col = pick_column(df, ["领涨股-涨跌幅", "领涨股票-涨跌幅"])
+
+    if not name_col:
+        raise KeyError(f"industry_summary_ths missing name column: {list(df.columns)}")
+
+    concepts_raw: list[dict[str, Any]] = []
+    for row in df.to_dict("records"):
+        name = str(row.get(name_col) or "").strip()
+        if not name:
+            continue
+        leader_name = str(row.get(leader_name_col) or "").strip() if leader_name_col else ""
+        leader_pct = to_float(row.get(leader_pct_col)) if leader_pct_col else None
+        top_gainers: list[dict[str, Any]] = []
+        if leader_name:
+            top_gainers.append(
+                {
+                    "code": norm_code(leader_name) or leader_name,
+                    "name": leader_name,
+                    "change_pct": leader_pct,
+                }
+            )
+        if not top_gainers:
+            top_gainers.append(
+                {
+                    "code": norm_code(name) or name,
+                    "name": name,
+                    "change_pct": to_float(row.get(change_pct_col)) if change_pct_col else None,
+                }
+            )
+        concepts_raw.append(
+            {
+                "name": name,
+                "change_pct": to_float(row.get(change_pct_col)) if change_pct_col else None,
+                "top_gainers": top_gainers,
+            }
+        )
+
+    concepts_raw.sort(
+        key=lambda item: item["change_pct"] if item["change_pct"] is not None else -float("inf"),
+        reverse=True,
+    )
+    concepts = [{**item, "source": "industry_summary_ths"} for item in concepts_raw[:15]]
+
+    valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
+    if valid_change_count < MIN_CONCEPT_COUNT:
+        raise RuntimeError(f"industry_summary_ths quality too low: valid_change_count={valid_change_count}")
+    return concepts
+
+
+def collect_concepts(
+    spot_lookup: dict[str, Any],
+    logger: logging.Logger,
+    cached: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    cached_concepts = cached if isinstance(cached, list) else []
+
+    def _fallback() -> list[dict[str, Any]]:
+        if cached_concepts:
+            logger.warning("Using cached concept_data fallback")
+            return cached_concepts
+        return []
+
+    def _run() -> list[dict[str, Any]]:
+        sources: list[tuple[str, Callable[[], Any], Callable[[Any], list[dict[str, Any]]]]] = [
+            (
+                "concept_em",
+                lambda: retry_fetch("concept_data", "concept_em", logger, ak.stock_board_concept_name_em),
+                lambda df: parse_concepts_from_em(df, spot_lookup, logger),
+            ),
+            (
+                "industry_summary_ths",
+                lambda: retry_fetch(
+                    "concept_data",
+                    "industry_summary_ths",
+                    logger,
+                    ak.stock_board_industry_summary_ths,
+                ),
+                parse_concepts_from_industry_summary,
+            ),
+        ]
+
+        errors: list[str] = []
+        for source, fetcher, parser in sources:
+            try:
+                df = fetcher()
+                concepts = parser(df)
+                logger.info("concept_data selected source=%s count=%s", source, len(concepts))
+                return concepts
+            except Exception as exc:
+                errors.append(f"{source}: {exc}")
+                logger.warning("concept_data source %s failed: %s", source, exc)
+
+        if cached_concepts:
+            logger.warning("All live concept sources failed; fallback to cache")
+            return cached_concepts
+        raise RuntimeError(f"concept_data all sources failed: {' | '.join(errors)}")
+
+    return safe_collect("concept_data", logger, _run, _fallback)
+
+
+def validate_market_data_quality(market_data: dict[str, Any]) -> None:
+    issues: list[str] = []
+
+    index_data = market_data.get("index_data", {})
+    indices = index_data.get("indices", {}) if isinstance(index_data, dict) else {}
+    priced_count = sum(
+        1
+        for code in TARGET_INDICES
+        if isinstance((indices.get(code) or {}).get("price"), (int, float))
+    )
+    if priced_count < 2:
+        issues.append(f"index priced_count={priced_count} (<2)")
+
+    spot = market_data.get("spot_data", {})
+    total = to_float((spot or {}).get("total"))
+    advancers = to_float((spot or {}).get("advancers"))
+    decliners = to_float((spot or {}).get("decliners"))
+    if total is None or total < MIN_SPOT_TOTAL:
+        issues.append(f"spot total={total} (<{MIN_SPOT_TOTAL})")
+    if advancers is None or decliners is None:
+        issues.append("spot breadth missing")
+
+    concepts = market_data.get("concepts", [])
+    valid_concepts = sum(1 for item in concepts if to_float(item.get("change_pct")) is not None)
+    if len(concepts) < MIN_CONCEPT_COUNT:
+        issues.append(f"concept count={len(concepts)} (<{MIN_CONCEPT_COUNT})")
+    if valid_concepts < MIN_CONCEPT_COUNT:
+        issues.append(f"concept valid_change_count={valid_concepts} (<{MIN_CONCEPT_COUNT})")
+
+    if issues:
+        raise RuntimeError(f"market data quality gate failed: {'; '.join(issues)}")
+
+
+def validate_prompt_quality(user_prompt: str) -> None:
+    blocked_tokens = ("N/A", "暂无有效样本", "暂无有效板块样本")
+    hits = [token for token in blocked_tokens if token in user_prompt]
+    if hits:
+        raise RuntimeError(f"prompt quality gate failed: placeholder tokens found {hits}")
+
+
+def build_user_prompt(market_data: dict[str, Any]) -> str:
+    lines = [f"日期：{market_data['date']}", "", "【指数表现】"]
+    index_data = market_data.get("index_data", {}).get("indices", {})
+
+    for code in ("SH000001", "SZ399001", "SZ399006"):
+        item = index_data.get(code, {})
+        lines.append(
+            f"- {TARGET_INDICES[code]['name']} ({code})："
+            f"最新价={format_float(item.get('price'))}，"
+            f"涨跌幅={format_float(item.get('change_pct'))}%，"
+            f"涨跌额={format_float(item.get('change'))}，"
+            f"成交额={format_amount(item.get('amount'))}"
+        )
+
+    spot = market_data.get("spot_data", {})
+    lines.extend(
+        [
+            f"- 两市总成交额（上证+深证）：{format_amount(market_data.get('index_data', {}).get('turnover_total'))}",
+            "",
+            "【市场宽度】",
+            f"- 全市场样本数：{format_int(spot.get('total'))}",
+            f"- 红盘家数：{format_int(spot.get('advancers'))}",
+            f"- 绿盘家数：{format_int(spot.get('decliners'))}",
+            f"- 平盘家数：{format_int(spot.get('flat'))}",
+            f"- 近似涨停数（涨跌幅>=9.8%）：{format_int(spot.get('limit_up'))}",
+            f"- 近似跌停数（涨跌幅<=-9.8%）：{format_int(spot.get('limit_down'))}",
+            "",
+            "【概念板块Top15】",
+        ]
+    )
+
+    concepts = market_data.get("concepts", [])
+    if not concepts:
+        lines.append("- 板块数据暂不可用")
+    else:
+        for idx, concept in enumerate(concepts, start=1):
+            concept_pct = format_float(concept.get("change_pct"))
+            top_gainers = concept.get("top_gainers", []) or []
+            stock_parts: list[str] = []
+            for item in top_gainers:
+                stock_name = str(item.get("name") or "未知").strip()
+                stock_code = str(item.get("code") or "--").strip()
+                stock_pct = to_float(item.get("change_pct"))
+                pct_text = f"{stock_pct:.2f}%" if stock_pct is not None else "--"
+                stock_parts.append(f"{stock_name}({stock_code}, {pct_text})")
+            stocks = "；".join(stock_parts)
+            lines.append(
+                f"{idx}. {concept.get('name', '未知板块')}："
+                f"板块涨跌幅={concept_pct}%，"
+                f"板块内强势股={stocks or '数据源未提供'}"
+            )
+
+    lines.extend(["", "请基于以上数据完成晚间复盘。", "要求严格按照系统提示输出：先给JSON块，再给正文。"])
+    return "\n".join(lines)
+
+
+def try_parse_json_object(text: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def find_balanced_json_block(text: str) -> tuple[dict[str, Any], tuple[int, int]] | None:
+    for start_match in re.finditer(r"\{", text):
+        start = start_match.start()
+        depth = 0
+        in_string = False
+        escaped = False
+
+        for idx in range(start, len(text)):
+            ch = text[idx]
+
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start : idx + 1].strip()
+                    parsed = try_parse_json_object(candidate)
+                    if parsed is not None:
+                        return parsed, (start, idx + 1)
+                    break
+
+    return None
+
+
+def extract_response_parts(raw_text: str) -> tuple[dict[str, Any], str]:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}, ""
+
+    for match in re.finditer(r"```(?:json|JSON)?\s*([\s\S]*?)```", text):
+        candidate = match.group(1).strip()
+        parsed = try_parse_json_object(candidate)
+        if parsed is not None:
+            article = (text[: match.start()] + text[match.end() :]).strip()
+            return parsed, article
+
+    balanced = find_balanced_json_block(text)
+    if balanced:
+        parsed, span = balanced
+        article = (text[: span[0]] + text[span[1] :]).strip()
+        return parsed, article
+
+    return {}, text
+
+
+def split_text(text: str, limit: int = TELEGRAM_CHAR_LIMIT) -> list[str]:
+    clean = (text or "").strip()
+    if not clean:
+        return []
+
+    if len(clean) <= limit:
+        return [clean]
+
+    chunks: list[str] = []
+    remaining = clean
+    separators = ("\n\n", "\n", "。", "！", "？", "；", ";", "，", ",", " ")
+
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+
+        window = remaining[:limit]
+        split_at = -1
+
+        for sep in separators:
+            idx = window.rfind(sep)
+            if idx >= int(limit * 0.6):
+                split_at = idx + len(sep)
+                break
+
+        if split_at <= 0:
+            split_at = limit
+
+        chunk = remaining[:split_at].rstrip()
+        if not chunk:
+            chunk = remaining[:limit]
+            split_at = limit
+
+        chunks.append(chunk)
+        remaining = remaining[split_at:].lstrip()
+
+    return chunks
+
+
+def send_telegram_text(bot_token: str, chat_id: str, text: str, logger: logging.Logger) -> None:
+    if not text.strip():
+        return
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text}
+    last_error: Exception | None = None
+
+    for attempt in range(1, TELEGRAM_MAX_RETRIES + 1):
+        try:
+            response = requests.post(url, json=payload, timeout=(10, 30))
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+
+            if response.status_code == 429:
+                retry_after = int(((data.get("parameters") or {}).get("retry_after")) or 3)
+                logger.warning("Telegram rate limited, sleeping %ds", retry_after)
+                time.sleep(retry_after)
+                raise RuntimeError(f"Telegram rate limited (retry_after={retry_after}s)")
+
+            if response.status_code >= 400:
+                description = data.get("description") if isinstance(data, dict) else response.text[:200]
+                raise RuntimeError(f"Telegram HTTP {response.status_code}: {description}")
+
+            if not isinstance(data, dict) or not data.get("ok"):
+                raise RuntimeError(f"Telegram API error: {data}")
+
+            logger.info("Telegram message sent (%s chars)", len(text))
+            return
+
+        except Exception as exc:
+            last_error = exc
+            if attempt >= TELEGRAM_MAX_RETRIES:
+                break
+            sleep_seconds = min((2 ** attempt) + random.uniform(0.3, 1.2), 15.0)
+            logger.warning(
+                "Telegram send failed (attempt %s/%s): %s; retrying in %.1fs",
+                attempt,
+                TELEGRAM_MAX_RETRIES,
+                exc,
+                sleep_seconds,
+            )
+            time.sleep(sleep_seconds)
+
+    raise RuntimeError(f"Telegram send failed after {TELEGRAM_MAX_RETRIES} attempts: {last_error}") from last_error
+
+
+def send_telegram_document(
+    bot_token: str,
+    chat_id: str,
+    file_path: Path,
+    logger: logging.Logger,
+    caption: str | None = None,
+) -> None:
+    if not file_path.exists():
+        raise FileNotFoundError(f"Telegram document not found: {file_path}")
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
+    safe_caption = (caption or "").strip()
+    if len(safe_caption) > TELEGRAM_DOC_CAPTION_LIMIT:
+        safe_caption = safe_caption[: TELEGRAM_DOC_CAPTION_LIMIT - 3] + "..."
+
+    last_error: Exception | None = None
+
+    for attempt in range(1, TELEGRAM_MAX_RETRIES + 1):
+        try:
+            payload = {"chat_id": chat_id}
+            if safe_caption:
+                payload["caption"] = safe_caption
+
+            with file_path.open("rb") as handle:
+                files = {"document": (file_path.name, handle, "text/markdown")}
+                response = requests.post(url, data=payload, files=files, timeout=(10, 120))
+
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+
+            if response.status_code == 429:
+                retry_after = int(((data.get("parameters") or {}).get("retry_after")) or 3)
+                logger.warning("Telegram rate limited (document), sleeping %ds", retry_after)
+                time.sleep(retry_after)
+                raise RuntimeError(f"Telegram rate limited (retry_after={retry_after}s)")
+
+            if response.status_code >= 400:
+                description = data.get("description") if isinstance(data, dict) else response.text[:200]
+                raise RuntimeError(f"Telegram HTTP {response.status_code}: {description}")
+
+            if not isinstance(data, dict) or not data.get("ok"):
+                raise RuntimeError(f"Telegram API error: {data}")
+
+            logger.info("Telegram document sent: %s", file_path.name)
+            return
+
+        except Exception as exc:
+            last_error = exc
+            if attempt >= TELEGRAM_MAX_RETRIES:
+                break
+            sleep_seconds = min((2 ** attempt) + random.uniform(0.3, 1.2), 15.0)
+            logger.warning(
+                "Telegram document send failed (attempt %s/%s): %s; retrying in %.1fs",
+                attempt,
+                TELEGRAM_MAX_RETRIES,
+                exc,
+                sleep_seconds,
+            )
+            time.sleep(sleep_seconds)
+
+    raise RuntimeError(f"Telegram document send failed after {TELEGRAM_MAX_RETRIES} attempts: {last_error}") from last_error
+
+
+def call_llm(client: OpenAI, model: str, user_prompt: str, logger: logging.Logger) -> str:
+    last_error: Exception | None = None
+
+    for attempt in range(1, LLM_MAX_RETRIES + 1):
+        try:
+            logger.info("Calling LLM (attempt %s/%s)", attempt, LLM_MAX_RETRIES)
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.3,
+                max_tokens=4000,
+            )
+
+            choices = getattr(resp, "choices", None) or []
+            if not choices:
+                raise RuntimeError("LLM response has no choices")
+
+            message = getattr(choices[0], "message", None)
+            content = getattr(message, "content", None)
+
+            if isinstance(content, list):
+                parts: list[str] = []
+                for part in content:
+                    if isinstance(part, dict):
+                        parts.append(str(part.get("text") or ""))
+                    else:
+                        parts.append(str(getattr(part, "text", "") or ""))
+                content = "".join(parts)
+
+            content_text = (content or "").strip()
+            if not content_text:
+                raise RuntimeError("Empty LLM response")
+
+            return content_text
+
+        except Exception as exc:
+            last_error = exc
+            logger.exception("LLM call failed on attempt %s/%s: %s", attempt, LLM_MAX_RETRIES, exc)
+            if attempt >= LLM_MAX_RETRIES:
+                break
+            sleep_seconds = min((8 * attempt) + random.uniform(0.5, 2.0), 30.0)
+            time.sleep(sleep_seconds)
+
+    raise RuntimeError(f"LLM call failed after {LLM_MAX_RETRIES} attempts: {last_error}") from last_error
+
+
+def save_output(
+    market_data: dict[str, Any],
+    meta: dict[str, Any],
+    article: str,
+    raw_response: str,
+    logger: logging.Logger,
+) -> Path:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    output_path = DATA_DIR / f"evening_review_{market_data['date']}.json"
+    temp_path = output_path.with_name(f"{output_path.name}.tmp")
+
+    payload = {
+        "date": market_data["date"],
+        "generated_at": dt.datetime.now(MARKET_TZ).isoformat(),
+        "meta": meta,
+        "article": article,
+        "raw_response": raw_response,
+        "market_data": market_data,
+    }
+
+    temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path.replace(output_path)
+
+    logger.info("Saved output to %s", output_path)
+    return output_path
+
+
+def build_markdown_report(market_date: str, meta: dict[str, Any], article: str) -> str:
+    title = str(meta.get("title") or "晚间解盘").strip() or "晚间解盘"
+    emotion = str(meta.get("emotion") or "N/A").strip()
+    emotion_phase = str(meta.get("emotion_phase") or "N/A").strip()
+    confidence = str(meta.get("confidence") or "N/A").strip()
+    bias = str(meta.get("bias") or "N/A").strip()
+    position_pct = meta.get("position_pct")
+
+    position_text = "N/A"
+    if isinstance(position_pct, (int, float)):
+        position_text = f"{int(position_pct)}%"
+
+    lines = [
+        f"# {market_date} 晚间解盘",
+        "",
+        f"## {title}",
+        "",
+        f"- 情绪：{emotion}",
+        f"- 情绪阶段：{emotion_phase}",
+        f"- 置信度：{confidence}",
+        f"- 仓位建议：{position_text}",
+        f"- 方向偏置：{bias}",
+        "",
+        "---",
+        "",
+        article.strip(),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def save_markdown_output(
+    market_data: dict[str, Any],
+    meta: dict[str, Any],
+    article: str,
+    logger: logging.Logger,
+) -> Path:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    output_path = DATA_DIR / f"evening_review_{market_data['date']}.md"
+    temp_path = output_path.with_name(f"{output_path.name}.tmp")
+    markdown = build_markdown_report(market_data["date"], meta, article)
+    temp_path.write_text(markdown, encoding="utf-8")
+    temp_path.replace(output_path)
+
+    logger.info("Saved markdown output to %s", output_path)
+    return output_path
+
+
+def notify_failure(
+    bot_token: str | None,
+    chat_id: str | None,
+    message: str,
+    logger: logging.Logger,
+    dry_run: bool,
+) -> None:
+    logger.error(message)
+
+    if dry_run or not bot_token or not chat_id:
+        return
+
+    safe_message = message if len(message) <= TELEGRAM_CHAR_LIMIT else f"{message[: TELEGRAM_CHAR_LIMIT - 3]}..."
+
+    try:
+        send_telegram_text(bot_token, chat_id, safe_message, logger)
+    except Exception as exc:
+        logger.exception("Failed to send error notification: %s", exc)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate A-share evening review and send to Telegram.")
+    parser.add_argument("--dry-run", action="store_true", help="Print output instead of sending Telegram messages.")
+    args = parser.parse_args()
+
+    logger = setup_logger()
+    started_at = time.monotonic()
+    market_date = dt.datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
+
+    try:
+        runtime_cfg = load_runtime_config()
+    except Exception as exc:
+        logger.exception("Failed to load runtime config: %s", exc)
+        return 1
+
+    llm_base_url = cfg_get(runtime_cfg, "LLM_BASE_URL")
+    llm_api_key = cfg_get(runtime_cfg, "LLM_API_KEY")
+    llm_model = cfg_get(runtime_cfg, "LLM_MODEL")
+    tg_bot_token = cfg_get(runtime_cfg, "TG_BOT_TOKEN")
+    tg_chat_id = cfg_get(runtime_cfg, "TG_CHAT_ID")
+
+    if not all([llm_base_url, llm_api_key, llm_model]):
+        notify_failure(
+            tg_bot_token,
+            tg_chat_id,
+            "❌ evening_review config missing required LLM fields.",
+            logger,
+            args.dry_run,
+        )
+        return 1
+
+    if not args.dry_run and not all([tg_bot_token, tg_chat_id]):
+        logger.error("Telegram config missing required fields (TG_BOT_TOKEN / TG_CHAT_ID).")
+        return 1
+
+    logger.info("Evening review started for %s (dry_run=%s, tz=UTC+8)", market_date, args.dry_run)
+
+    try:
+        market_cache = load_market_cache(logger)
+        index_data = collect_index_data(
+            logger,
+            cached=market_cache.get("index_data") if isinstance(market_cache.get("index_data"), dict) else None,
+        )
+        spot_data = collect_spot_data(
+            logger,
+            cached=market_cache.get("spot_data") if isinstance(market_cache.get("spot_data"), dict) else None,
+        )
+        spot_lookup = spot_data.get("spot_lookup", {})
+        concepts = collect_concepts(
+            spot_lookup,
+            logger,
+            cached=market_cache.get("concepts") if isinstance(market_cache.get("concepts"), list) else None,
+        )
+
+        market_data = {
+            "date": market_date,
+            "index_data": index_data,
+            "spot_data": {k: v for k, v in spot_data.items() if k != "spot_lookup"},
+            "concepts": concepts,
+        }
+        validate_market_data_quality(market_data)
+
+        user_prompt = build_user_prompt(market_data)
+        validate_prompt_quality(user_prompt)
+
+        client = OpenAI(base_url=llm_base_url, api_key=llm_api_key, timeout=180.0)
+        raw_response = call_llm(client, llm_model, user_prompt, logger)
+
+        meta, article = extract_response_parts(raw_response)
+        if not article.strip():
+            raise RuntimeError("LLM response missing article body")
+
+        save_output(market_data, meta, article, raw_response, logger)
+        markdown_path = save_markdown_output(market_data, meta, article, logger)
+        save_market_cache(
+            {
+                "date": market_date,
+                "updated_at": dt.datetime.now(MARKET_TZ).isoformat(),
+                "index_data": index_data,
+                "spot_data": spot_data,
+                "concepts": concepts,
+            },
+            logger,
+        )
+
+        if args.dry_run:
+            print(raw_response)
+            logger.info("Dry run markdown path: %s", markdown_path)
+        else:
+            caption = f"🌙 {market_date} 晚间解盘"
+            send_telegram_document(tg_bot_token, tg_chat_id, markdown_path, logger, caption=caption)
+
+        logger.info("Evening review completed successfully for %s", market_date)
+        return 0
+
+    except Exception as exc:
+        logger.exception("Critical failure: %s", exc)
+        notify_failure(
+            tg_bot_token,
+            tg_chat_id,
+            f"❌ evening_review failed on {market_date}: {exc.__class__.__name__}: {exc}",
+            logger,
+            args.dry_run,
+        )
+        return 1
+
+    finally:
+        logger.info("Evening review finished in %.2fs", time.monotonic() - started_at)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
