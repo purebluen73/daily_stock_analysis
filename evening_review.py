@@ -39,6 +39,9 @@ MIN_SPOT_TOTAL = 1000
 MIN_CONCEPT_COUNT = 10
 MX_CONCEPT_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
 MX_CONCEPT_QUERY = "今日涨幅前30概念板块及其领涨股"
+MX_CONCEPT_STOCK_TOP_N = 5
+MX_CONCEPT_STOCK_TIMEOUT_SECONDS = 8.0
+MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS = 90.0
 
 TARGET_INDICES = {
     "SH000001": {"name": "上证指数", "aliases": {"SH000001", "000001", "上证指数", "上证综指", "sh000001"}},
@@ -401,6 +404,9 @@ def fetch_mx_concept_boards(logger: logging.Logger, api_key: str = "") -> list[d
         leader_name = str(
             pick_row_value(row, ("领涨股票", "领涨股", "龙头股", "领涨", "龙头")) or ""
         ).strip()
+        leader_code = str(
+            pick_row_value(row, ("领涨股代码", "领涨股票代码", "领涨代码", "龙头代码")) or ""
+        ).strip()
         leader_pct = to_float(
             pick_row_value(
                 row,
@@ -412,6 +418,7 @@ def fetch_mx_concept_boards(logger: logging.Logger, api_key: str = "") -> list[d
                 "name": name,
                 "change_pct": change_pct,
                 "leader": {
+                    "code": norm_code(leader_code) if leader_code else "",
                     "name": leader_name,
                     "change_pct": leader_pct,
                 },
@@ -429,6 +436,107 @@ def fetch_mx_concept_boards(logger: logging.Logger, api_key: str = "") -> list[d
 
     logger.info("mx_concept_boards parsed source=%s count=%s", parsed_source, len(concepts))
     return concepts
+
+
+def fetch_mx_concept_stocks(
+    concept_name: str,
+    logger: logging.Logger,
+    api_key: str = "",
+    top_n: int = MX_CONCEPT_STOCK_TOP_N,
+    timeout_seconds: float = MX_CONCEPT_STOCK_TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    """Fetch top N constituent stocks for a concept using MX API (selectType=个股)."""
+    if not api_key:
+        api_key = str(os.getenv("EM_API_KEY", "")).strip()
+    if not api_key:
+        return []
+    timeout_seconds = max(1.0, float(timeout_seconds))
+
+    payload = {
+        "query": f"{concept_name}概念板块今日涨幅前{top_n}的个股",
+        "selectType": "个股",
+        "toolContext": {
+            "callId": str(uuid.uuid4()),
+            "userInfo": {"userId": api_key},
+        },
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "em_api_key": api_key,
+    }
+
+    try:
+        with httpx.Client(timeout=timeout_seconds) as client:
+            response = client.post(MX_CONCEPT_URL, headers=headers, json=payload)
+            response.raise_for_status()
+            body = response.json()
+    except Exception as exc:
+        logger.warning("fetch_mx_concept_stocks failed for %s: %s", concept_name, exc)
+        return []
+
+    data_node = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data_node, dict):
+        return []
+
+    result_node = {}
+    all_results = data_node.get("allResults")
+    if isinstance(all_results, dict):
+        result = all_results.get("result")
+        if isinstance(result, dict):
+            result_node = result
+
+    data_list = result_node.get("dataList", []) if isinstance(result_node, dict) else []
+    columns = result_node.get("columns", []) if isinstance(result_node, dict) else []
+
+    stocks: list[dict[str, Any]] = []
+
+    if isinstance(data_list, list) and data_list:
+        column_map = build_mx_column_map(columns)
+        for row_raw in data_list[:top_n]:
+            if not isinstance(row_raw, dict):
+                continue
+            row = map_mx_row_fields(row_raw, column_map)
+            code = str(
+                pick_row_value(row, ("代码", "SECURITY_CODE", "证券代码", "code")) or ""
+            ).strip()
+            name = str(
+                pick_row_value(row, ("名称", "SECURITY_SHORT_NAME", "证券简称", "name")) or ""
+            ).strip()
+            change_pct = to_float(
+                pick_row_value(row, ("涨跌幅", "涨跌幅%", "涨跌幅(%)", "CHG", "change_pct"))
+            )
+            if not code or not name:
+                continue
+            stocks.append({
+                "code": norm_code(code),
+                "name": name,
+                "change_pct": change_pct,
+            })
+
+    if not stocks:
+        # Fallback: parse partialResults markdown table
+        pr = str(data_node.get("partialResults") or "")
+        pr_rows = parse_markdown_table_rows(pr)
+        for pr_row in pr_rows[:top_n]:
+            code = str(
+                pick_row_value(pr_row, ("代码", "SECURITY_CODE", "证券代码", "code")) or ""
+            ).strip()
+            name = str(
+                pick_row_value(pr_row, ("名称", "SECURITY_SHORT_NAME", "证券简称", "name")) or ""
+            ).strip()
+            change_pct = to_float(
+                pick_row_value(pr_row, ("涨跌幅", "涨跌幅%", "涨跌幅(%)", "CHG", "change_pct"))
+            )
+            if not code or not name:
+                continue
+            stocks.append({
+                "code": norm_code(code),
+                "name": name,
+                "change_pct": change_pct,
+            })
+
+    logger.info("fetch_mx_concept_stocks concept=%s count=%s", concept_name, len(stocks))
+    return stocks
 
 
 def normalize_cached_spot_data(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -767,11 +875,17 @@ def parse_concepts_from_em(df: Any, spot_lookup: dict[str, Any], logger: logging
     return concepts
 
 
-def parse_concepts_from_mx(rows: Any) -> list[dict[str, Any]]:
+def parse_concepts_from_mx(
+    rows: Any,
+    spot_lookup: dict[str, Any] | None = None,
+    logger: logging.Logger | None = None,
+    em_api_key: str = "",
+) -> list[dict[str, Any]]:
     if not isinstance(rows, list) or not rows:
         raise RuntimeError("mx_concept_boards returned empty payload")
 
     concepts: list[dict[str, Any]] = []
+    mx_fetch_started = time.monotonic()
     for row in rows[:15]:
         if not isinstance(row, dict):
             continue
@@ -781,13 +895,35 @@ def parse_concepts_from_mx(rows: Any) -> list[dict[str, Any]]:
         change_pct = to_float(row.get("change_pct"))
         leader = row.get("leader") if isinstance(row.get("leader"), dict) else {}
         leader_name = str(leader.get("name") or "").strip()
+        leader_code = norm_code(leader.get("code"))
         leader_pct = to_float(leader.get("change_pct"))
 
+        # Fetch top concept stocks via MX API (avoids blocked concept_cons_em on VPS)
         top_gainers: list[dict[str, Any]] = []
-        if leader_name:
+        if logger is not None:
+            elapsed = time.monotonic() - mx_fetch_started
+            remain = MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS - elapsed
+            if remain <= 0:
+                logger.warning(
+                    "mx_concept_stocks budget exhausted: concept=%s budget=%.1fs elapsed=%.1fs",
+                    name,
+                    MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS,
+                    elapsed,
+                )
+            else:
+                top_gainers = fetch_mx_concept_stocks(
+                    name,
+                    logger,
+                    api_key=em_api_key,
+                    top_n=MX_CONCEPT_STOCK_TOP_N,
+                    timeout_seconds=min(MX_CONCEPT_STOCK_TIMEOUT_SECONDS, remain),
+                )
+
+        # Fallback: use leader stock from MX API if constituents unavailable
+        if not top_gainers and leader_name:
             top_gainers.append(
                 {
-                    "code": norm_code(leader_name) or leader_name,
+                    "code": leader_code or "--",
                     "name": leader_name,
                     "change_pct": leader_pct,
                 }
@@ -795,7 +931,7 @@ def parse_concepts_from_mx(rows: Any) -> list[dict[str, Any]]:
         if not top_gainers:
             top_gainers.append(
                 {
-                    "code": norm_code(name) or name,
+                    "code": "--",
                     "name": name,
                     "change_pct": change_pct,
                 }
@@ -809,6 +945,23 @@ def parse_concepts_from_mx(rows: Any) -> list[dict[str, Any]]:
                 "source": "mx_concept_boards",
             }
         )
+
+    if logger is not None and concepts:
+        counts = [len(item.get("top_gainers", []) or []) for item in concepts]
+        avg_count = (sum(counts) / len(counts)) if counts else 0.0
+        thin_count = sum(1 for count in counts if count < 3)
+        logger.info(
+            "mx_concept_stocks coverage: concepts=%d avg_top_gainers=%.2f thin_concepts(<3)=%d",
+            len(concepts),
+            avg_count,
+            thin_count,
+        )
+        if thin_count > 0:
+            logger.warning(
+                "mx_concept_stocks sparse coverage detected: thin_concepts(<3)=%d/%d",
+                thin_count,
+                len(concepts),
+            )
 
     valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
     if valid_change_count < MIN_CONCEPT_COUNT:
@@ -953,7 +1106,12 @@ def collect_concepts(
                     lambda: fetch_mx_concept_boards(logger, api_key=em_api_key),
                     retries=1,
                 ),
-                parse_concepts_from_mx,
+                lambda rows: parse_concepts_from_mx(
+                    rows,
+                    spot_lookup=spot_lookup,
+                    logger=logger,
+                    em_api_key=em_api_key,
+                ),
             ),
             (
                 "concept_em",

@@ -7,7 +7,7 @@
       "name": "倍量攻击 (Volume Attack)",
       "description": "成交量相对 MA5 放大，主力进攻信号",
       "condition": "vol_ratio >= threshold",
-      "threshold": 1.8,
+      "threshold": 2.2,
       "examples": "东方国信量比5.93倍量大阳线, 光库科技量比1.94放量突破"
     },
     "rule_2_volume_decay": {
@@ -21,14 +21,14 @@
       "name": "盘中急拉 (Intraday Surge)",
       "description": "分时快速拉升，可能是脉冲波/主力抢筹",
       "condition": "pct_change >= threshold",
-      "threshold": 3.0,
+      "threshold": 4.0,
       "examples": "飞沃科技地天板+20%, 捷成股份20CM涨停"
     },
     "rule_4_crash": {
       "name": "盘中急跌 / 核按钮 (Crash Alert)",
       "description": "分时快速下杀，可能是量化砸盘/恐慌出逃",
       "condition": "pct_change <= threshold",
-      "threshold": -3.0,
+      "threshold": -4.0,
       "examples": "开盘直接大幅低开(-5%以下)且无法回抽, 量化杀猪"
     },
     "rule_5_gap_open": {

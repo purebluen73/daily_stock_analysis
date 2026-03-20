@@ -193,6 +193,39 @@ def get_watch_list():
 
     stocks = sorted(set(target_codes) | set(email_codes) | set(rotation_codes) | set(legacy_hot))
 
+    MAX_WATCH = 40
+    if len(stocks) > MAX_WATCH:
+        def _ordered_unique(codes):
+            seen = set()
+            ordered = []
+            for code in codes:
+                code_str = str(code).strip()
+                if not code_str or code_str in seen:
+                    continue
+                seen.add(code_str)
+                ordered.append(code_str)
+            return ordered
+
+        prioritized = []
+        for bucket in (
+            _ordered_unique(target_codes),
+            _ordered_unique(email_codes),
+            _ordered_unique(rotation_codes),
+            _ordered_unique(legacy_hot),
+        ):
+            for code in bucket:
+                if code not in prioritized:
+                    prioritized.append(code)
+
+        original_total = len(stocks)
+        stocks = prioritized[:MAX_WATCH]
+        logger.warning(
+            "⚠️ 监控池超上限: total=%d cap=%d truncated=%d (priority=target>email>rotation>legacy)",
+            original_total,
+            MAX_WATCH,
+            original_total - len(stocks),
+        )
+
     logger.info(
         "📋 监控池组成: target=%d email=%d rotation=%d legacy=%d total=%d",
         len(target_codes), len(email_codes), len(rotation_codes), len(legacy_hot), len(stocks)
