@@ -38,7 +38,7 @@ AK_RETRY_BASE_SECONDS = 1.2
 MIN_SPOT_TOTAL = 1000
 MIN_CONCEPT_COUNT = 10
 MX_CONCEPT_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
-MX_CONCEPT_QUERY = "今日涨幅前30概念板块"
+MX_CONCEPT_QUERY = "今日涨幅前30概念板块及其领涨股"
 
 TARGET_INDICES = {
     "SH000001": {"name": "上证指数", "aliases": {"SH000001", "000001", "上证指数", "上证综指", "sh000001"}},
