@@ -154,6 +154,11 @@ def generate_report(results, market_sum, duration, sentiment, rotation_meta=None
     md.append(market_sum)
 
     md.append(f"\n### ⚔️ 今日作战方针\n> **{sentiment}**\n")
+    name_map = {
+        str(item.get("code", "")).strip(): str(item.get("name") or item.get("code", "")).strip()
+        for item in results
+        if not item.get("is_error")
+    }
 
     if rotation_meta and rotation_meta.get("selected_codes"):
         md.append("\n### 🔁 轮动低吸池（近5日）")
@@ -164,12 +169,20 @@ def generate_report(results, market_sum, duration, sentiment, rotation_meta=None
         if rotation_meta.get("rotation_meta"):
             top_meta = []
             for item in rotation_meta.get("rotation_meta", [])[:8]:
+                code = str(item.get("code", "")).strip()
+                name = name_map.get(code, code)
                 concept = item.get("concept", "")
                 concept_tag = f"({concept})" if concept else ""
-                top_meta.append(f"{item.get('code')}[{item.get('score')}] {concept_tag}".strip())
+                top_meta.append(f"{name}({code})[{item.get('score')}] {concept_tag}".strip())
             md.append(f"- Top: {'; '.join(top_meta)}")
         else:
-            md.append(f"- 标的: {', '.join(rotation_meta.get('selected_codes', []))}")
+            selected_items = []
+            for code in rotation_meta.get("selected_codes", []):
+                code_str = str(code).strip()
+                if not code_str:
+                    continue
+                selected_items.append(f"{name_map.get(code_str, code_str)}({code_str})")
+            md.append(f"- 标的: {', '.join(selected_items)}")
 
     md.append(
         """### 📖 威科夫阶段速查表

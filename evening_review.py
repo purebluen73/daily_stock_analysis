@@ -6,14 +6,18 @@ import argparse
 import datetime as dt
 import json
 import logging
+import os
 import random
 import re
+import signal
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 import akshare as ak
+import httpx
 import requests
 from openai import OpenAI
 
@@ -33,6 +37,8 @@ AK_MAX_RETRIES = 2
 AK_RETRY_BASE_SECONDS = 1.2
 MIN_SPOT_TOTAL = 1000
 MIN_CONCEPT_COUNT = 10
+MX_CONCEPT_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
+MX_CONCEPT_QUERY = "今日涨幅前30概念板块"
 
 TARGET_INDICES = {
     "SH000001": {"name": "上证指数", "aliases": {"SH000001", "000001", "上证指数", "上证综指", "sh000001"}},
@@ -223,6 +229,206 @@ def retry_fetch(
             time.sleep(sleep_seconds)
 
     raise RuntimeError(f"{step} source={source} failed after {retries} attempts: {last_error}") from last_error
+
+
+def run_with_timeout(source: str, timeout_seconds: int, fetcher: Callable[[], Any]) -> Any:
+    if timeout_seconds <= 0:
+        return fetcher()
+
+    if not hasattr(signal, "SIGALRM") or not hasattr(signal, "setitimer"):
+        return fetcher()
+
+    def _handle_timeout(signum: int, frame: Any) -> None:
+        raise TimeoutError(f"{source} timed out after {timeout_seconds}s")
+
+    old_handler = signal.getsignal(signal.SIGALRM)
+    prev_timer = signal.getitimer(signal.ITIMER_REAL)
+    try:
+        signal.signal(signal.SIGALRM, _handle_timeout)
+        signal.setitimer(signal.ITIMER_REAL, float(timeout_seconds))
+        return fetcher()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, *prev_timer)
+        signal.signal(signal.SIGALRM, old_handler)
+
+
+def parse_markdown_table_rows(markdown: str) -> list[dict[str, str]]:
+    if not isinstance(markdown, str) or not markdown.strip():
+        return []
+
+    lines = [line.strip() for line in markdown.strip().splitlines() if line.strip()]
+    if not lines:
+        return []
+
+    def _split_cells(line: str) -> list[str]:
+        if "|" not in line:
+            return []
+        cells = [cell.strip() for cell in line.split("|")]
+        if cells and cells[0] == "":
+            cells = cells[1:]
+        if cells and cells[-1] == "":
+            cells = cells[:-1]
+        return cells
+
+    headers = _split_cells(lines[0])
+    if not headers:
+        return []
+
+    start_idx = 1
+    if start_idx < len(lines) and re.fullmatch(r"[\s\|\-:]+", lines[start_idx]):
+        start_idx += 1
+
+    rows: list[dict[str, str]] = []
+    for line in lines[start_idx:]:
+        cells = _split_cells(line)
+        if not cells:
+            continue
+        if len(cells) < len(headers):
+            cells.extend([""] * (len(headers) - len(cells)))
+        elif len(cells) > len(headers):
+            cells = cells[: len(headers)]
+        rows.append(dict(zip(headers, cells)))
+    return rows
+
+
+def build_mx_column_map(columns: Any) -> dict[str, str]:
+    if not isinstance(columns, list):
+        return {}
+
+    mapping: dict[str, str] = {}
+    for column in columns:
+        if not isinstance(column, dict):
+            continue
+        field = str(column.get("field") or column.get("name") or column.get("key") or "").strip()
+        display = str(column.get("displayName") or column.get("title") or column.get("label") or field).strip()
+        date_msg = str(column.get("dateMsg") or "").strip()
+        if date_msg:
+            display = f"{display} {date_msg}".strip()
+        if field:
+            mapping[field] = display
+    return mapping
+
+
+def map_mx_row_fields(row: Any, column_map: dict[str, str]) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        return {}
+    mapped: dict[str, Any] = {}
+    for key, value in row.items():
+        key_str = str(key).strip()
+        mapped[column_map.get(key_str, key_str)] = value
+    return mapped
+
+
+def pick_row_value(row: dict[str, Any], candidates: tuple[str, ...]) -> Any:
+    key_map = {str(key).strip().lower(): key for key in row.keys()}
+    # Exact match first
+    for candidate in candidates:
+        key = key_map.get(str(candidate).strip().lower())
+        if key is not None:
+            return row.get(key)
+    # Prefix match fallback (handles date-suffixed column names like "涨跌幅(%) 2026.03.20")
+    for candidate in candidates:
+        c_lower = str(candidate).strip().lower()
+        for mapped_lower, original_key in key_map.items():
+            if mapped_lower.startswith(c_lower) and mapped_lower != c_lower:
+                return row.get(original_key)
+    return None
+
+
+def fetch_mx_concept_boards(logger: logging.Logger, api_key: str = "") -> list[dict[str, Any]]:
+    if not api_key:
+        api_key = str(os.getenv("EM_API_KEY", "")).strip()
+    if not api_key:
+        raise RuntimeError("EM_API_KEY is required for mx_concept_boards (set in config.toml or env)")
+
+    payload = {
+        "query": MX_CONCEPT_QUERY,
+        "selectType": "板块",
+        "toolContext": {
+            "callId": str(uuid.uuid4()),
+            "userInfo": {
+                "userId": api_key,
+            },
+        },
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "em_api_key": api_key,
+    }
+
+    with httpx.Client(timeout=60.0) as client:
+        response = client.post(MX_CONCEPT_URL, headers=headers, json=payload)
+        response.raise_for_status()
+        body = response.json()
+
+    data_node = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data_node, dict):
+        raise RuntimeError("mx_concept_boards invalid response: missing data node")
+
+    result_node = {}
+    all_results = data_node.get("allResults")
+    if isinstance(all_results, dict):
+        result = all_results.get("result")
+        if isinstance(result, dict):
+            result_node = result
+
+    data_list = result_node.get("dataList", []) if isinstance(result_node, dict) else []
+    columns = result_node.get("columns", []) if isinstance(result_node, dict) else []
+
+    rows: list[dict[str, Any]] = []
+    parsed_source = "dataList"
+    if isinstance(data_list, list) and data_list:
+        column_map = build_mx_column_map(columns)
+        rows = [map_mx_row_fields(row, column_map) for row in data_list if isinstance(row, dict)]
+
+    if not rows:
+        parsed_source = "partialResults"
+        rows = parse_markdown_table_rows(str(data_node.get("partialResults") or ""))
+
+    concepts: list[dict[str, Any]] = []
+    for row in rows:
+        name = str(
+            pick_row_value(row, ("板块名称", "概念名称", "名称", "板块", "name")) or ""
+        ).strip()
+        if not name:
+            continue
+        change_pct = to_float(
+            pick_row_value(
+                row,
+                ("涨跌幅", "涨跌幅%", "涨跌幅(%)", "最新涨跌幅", "日涨跌幅", "change_pct", "pctchange"),
+            )
+        )
+        leader_name = str(
+            pick_row_value(row, ("领涨股票", "领涨股", "龙头股", "领涨", "龙头")) or ""
+        ).strip()
+        leader_pct = to_float(
+            pick_row_value(
+                row,
+                ("领涨股-涨跌幅", "领涨股票-涨跌幅", "领涨涨跌幅", "领涨幅度", "龙头涨跌幅"),
+            )
+        )
+        concepts.append(
+            {
+                "name": name,
+                "change_pct": change_pct,
+                "leader": {
+                    "name": leader_name,
+                    "change_pct": leader_pct,
+                },
+            }
+        )
+
+    concepts.sort(
+        key=lambda item: item["change_pct"] if item.get("change_pct") is not None else -float("inf"),
+        reverse=True,
+    )
+    concepts = concepts[:30]
+    valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
+    if valid_change_count < MIN_CONCEPT_COUNT:
+        raise RuntimeError(f"mx_concept_boards quality too low: valid_change_count={valid_change_count}")
+
+    logger.info("mx_concept_boards parsed source=%s count=%s", parsed_source, len(concepts))
+    return concepts
 
 
 def normalize_cached_spot_data(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -561,6 +767,111 @@ def parse_concepts_from_em(df: Any, spot_lookup: dict[str, Any], logger: logging
     return concepts
 
 
+def parse_concepts_from_mx(rows: Any) -> list[dict[str, Any]]:
+    if not isinstance(rows, list) or not rows:
+        raise RuntimeError("mx_concept_boards returned empty payload")
+
+    concepts: list[dict[str, Any]] = []
+    for row in rows[:15]:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        change_pct = to_float(row.get("change_pct"))
+        leader = row.get("leader") if isinstance(row.get("leader"), dict) else {}
+        leader_name = str(leader.get("name") or "").strip()
+        leader_pct = to_float(leader.get("change_pct"))
+
+        top_gainers: list[dict[str, Any]] = []
+        if leader_name:
+            top_gainers.append(
+                {
+                    "code": norm_code(leader_name) or leader_name,
+                    "name": leader_name,
+                    "change_pct": leader_pct,
+                }
+            )
+        if not top_gainers:
+            top_gainers.append(
+                {
+                    "code": norm_code(name) or name,
+                    "name": name,
+                    "change_pct": change_pct,
+                }
+            )
+
+        concepts.append(
+            {
+                "name": name,
+                "change_pct": change_pct,
+                "top_gainers": top_gainers,
+                "source": "mx_concept_boards",
+            }
+        )
+
+    valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
+    if valid_change_count < MIN_CONCEPT_COUNT:
+        raise RuntimeError(f"mx_concept_boards quality too low: valid_change_count={valid_change_count}")
+    return concepts
+
+
+def parse_concepts_from_ths(df: Any) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        raise RuntimeError("stock_board_concept_name_ths returned empty dataframe")
+
+    name_col = pick_column(df, ["概念名称", "板块名称", "板块", "名称"])
+    change_pct_col = pick_column(df, ["涨跌幅", "涨跌幅%", "涨跌幅(%)"])
+    leader_name_col = pick_column(df, ["领涨股票", "领涨股", "龙头股"])
+    leader_pct_col = pick_column(df, ["领涨股-涨跌幅", "领涨股票-涨跌幅", "领涨涨跌幅"])
+
+    if not name_col:
+        raise KeyError(f"stock_board_concept_name_ths missing name column: {list(df.columns)}")
+
+    concepts_raw: list[dict[str, Any]] = []
+    for row in df.to_dict("records"):
+        name = str(row.get(name_col) or "").strip()
+        if not name:
+            continue
+        leader_name = str(row.get(leader_name_col) or "").strip() if leader_name_col else ""
+        leader_pct = to_float(row.get(leader_pct_col)) if leader_pct_col else None
+        top_gainers: list[dict[str, Any]] = []
+        if leader_name:
+            top_gainers.append(
+                {
+                    "code": norm_code(leader_name) or leader_name,
+                    "name": leader_name,
+                    "change_pct": leader_pct,
+                }
+            )
+        if not top_gainers:
+            top_gainers.append(
+                {
+                    "code": norm_code(name) or name,
+                    "name": name,
+                    "change_pct": to_float(row.get(change_pct_col)) if change_pct_col else None,
+                }
+            )
+        concepts_raw.append(
+            {
+                "name": name,
+                "change_pct": to_float(row.get(change_pct_col)) if change_pct_col else None,
+                "top_gainers": top_gainers,
+            }
+        )
+
+    concepts_raw.sort(
+        key=lambda item: item["change_pct"] if item["change_pct"] is not None else -float("inf"),
+        reverse=True,
+    )
+    concepts = [{**item, "source": "stock_board_concept_name_ths"} for item in concepts_raw[:15]]
+
+    valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
+    if valid_change_count < MIN_CONCEPT_COUNT:
+        raise RuntimeError(f"stock_board_concept_name_ths quality too low: valid_change_count={valid_change_count}")
+    return concepts
+
+
 def parse_concepts_from_industry_summary(df: Any) -> list[dict[str, Any]]:
     if df is None or df.empty:
         raise RuntimeError("industry_summary_ths returned empty dataframe")
@@ -621,6 +932,7 @@ def collect_concepts(
     spot_lookup: dict[str, Any],
     logger: logging.Logger,
     cached: list[dict[str, Any]] | None = None,
+    em_api_key: str = "",
 ) -> list[dict[str, Any]]:
     cached_concepts = cached if isinstance(cached, list) else []
 
@@ -633,9 +945,35 @@ def collect_concepts(
     def _run() -> list[dict[str, Any]]:
         sources: list[tuple[str, Callable[[], Any], Callable[[Any], list[dict[str, Any]]]]] = [
             (
+                "mx_concept_boards",
+                lambda: retry_fetch(
+                    "concept_data",
+                    "mx_concept_boards",
+                    logger,
+                    lambda: fetch_mx_concept_boards(logger, api_key=em_api_key),
+                    retries=1,
+                ),
+                parse_concepts_from_mx,
+            ),
+            (
                 "concept_em",
                 lambda: retry_fetch("concept_data", "concept_em", logger, ak.stock_board_concept_name_em),
                 lambda df: parse_concepts_from_em(df, spot_lookup, logger),
+            ),
+            (
+                "stock_board_concept_name_ths",
+                lambda: retry_fetch(
+                    "concept_data",
+                    "stock_board_concept_name_ths",
+                    logger,
+                    lambda: run_with_timeout(
+                        "stock_board_concept_name_ths",
+                        600,
+                        ak.stock_board_concept_name_ths,
+                    ),
+                    retries=1,
+                ),
+                parse_concepts_from_ths,
             ),
             (
                 "industry_summary_ths",
@@ -1176,10 +1514,12 @@ def main() -> int:
             cached=market_cache.get("spot_data") if isinstance(market_cache.get("spot_data"), dict) else None,
         )
         spot_lookup = spot_data.get("spot_lookup", {})
+        em_api_key = cfg_get(runtime_cfg, "EM_API_KEY", "")
         concepts = collect_concepts(
             spot_lookup,
             logger,
             cached=market_cache.get("concepts") if isinstance(market_cache.get("concepts"), list) else None,
+            em_api_key=em_api_key,
         )
 
         market_data = {
