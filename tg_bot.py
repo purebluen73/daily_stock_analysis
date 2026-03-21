@@ -22,6 +22,16 @@ BOT_TOKEN = config.get("TG_BOT_TOKEN")
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_CHAT_ID = config.get("TG_CHAT_ID")
 
+def _safe_positive_int(value, default: int) -> int:
+    try:
+        iv = int(str(value).strip())
+        return iv if iv > 0 else default
+    except Exception:
+        return default
+
+REFLECTION_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REFLECTION_MAX_RUNTIME_SEC", "5400"), 5400)
+EVENING_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("EVENING_MAX_RUNTIME_SEC", "5400"), 5400)
+
 start_time = datetime.datetime.now()
 current_offset = 0  # [Ver 6.9 Fix] Global offset for cmd_restart
 is_running = False
@@ -57,6 +67,22 @@ def send_message(text, chat_id):
     except Exception as e:
         print(f"发送消息失败: {e}")
 
+
+def send_document(file_path, chat_id, caption=None):
+    try:
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(file_path)
+        url = f"{API_BASE}/sendDocument"
+        data = {"chat_id": chat_id}
+        if caption:
+            data["caption"] = caption
+        with open(file_path, "rb") as f:
+            files = {"document": (os.path.basename(file_path), f, "text/markdown")}
+            requests.post(url, data=data, files=files, timeout=60)
+    except Exception as e:
+        print(f"发送文档失败: {e}")
+        raise
+
 def register_commands():
     cmds = [
         {"command": "start", "description": "开始菜单"},
@@ -72,7 +98,8 @@ def register_commands():
         {"command": "restart", "description": "重启服务 (Admin)"},
         {"command": "clear", "description": "清空消息队列 (Admin)"},
         {"command": "kill", "description": "强制重启 (Admin)"},
-        {"command": "force_review", "description": "[V8.0] 手动触发进化复盘"}
+        {"command": "force_review", "description": "[V8.0] 手动触发进化复盘"},
+        {"command": "evening_review", "description": "手动触发晚间解盘"}
     ]
     try:
         requests.post(f"{API_BASE}/setMyCommands", json={"commands": cmds}, timeout=10)
@@ -518,22 +545,18 @@ def cmd_force_review(chat_id):
                 cwd=work_dir,
                 capture_output=True,
                 text=True,
-                timeout=5400
+                timeout=REFLECTION_CMD_TIMEOUT_SEC
             )
             if result.returncode == 0:
                 send_message("✅ *复盘完成！V8.0 记忆已更新。*", chat_id)
                 report_path = f"{work_dir}/training_report.md"
                 try:
                     if os.path.exists(report_path):
-                        with open(report_path, 'r', encoding='utf-8') as f:
-                            report_content = f.read()
-                        if len(report_content) > 3800:
-                            report_content = report_content[:3800] + "\n\n... (报告已截断)"
-                        send_message(f"📄 *进化报告*\n\n{report_content}", chat_id)
+                        send_document(report_path, chat_id, caption="📄 V8 进化复盘报告")
                     else:
                         send_message("⚠️ 复盘成功，但未找到报告文件。", chat_id)
                 except Exception as e:
-                    send_message(f"⚠️ 报告读取失败: {e}", chat_id)
+                    send_message(f"⚠️ 报告发送失败: {e}", chat_id)
             else:
                 error_log = result.stderr[-500:] if result.stderr else "无错误日志"
                 send_message(f"❌ *复盘失败*\n\n```\n{error_log}\n```", chat_id)
@@ -543,6 +566,35 @@ def cmd_force_review(chat_id):
             send_message(f"❌ *系统异常*: {str(e)}", chat_id)
 
     threading.Thread(target=run_reflection, daemon=True).start()
+
+
+
+# ================= 手动触发晚间解盘 =================
+def cmd_evening_review(chat_id):
+    """手动触发晚间解盘生成并发送"""
+    send_message("🌙 *正在启动晚间解盘...*\n\n任务已受理并在后台执行，预计 1-3 分钟。完成后自动发送到本群。", chat_id)
+
+    def run_evening():
+        try:
+            work_dir = "/opt/daily_stock_analysis"
+            result = subprocess.run(
+                [work_dir + "/venv/bin/python3", work_dir + "/evening_review.py"],
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                timeout=EVENING_CMD_TIMEOUT_SEC
+            )
+            if result.returncode == 0:
+                send_message("✅ *晚间解盘已生成并发送！*", chat_id)
+            else:
+                error_log = result.stderr[-500:] if result.stderr else "无错误日志"
+                send_message(f"❌ *晚间解盘失败*\n\n```\n{error_log}\n```", chat_id)
+        except subprocess.TimeoutExpired as e:
+            send_message(f"❌ *晚间解盘超时* (超过{int(e.timeout)}秒)", chat_id)
+        except Exception as e:
+            send_message(f"❌ *系统异常*: {str(e)}", chat_id)
+
+    threading.Thread(target=run_evening, daemon=True).start()
 
 
 def handle_message(update):
@@ -568,6 +620,7 @@ def handle_message(update):
         elif cmd == "/restart": cmd_restart(chat_id)
         elif cmd == "/clear": cmd_clear(chat_id)
         elif cmd == "/force_review": cmd_force_review(chat_id)
+        elif cmd == "/evening_review": cmd_evening_review(chat_id)
         elif cmd == "/kill": cmd_kill(chat_id)
         else:
             if text.startswith("/"):

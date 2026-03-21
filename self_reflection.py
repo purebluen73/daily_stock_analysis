@@ -16,6 +16,7 @@ from core.report_context_store import load_report_context, get_report_context_fo
 import re
 import logging
 import time
+import signal
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -37,6 +38,8 @@ DATA_DIR = BASE_DIR / "data"
 DEFAULT_LLM_TIMEOUT = 180
 DEFAULT_LLM_MAX_RETRIES = 2
 DEFAULT_MAX_RUNTIME_SEC = 5400
+DEFAULT_CLOSE_FETCH_CALL_TIMEOUT_SEC = 8
+DEFAULT_CLOSE_FETCH_BUDGET_SEC = 5400
 
 # [V8.1] Pattern taxonomy (enum-only keys)
 PATTERN_TAXONOMY = {
@@ -152,6 +155,26 @@ def _safe_enum(value, allowed, default):
     return normalized if normalized in allowed else default
 
 
+def _run_with_timeout(timeout_sec, fn):
+    """
+    执行阻塞调用并施加硬超时，避免单次网络调用卡死整个批次。
+    timeout_sec <= 0 时不启用超时。
+    """
+    if timeout_sec <= 0:
+        return fn()
+
+    def _handler(signum, frame):
+        raise TimeoutError(f"timeout after {timeout_sec}s")
+
+    previous = signal.signal(signal.SIGALRM, _handler)
+    signal.setitimer(signal.ITIMER_REAL, timeout_sec)
+    try:
+        return fn()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def _build_report_summary(report_bundle):
     selected_type = report_bundle.get("selected_type", "")
     selected = report_bundle.get("selected", {}) or {}
@@ -248,7 +271,11 @@ def call_llm_json_with_retry(client, model, prompt, context_tag, timeout_sec, ma
 
 # ==================== 收盘数据获取 ====================
 
-def get_daily_close_data(codes):
+def get_daily_close_data(
+    codes,
+    call_timeout_sec=DEFAULT_CLOSE_FETCH_CALL_TIMEOUT_SEC,
+    total_budget_sec=DEFAULT_CLOSE_FETCH_BUDGET_SEC,
+):
     """
     获取今日收盘数据 (C: 实际结果)
     返回 {code: {close, pct_change, high, low, volume}}
@@ -259,18 +286,32 @@ def get_daily_close_data(codes):
     from utils.anti_spider import twin_dynamic_sleep
     
     result = {}
+    started_at = time.time()
     today = datetime.now().strftime("%Y%m%d")
     start = (datetime.now() - timedelta(days=5)).strftime("%Y%m%d")
 
     for code in codes:
+        elapsed = int(time.time() - started_at)
+        if total_budget_sec > 0 and elapsed >= total_budget_sec:
+            logger.error(
+                f"⛔ 收盘数据抓取达到预算上限({total_budget_sec}s)，提前结束。"
+                f"已成功抓取 {len(result)}/{len(codes)} 只。"
+            )
+            break
         try:
             df = None
             # [策略1] 东方财富源
             for i in range(3):
                 try:
-                    df = ak.stock_zh_a_hist(
-                        symbol=code, period="daily",
-                        start_date=start, end_date=today, adjust="qfq"
+                    df = _run_with_timeout(
+                        call_timeout_sec,
+                        lambda: ak.stock_zh_a_hist(
+                            symbol=code,
+                            period="daily",
+                            start_date=start,
+                            end_date=today,
+                            adjust="qfq",
+                        ),
                     )
                     break
                 except Exception as e1:
@@ -285,7 +326,10 @@ def get_daily_close_data(codes):
                     sina_symbol = f'{sina_prefix}{code}'
                     for i in range(3):
                         try:
-                            df = ak.stock_zh_a_daily(symbol=sina_symbol, adjust="qfq")
+                            df = _run_with_timeout(
+                                call_timeout_sec,
+                                lambda: ak.stock_zh_a_daily(symbol=sina_symbol, adjust="qfq"),
+                            )
                             break
                         except Exception as e2:
                             time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
@@ -781,19 +825,36 @@ def judge_day():
 
     logger.info(f"\U0001f4cb \u56de\u6eaf {len(recent_dates)} \u5929\uff0c\u5171 {len(today_sims)} \u6761\u8bb0\u5f55")
 
-
-    # 2. 获取收盘数据 (C: 上帝视角)
-    unique_codes = list(set(s.get("code", "") for s in today_sims if s.get("code")))
-    logger.info(f"📊 获取 {len(unique_codes)} 只股票收盘数据...")
-    daily_data = get_daily_close_data(unique_codes)
-    logger.info(f"✅ 收盘数据就绪: {len(daily_data)}/{len(unique_codes)}")
-
-    # 3. 轨迹复盘（按股票分组）
     config = load_config()
     llm_timeout_sec = _safe_int(config.get("REFLECTION_LLM_TIMEOUT_SEC", DEFAULT_LLM_TIMEOUT), DEFAULT_LLM_TIMEOUT)
     llm_max_retries = _safe_int(config.get("REFLECTION_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES), DEFAULT_LLM_MAX_RETRIES)
     max_runtime_sec = _safe_int(config.get("REFLECTION_MAX_RUNTIME_SEC", DEFAULT_MAX_RUNTIME_SEC), DEFAULT_MAX_RUNTIME_SEC)
+    close_fetch_call_timeout_sec = _safe_int(
+        config.get("REFLECTION_CLOSE_FETCH_CALL_TIMEOUT_SEC", DEFAULT_CLOSE_FETCH_CALL_TIMEOUT_SEC),
+        DEFAULT_CLOSE_FETCH_CALL_TIMEOUT_SEC,
+    )
+    close_fetch_budget_sec = _safe_int(
+        config.get("REFLECTION_CLOSE_FETCH_BUDGET_SEC", DEFAULT_CLOSE_FETCH_BUDGET_SEC),
+        DEFAULT_CLOSE_FETCH_BUDGET_SEC,
+    )
     enable_report_context_for_reflection = bool(config.get("ENABLE_REPORT_CONTEXT_FOR_REFLECTION", True))
+    logger.info(
+        f"🧪 复盘参数: timeout={llm_timeout_sec}s, retries={llm_max_retries}, "
+        f"max_runtime={max_runtime_sec}s, close_fetch_call_timeout={close_fetch_call_timeout_sec}s, "
+        f"close_fetch_budget={close_fetch_budget_sec}s"
+    )
+
+    # 2. 获取收盘数据 (C: 上帝视角)
+    unique_codes = list(set(s.get("code", "") for s in today_sims if s.get("code")))
+    logger.info(f"📊 获取 {len(unique_codes)} 只股票收盘数据...")
+    daily_data = get_daily_close_data(
+        unique_codes,
+        call_timeout_sec=close_fetch_call_timeout_sec,
+        total_budget_sec=close_fetch_budget_sec,
+    )
+    logger.info(f"✅ 收盘数据就绪: {len(daily_data)}/{len(unique_codes)}")
+
+    # 3. 轨迹复盘（按股票分组）
     report_context_store = {}
     if enable_report_context_for_reflection:
         report_context_store = load_report_context()

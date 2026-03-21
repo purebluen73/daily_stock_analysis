@@ -41,7 +41,8 @@ MX_CONCEPT_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
 MX_CONCEPT_QUERY = "今日涨幅前30概念板块及其领涨股"
 MX_CONCEPT_STOCK_TOP_N = 5
 MX_CONCEPT_STOCK_TIMEOUT_SECONDS = 8.0
-MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS = 90.0
+DEFAULT_EVENING_MAX_RUNTIME_SEC = 5400
+MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS = float(DEFAULT_EVENING_MAX_RUNTIME_SEC)
 
 TARGET_INDICES = {
     "SH000001": {"name": "上证指数", "aliases": {"SH000001", "000001", "上证指数", "上证综指", "sh000001"}},
@@ -92,6 +93,14 @@ def cfg_get(cfg: dict[str, str] | None, key: str, default: Any = None) -> Any:
     if isinstance(value, str):
         value = value.strip()
     return value if value not in (None, "") else default
+
+def cfg_positive_int(cfg: dict[str, str] | None, key: str, default: int) -> int:
+    value = cfg_get(cfg, key, default)
+    try:
+        iv = int(str(value).strip())
+        return iv if iv > 0 else default
+    except Exception:
+        return default
 
 
 def to_float(value: Any) -> float | None:
@@ -880,6 +889,7 @@ def parse_concepts_from_mx(
     spot_lookup: dict[str, Any] | None = None,
     logger: logging.Logger | None = None,
     em_api_key: str = "",
+    mx_concept_stock_total_budget_seconds: float = MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS,
 ) -> list[dict[str, Any]]:
     if not isinstance(rows, list) or not rows:
         raise RuntimeError("mx_concept_boards returned empty payload")
@@ -902,12 +912,12 @@ def parse_concepts_from_mx(
         top_gainers: list[dict[str, Any]] = []
         if logger is not None:
             elapsed = time.monotonic() - mx_fetch_started
-            remain = MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS - elapsed
+            remain = mx_concept_stock_total_budget_seconds - elapsed
             if remain <= 0:
                 logger.warning(
                     "mx_concept_stocks budget exhausted: concept=%s budget=%.1fs elapsed=%.1fs",
                     name,
-                    MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS,
+                    mx_concept_stock_total_budget_seconds,
                     elapsed,
                 )
             else:
@@ -1086,6 +1096,8 @@ def collect_concepts(
     logger: logging.Logger,
     cached: list[dict[str, Any]] | None = None,
     em_api_key: str = "",
+    mx_concept_stock_total_budget_seconds: float = MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS,
+    ths_source_timeout_seconds: int = DEFAULT_EVENING_MAX_RUNTIME_SEC,
 ) -> list[dict[str, Any]]:
     cached_concepts = cached if isinstance(cached, list) else []
 
@@ -1111,6 +1123,7 @@ def collect_concepts(
                     spot_lookup=spot_lookup,
                     logger=logger,
                     em_api_key=em_api_key,
+                    mx_concept_stock_total_budget_seconds=mx_concept_stock_total_budget_seconds,
                 ),
             ),
             (
@@ -1126,7 +1139,7 @@ def collect_concepts(
                     logger,
                     lambda: run_with_timeout(
                         "stock_board_concept_name_ths",
-                        600,
+                        ths_source_timeout_seconds,
                         ak.stock_board_concept_name_ths,
                     ),
                     retries=1,
@@ -1644,6 +1657,7 @@ def main() -> int:
     llm_model = cfg_get(runtime_cfg, "LLM_MODEL")
     tg_bot_token = cfg_get(runtime_cfg, "TG_BOT_TOKEN")
     tg_chat_id = cfg_get(runtime_cfg, "TG_CHAT_ID")
+    evening_max_runtime_sec = cfg_positive_int(runtime_cfg, "EVENING_MAX_RUNTIME_SEC", DEFAULT_EVENING_MAX_RUNTIME_SEC)
 
     if not all([llm_base_url, llm_api_key, llm_model]):
         notify_failure(
@@ -1660,6 +1674,7 @@ def main() -> int:
         return 1
 
     logger.info("Evening review started for %s (dry_run=%s, tz=UTC+8)", market_date, args.dry_run)
+    logger.info("Evening runtime budget: EVENING_MAX_RUNTIME_SEC=%ss", evening_max_runtime_sec)
 
     try:
         market_cache = load_market_cache(logger)
@@ -1678,6 +1693,8 @@ def main() -> int:
             logger,
             cached=market_cache.get("concepts") if isinstance(market_cache.get("concepts"), list) else None,
             em_api_key=em_api_key,
+            mx_concept_stock_total_budget_seconds=float(evening_max_runtime_sec),
+            ths_source_timeout_seconds=evening_max_runtime_sec,
         )
 
         market_data = {

@@ -7,6 +7,7 @@ LOCK_FILE="${BASE_DIR}/.reflection.lock"
 RUNNER_LOG="${BASE_DIR}/reflection_runner.log"
 REFLECTION_LOG="${BASE_DIR}/reflection.log"
 TARGET_SCRIPT="${BASE_DIR}/self_reflection.py"
+OUTER_TIMEOUT_SEC="${REFLECTION_OUTER_TIMEOUT_SEC:-${REFLECTION_MAX_RUNTIME_SEC:-5400}}"
 
 start_ts=$(date +%s)
 start_human=$(date "+%F %T %z")
@@ -24,11 +25,16 @@ cd "${BASE_DIR}" || {
   exit 1
 }
 
-"${PY_BIN}" "${TARGET_SCRIPT}" >> "${REFLECTION_LOG}" 2>&1
+/usr/bin/timeout --signal=TERM --kill-after=30s "${OUTER_TIMEOUT_SEC}" \
+  "${PY_BIN}" "${TARGET_SCRIPT}" >> "${REFLECTION_LOG}" 2>&1
 rc=$?
 end_ts=$(date +%s)
 elapsed=$((end_ts - start_ts))
 end_human=$(date "+%F %T %z")
 
-echo "[${end_human}] END rc=${rc} elapsed_s=${elapsed}" >> "${RUNNER_LOG}"
+if [ "${rc}" -eq 124 ]; then
+  echo "[${end_human}] END rc=${rc} reason=outer_timeout timeout_s=${OUTER_TIMEOUT_SEC} elapsed_s=${elapsed}" >> "${RUNNER_LOG}"
+else
+  echo "[${end_human}] END rc=${rc} elapsed_s=${elapsed}" >> "${RUNNER_LOG}"
+fi
 exit ${rc}
