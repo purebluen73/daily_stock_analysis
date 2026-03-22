@@ -11,8 +11,8 @@ import subprocess
 import time
 from pathlib import Path
 
-import requests
 from core.config_loader import load_runtime_config
+from core.http_client import post_form_with_retry
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -40,14 +40,20 @@ def load_config() -> dict:
 def send_message(token: str, chat_id: str, text: str) -> None:
     if not token or not chat_id:
         return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={"chat_id": chat_id, "text": text},
-            timeout=10,
+
+    result = post_form_with_retry(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data={"chat_id": chat_id, "text": text},
+        timeout=(5, 12),
+        max_retries=2,
+        backoff_base_sec=1.0,
+    )
+    if not result.ok:
+        print(
+            "[Watcher] notify failed "
+            f"type={result.error_type} status={result.status_code} "
+            f"attempts={result.attempts} err={result.error}"
         )
-    except Exception:
-        pass
 
 
 def list_bot_pids() -> list[str]:
@@ -113,7 +119,7 @@ def main() -> None:
                 last_restart_ts = now
 
                 if remaining == 0:
-                    ok_msg = f"✅ [Watcher] 清理完成 (pkill_rc={rc})，等待 keep_alive 拉起。"
+                    ok_msg = f"✅ [Watcher] 清理完成 (pkill_rc={rc})，等待 systemd（或 keep_alive 兜底）拉起。"
                     print(ok_msg)
                     send_message(token, admin_chat_id, ok_msg)
                 else:

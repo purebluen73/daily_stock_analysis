@@ -7,6 +7,8 @@ import datetime
 import json
 import threading
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import sys # Added for restart
 import subprocess  # [V8.0] for force_review
 from data_fetcher import get_500day_csv, get_stock_name, get_stock_news, get_market_summary
@@ -21,6 +23,28 @@ config = load_runtime_config()
 BOT_TOKEN = config.get("TG_BOT_TOKEN")
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_CHAT_ID = config.get("TG_CHAT_ID")
+
+
+def _build_http_session() -> requests.Session:
+    # Reuse connections and apply conservative retries for transient network errors.
+    session = requests.Session()
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        backoff_factor=0.6,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=frozenset(["GET", "POST"]),
+        raise_on_status=False,
+        respect_retry_after_header=True,
+    )
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=20)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+HTTP_SESSION = _build_http_session()
 
 def _safe_positive_int(value, default: int) -> int:
     try:
@@ -63,7 +87,7 @@ def send_message(text, chat_id):
     try:
         url = f"{API_BASE}/sendMessage"
         payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
-        requests.post(url, json=payload, timeout=10)
+        HTTP_SESSION.post(url, json=payload, timeout=10)
     except Exception as e:
         print(f"发送消息失败: {e}")
 
@@ -78,7 +102,7 @@ def send_document(file_path, chat_id, caption=None):
             data["caption"] = caption
         with open(file_path, "rb") as f:
             files = {"document": (os.path.basename(file_path), f, "text/markdown")}
-            requests.post(url, data=data, files=files, timeout=60)
+            HTTP_SESSION.post(url, data=data, files=files, timeout=60)
     except Exception as e:
         print(f"发送文档失败: {e}")
         raise
@@ -102,7 +126,7 @@ def register_commands():
         {"command": "evening_review", "description": "手动触发晚间解盘"}
     ]
     try:
-        requests.post(f"{API_BASE}/setMyCommands", json={"commands": cmds}, timeout=10)
+        HTTP_SESSION.post(f"{API_BASE}/setMyCommands", json={"commands": cmds}, timeout=10)
         print("✅ 菜单命令注册成功")
     except: pass
 
@@ -304,7 +328,7 @@ def cmd_analyze(chat_id, code):
         try:
             url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
             with open(file_path, "rb") as f:
-                requests.post(url, data={"chat_id": chat_id}, files={"document": f}, timeout=30)
+                HTTP_SESSION.post(url, data={"chat_id": chat_id}, files={"document": f}, timeout=30)
         except: pass
     except Exception as e:
         inc("bot.analyze.fail")
@@ -486,7 +510,7 @@ def cmd_clear(chat_id):
         return send_message("⛔ 权限不足", chat_id)
     
     try:
-        resp = requests.get(f"{API_BASE}/getUpdates", params={"offset": -1, "limit": 1}, timeout=10).json()
+        resp = HTTP_SESSION.get(f"{API_BASE}/getUpdates", params={"offset": -1, "limit": 1}, timeout=10).json()
         if resp.get("ok") and resp.get("result"):
             latest_id = resp["result"][-1]["update_id"] + 1
             with open("bot_offset.json", "w") as f:
@@ -639,12 +663,18 @@ def poll():
         except: pass
 
     print(f"🤖 Telegram Bot 已启动，等待指令... (Offset: {offset})")
+    consecutive_errors = 0
     
     while True:
         update_heartbeat()  # [Watchdog] Signal we are alive
         try:
-            resp = requests.get(f"{API_BASE}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=35).json()
+            resp = HTTP_SESSION.get(
+                f"{API_BASE}/getUpdates",
+                params={"offset": offset, "timeout": 30},
+                timeout=35,
+            ).json()
             if resp.get("ok"):
+                consecutive_errors = 0
                 updates = resp.get("result", [])
                 if updates:
                     for u in updates:
@@ -661,12 +691,22 @@ def poll():
                         with open("bot_offset.json", "w") as f:
                             f.write(str(offset))
                     except: pass
+            else:
+                consecutive_errors += 1
+                sleep_s = min(60, 2 ** min(consecutive_errors, 5))
+                if consecutive_errors == 1 or consecutive_errors % 5 == 0:
+                    print(f"轮询返回异常(ok=false): 连续{consecutive_errors}次, backoff={sleep_s}s, resp={resp}")
+                time.sleep(sleep_s)
                     
         except requests.exceptions.Timeout:
+            consecutive_errors = 0
             continue
         except Exception as e:
-            print(f"轮询错误: {e}")
-            time.sleep(5)
+            consecutive_errors += 1
+            sleep_s = min(60, 2 ** min(consecutive_errors, 5))
+            if consecutive_errors == 1 or consecutive_errors % 5 == 0:
+                print(f"轮询错误: {e} | 连续{consecutive_errors}次 | backoff={sleep_s}s")
+            time.sleep(sleep_s)
 
 if __name__ == "__main__":
     cfg_ok, cfg_msg = validate_config(config)

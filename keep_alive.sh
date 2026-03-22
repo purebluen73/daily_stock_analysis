@@ -1,5 +1,9 @@
 #!/bin/bash
 
+# NOTE:
+# - Primary runtime entry is systemd services (tg-bot.service / emergency-watcher.service).
+# - This script is kept as a legacy fallback/recovery helper only.
+
 WORK_DIR="/opt/daily_stock_analysis"
 LOG_FILE="$WORK_DIR/keep_alive.log"
 LOCK_FILE="$WORK_DIR/.keep_alive.lock"

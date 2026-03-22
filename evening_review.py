@@ -79,9 +79,11 @@ def setup_logger() -> logging.Logger:
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
 
-    stream_handler = logging.StreamHandler(sys.stdout)
-    stream_handler.setFormatter(formatter)
-    logger.addHandler(stream_handler)
+    # Avoid duplicate lines when stdout is redirected to the same log file by cron.
+    if sys.stdout.isatty() or os.getenv("EVENING_FORCE_STDOUT_LOG", "0") == "1":
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setFormatter(formatter)
+        logger.addHandler(stream_handler)
 
     return logger
 

@@ -11,14 +11,9 @@ import akshare as ak
 from openai import OpenAI
 
 from concept_db import update_concepts
+from core.config_loader import load_runtime_config
 
-CFG = {}
-if os.path.exists("config.toml"):
-    with open("config.toml", encoding="utf-8") as f:
-        for line in f:
-            if "=" in line:
-                k, v = line.split("=", 1)
-                CFG[k.strip()] = v.strip().replace('"', "").replace("'", "")
+CFG = load_runtime_config()
 
 client = OpenAI(
     base_url=CFG.get("LLM_BASE_URL"),

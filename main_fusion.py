@@ -2,7 +2,6 @@ import pathlib
 import json
 import os
 import datetime
-import requests
 import time
 from datetime import datetime as dt
 from zoneinfo import ZoneInfo
@@ -13,6 +12,7 @@ from data_fetcher import get_500day_csv, get_market_summary, get_stock_news, get
 from stock_analyzer import StockTrendAnalyzer
 from llm_strategy import FusionStrategy
 from core.config_loader import load_runtime_config
+from core.http_client import post_file_with_retry, post_form_with_retry
 from core.metrics import inc, observe_ms, mark_success
 from core.risk_control import apply_risk_policy
 from core.report_context_store import write_report_context
@@ -42,21 +42,40 @@ def push_telegram(file_path):
     if not token or not chat_id:
         return
 
-    try:
-        url = f"https://api.telegram.org/bot{token}/sendDocument"
-        requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={
-                "chat_id": chat_id,
-                "text": f"📅 A股威科夫战法日报 ({datetime.date.today()})\n包含分时实战剧本 👇",
-            },
-            timeout=10,
+    msg_result = post_form_with_retry(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data={
+            "chat_id": chat_id,
+            "text": f"📅 A股威科夫战法日报 ({datetime.date.today()})\n包含分时实战剧本 👇",
+        },
+        timeout=(5, 12),
+        max_retries=2,
+        backoff_base_sec=1.0,
+    )
+    if not msg_result.ok:
+        print(
+            "⚠️ 文本通知失败: "
+            f"type={msg_result.error_type} status={msg_result.status_code} "
+            f"attempts={msg_result.attempts} err={msg_result.error}"
         )
-        with open(file_path, "rb") as f:
-            requests.post(url, data={"chat_id": chat_id}, files={"document": f}, timeout=30)
-        print("✅ 推送成功")
-    except Exception as e:
-        print(f"❌ 推送失败: {e}")
+
+    doc_result = post_file_with_retry(
+        f"https://api.telegram.org/bot{token}/sendDocument",
+        data={"chat_id": chat_id},
+        file_field="document",
+        file_path=file_path,
+        timeout=(10, 45),
+        max_retries=2,
+        backoff_base_sec=1.0,
+    )
+    if doc_result.ok:
+        print(f"✅ 推送成功 (attempts={doc_result.attempts})")
+    else:
+        print(
+            "❌ 推送失败: "
+            f"type={doc_result.error_type} status={doc_result.status_code} "
+            f"attempts={doc_result.attempts} err={doc_result.error}"
+        )
 
 
 def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment):
