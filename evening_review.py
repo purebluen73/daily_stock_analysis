@@ -18,10 +18,10 @@ from typing import Any, Callable
 
 import akshare as ak
 import httpx
-import requests
 from openai import OpenAI
 
 from core.config_loader import load_runtime_config
+from core.http_client import post_file_with_retry, post_json_with_retry
 
 BASE_DIR = Path("/opt/daily_stock_analysis")
 DATA_DIR = BASE_DIR / "data"
@@ -1385,47 +1385,27 @@ def send_telegram_text(bot_token: str, chat_id: str, text: str, logger: logging.
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {"chat_id": chat_id, "text": text}
-    last_error: Exception | None = None
 
-    for attempt in range(1, TELEGRAM_MAX_RETRIES + 1):
-        try:
-            response = requests.post(url, json=payload, timeout=(10, 30))
-            try:
-                data = response.json()
-            except ValueError:
-                data = {}
+    result = post_json_with_retry(
+        url,
+        json_body=payload,
+        timeout=(10, 30),
+        max_retries=max(TELEGRAM_MAX_RETRIES - 1, 0),
+        backoff_base_sec=1.0,
+        backoff_factor=2.0,
+        respect_retry_after=True,
+    )
+    if not result.ok:
+        description = ""
+        if isinstance(result.response_json, dict):
+            description = str(result.response_json.get("description") or "")
+        if not description:
+            description = result.response_text or result.error or "unknown"
+        raise RuntimeError(
+            f"Telegram send failed: status={result.status_code} type={result.error_type} detail={description}"
+        )
 
-            if response.status_code == 429:
-                retry_after = int(((data.get("parameters") or {}).get("retry_after")) or 3)
-                logger.warning("Telegram rate limited, sleeping %ds", retry_after)
-                time.sleep(retry_after)
-                raise RuntimeError(f"Telegram rate limited (retry_after={retry_after}s)")
-
-            if response.status_code >= 400:
-                description = data.get("description") if isinstance(data, dict) else response.text[:200]
-                raise RuntimeError(f"Telegram HTTP {response.status_code}: {description}")
-
-            if not isinstance(data, dict) or not data.get("ok"):
-                raise RuntimeError(f"Telegram API error: {data}")
-
-            logger.info("Telegram message sent (%s chars)", len(text))
-            return
-
-        except Exception as exc:
-            last_error = exc
-            if attempt >= TELEGRAM_MAX_RETRIES:
-                break
-            sleep_seconds = min((2 ** attempt) + random.uniform(0.3, 1.2), 15.0)
-            logger.warning(
-                "Telegram send failed (attempt %s/%s): %s; retrying in %.1fs",
-                attempt,
-                TELEGRAM_MAX_RETRIES,
-                exc,
-                sleep_seconds,
-            )
-            time.sleep(sleep_seconds)
-
-    raise RuntimeError(f"Telegram send failed after {TELEGRAM_MAX_RETRIES} attempts: {last_error}") from last_error
+    logger.info("Telegram message sent (%s chars)", len(text))
 
 
 def send_telegram_document(
@@ -1443,55 +1423,32 @@ def send_telegram_document(
     if len(safe_caption) > TELEGRAM_DOC_CAPTION_LIMIT:
         safe_caption = safe_caption[: TELEGRAM_DOC_CAPTION_LIMIT - 3] + "..."
 
-    last_error: Exception | None = None
+    payload = {"chat_id": str(chat_id)}
+    if safe_caption:
+        payload["caption"] = safe_caption
 
-    for attempt in range(1, TELEGRAM_MAX_RETRIES + 1):
-        try:
-            payload = {"chat_id": chat_id}
-            if safe_caption:
-                payload["caption"] = safe_caption
+    result = post_file_with_retry(
+        url,
+        data=payload,
+        file_field="document",
+        file_path=file_path,
+        timeout=(10, 120),
+        max_retries=max(TELEGRAM_MAX_RETRIES - 1, 0),
+        backoff_base_sec=1.0,
+        backoff_factor=2.0,
+        respect_retry_after=True,
+    )
+    if not result.ok:
+        description = ""
+        if isinstance(result.response_json, dict):
+            description = str(result.response_json.get("description") or "")
+        if not description:
+            description = result.response_text or result.error or "unknown"
+        raise RuntimeError(
+            f"Telegram document send failed: status={result.status_code} type={result.error_type} detail={description}"
+        )
 
-            with file_path.open("rb") as handle:
-                files = {"document": (file_path.name, handle, "text/markdown")}
-                response = requests.post(url, data=payload, files=files, timeout=(10, 120))
-
-            try:
-                data = response.json()
-            except ValueError:
-                data = {}
-
-            if response.status_code == 429:
-                retry_after = int(((data.get("parameters") or {}).get("retry_after")) or 3)
-                logger.warning("Telegram rate limited (document), sleeping %ds", retry_after)
-                time.sleep(retry_after)
-                raise RuntimeError(f"Telegram rate limited (retry_after={retry_after}s)")
-
-            if response.status_code >= 400:
-                description = data.get("description") if isinstance(data, dict) else response.text[:200]
-                raise RuntimeError(f"Telegram HTTP {response.status_code}: {description}")
-
-            if not isinstance(data, dict) or not data.get("ok"):
-                raise RuntimeError(f"Telegram API error: {data}")
-
-            logger.info("Telegram document sent: %s", file_path.name)
-            return
-
-        except Exception as exc:
-            last_error = exc
-            if attempt >= TELEGRAM_MAX_RETRIES:
-                break
-            sleep_seconds = min((2 ** attempt) + random.uniform(0.3, 1.2), 15.0)
-            logger.warning(
-                "Telegram document send failed (attempt %s/%s): %s; retrying in %.1fs",
-                attempt,
-                TELEGRAM_MAX_RETRIES,
-                exc,
-                sleep_seconds,
-            )
-            time.sleep(sleep_seconds)
-
-    raise RuntimeError(f"Telegram document send failed after {TELEGRAM_MAX_RETRIES} attempts: {last_error}") from last_error
-
+    logger.info("Telegram document sent: %s", file_path.name)
 
 def call_llm(client: OpenAI, model: str, user_prompt: str, logger: logging.Logger) -> str:
     last_error: Exception | None = None

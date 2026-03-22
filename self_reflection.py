@@ -13,6 +13,7 @@ import json
 from core.config_loader import load_runtime_config
 from core.memory_guard import guarded_save
 from core.report_context_store import load_report_context, get_report_context_for_stock
+from core.http_client import post_file_with_retry
 import re
 import logging
 import time
@@ -977,18 +978,31 @@ def judge_day():
     if bot_token and chat_id and report_path.exists():
         try:
             url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-            with open(report_path, "rb") as f:
-                import requests
-                response = requests.post(
-                    url, 
-                    data={"chat_id": chat_id, "caption": f"🧬 V8.0 盘后进化复盘完成 ({today_str})"}, 
-                    files={"document": f}, 
-                    timeout=30
-                )
-            if response.status_code == 200:
+            result = post_file_with_retry(
+                url,
+                data={"chat_id": str(chat_id), "caption": f"🧬 V8.0 盘后进化复盘完成 ({today_str})"},
+                file_field="document",
+                file_path=report_path,
+                timeout=(10, 30),
+                max_retries=2,
+                backoff_base_sec=1.0,
+                backoff_factor=2.0,
+                respect_retry_after=True,
+            )
+            if result.ok:
                 logger.info("✅ 报告已成功推送到 Telegram Bot")
             else:
-                logger.error(f"❌ 推送报告到 Telegram 失败: HTTP {response.status_code} - {response.text}")
+                detail = ""
+                if isinstance(result.response_json, dict):
+                    detail = str(result.response_json.get("description") or "")
+                if not detail:
+                    detail = result.response_text or result.error or "unknown"
+                logger.error(
+                    "❌ 推送报告到 Telegram 失败: status=%s type=%s detail=%s",
+                    result.status_code,
+                    result.error_type,
+                    detail,
+                )
         except Exception as e:
             logger.error(f"❌ 推送报告遇到异常: {e}")
 
