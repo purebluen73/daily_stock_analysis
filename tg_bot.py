@@ -32,7 +32,9 @@ def _safe_positive_int(value, default: int) -> int:
         return default
 
 REFLECTION_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REFLECTION_MAX_RUNTIME_SEC", "5400"), 5400)
-EVENING_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("EVENING_MAX_RUNTIME_SEC", "5400"), 5400)
+# Keep bot timeout slightly larger than script timeout to avoid bot-side premature timeout.
+EVENING_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("EVENING_MAX_RUNTIME_SEC", "5400"), 5400) + 60
+REVIEW_BOOST_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REVIEW_BOOST_MAX_RUNTIME_SEC", "3600"), 3600) + 60
 
 start_time = datetime.datetime.now()
 current_offset = 0  # [Ver 6.9 Fix] Global offset for cmd_restart
@@ -127,7 +129,8 @@ def register_commands():
         {"command": "clear", "description": "清空消息队列 (Admin)"},
         {"command": "kill", "description": "强制重启 (Admin)"},
         {"command": "force_review", "description": "[V8.0] 手动触发进化复盘"},
-        {"command": "evening_review", "description": "手动触发晚间解盘"}
+        {"command": "evening_review", "description": "手动触发晚间解盘"},
+        {"command": "review_boost", "description": "手动触发解盘能力提升"}
     ]
     try:
         result = post_json_with_retry(
@@ -632,7 +635,7 @@ def cmd_evening_review(chat_id):
         try:
             work_dir = "/opt/daily_stock_analysis"
             result = subprocess.run(
-                [work_dir + "/venv/bin/python3", work_dir + "/evening_review.py"],
+                ["/usr/bin/env", "bash", work_dir + "/ops/run_evening_review.sh"],
                 cwd=work_dir,
                 capture_output=True,
                 text=True,
@@ -649,6 +652,34 @@ def cmd_evening_review(chat_id):
             send_message(f"❌ *系统异常*: {str(e)}", chat_id)
 
     threading.Thread(target=run_evening, daemon=True).start()
+
+
+
+def cmd_review_boost(chat_id):
+    """手动触发解盘能力提升报告生成并发送"""
+    send_message("📊 *正在启动解盘能力提升...*\n\n任务已受理并在后台执行，预计 2-5 分钟。完成后自动发送到本群。", chat_id)
+
+    def run_review_boost():
+        try:
+            work_dir = "/opt/daily_stock_analysis"
+            result = subprocess.run(
+                ["/usr/bin/env", "bash", work_dir + "/ops/run_review_boost.sh"],
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                timeout=REVIEW_BOOST_CMD_TIMEOUT_SEC
+            )
+            if result.returncode == 0:
+                send_message("✅ *解盘能力提升报告已生成并发送！*", chat_id)
+            else:
+                error_log = result.stderr[-500:] if result.stderr else "无错误日志"
+                send_message(f"❌ *解盘能力提升失败*\n\n```\n{error_log}\n```", chat_id)
+        except subprocess.TimeoutExpired as e:
+            send_message(f"❌ *解盘能力提升超时* (超过{int(e.timeout)}秒)", chat_id)
+        except Exception as e:
+            send_message(f"❌ *系统异常*: {str(e)}", chat_id)
+
+    threading.Thread(target=run_review_boost, daemon=True).start()
 
 
 def handle_message(update):
@@ -675,6 +706,7 @@ def handle_message(update):
         elif cmd == "/clear": cmd_clear(chat_id)
         elif cmd == "/force_review": cmd_force_review(chat_id)
         elif cmd == "/evening_review": cmd_evening_review(chat_id)
+        elif cmd == "/review_boost": cmd_review_boost(chat_id)
         elif cmd == "/kill": cmd_kill(chat_id)
         else:
             if text.startswith("/"):
