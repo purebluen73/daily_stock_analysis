@@ -39,10 +39,20 @@ _original_request = requests.Session.request
 
 
 def patched_request(self, method, url, *args, **kwargs):
-    kwargs.setdefault("headers", {})
-    ua = kwargs["headers"].get("User-Agent", "")
-    if "User-Agent" not in kwargs["headers"] or "python" in ua.lower():
-        kwargs["headers"]["User-Agent"] = get_random_ua()
+    headers = kwargs.get("headers")
+    if headers is None:
+        headers = {}
+    elif not isinstance(headers, dict):
+        try:
+            headers = dict(headers)
+        except Exception:
+            headers = {}
+    kwargs["headers"] = headers
+
+    ua = str(headers.get("User-Agent", ""))
+    if "User-Agent" not in headers or "python" in ua.lower():
+        headers["User-Agent"] = get_random_ua()
+
     return _original_request(self, method, url, *args, **kwargs)
 
 

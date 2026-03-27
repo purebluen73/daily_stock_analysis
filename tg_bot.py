@@ -83,6 +83,27 @@ def send_message(text, chat_id):
         print(f"发送消息失败: {e}")
 
 
+def send_message_plain(text, chat_id):
+    """Send plain text message without Markdown parse mode."""
+    try:
+        payload = {"chat_id": chat_id, "text": text}
+        result = post_json_with_retry(
+            f"{API_BASE}/sendMessage",
+            json_body=payload,
+            timeout=(5, 10),
+            max_retries=2,
+            backoff_base_sec=0.6,
+            backoff_factor=2.0,
+            respect_retry_after=True,
+        )
+        if not result.ok:
+            print(
+                f"发送纯文本消息失败: status={result.status_code} type={result.error_type} detail={result.error or result.response_text}"
+            )
+    except Exception as e:
+        print(f"发送纯文本消息失败: {e}")
+
+
 
 def send_document(file_path, chat_id, caption=None):
     try:
@@ -130,7 +151,8 @@ def register_commands():
         {"command": "kill", "description": "强制重启 (Admin)"},
         {"command": "force_review", "description": "[V8.0] 手动触发进化复盘"},
         {"command": "evening_review", "description": "手动触发晚间解盘"},
-        {"command": "review_boost", "description": "手动触发解盘能力提升"}
+        {"command": "review_boost", "description": "手动触发解盘能力提升"},
+        {"command": "herd", "description": "查看量化抱团信号 (Admin)"},
     ]
     try:
         result = post_json_with_retry(
@@ -454,6 +476,7 @@ def cmd_start(chat_id):
 /run - 扫描邮件情报并分析
 /market - 查看大盘与热点
 /watchlist - 分析监控列表
+/herd - 查看量化抱团信号 (仅管理员)
 /restart - 🔄 重启机器人 (仅管理员)
 /kill - 🚨 紧急强杀 (卡死时用)
 /help - 查看帮助文档
@@ -476,6 +499,7 @@ def cmd_help(chat_id):
 
 3️⃣ *系统*
 `/market` - 行情与情绪扫描
+`/herd` - 查看量化抱团信号 (仅管理员)
 `/restart` - ⚠️ 重启服务 (运维用)
 `/status` - 查看运行状态
 """
@@ -682,6 +706,60 @@ def cmd_review_boost(chat_id):
     threading.Thread(target=run_review_boost, daemon=True).start()
 
 
+def cmd_quant_herd(chat_id):
+    """Handle /herd command — authorized chat only."""
+    allowed_chat = str(config.get("TG_CHAT_ID", ""))
+    if str(chat_id) != allowed_chat:
+        # Silently ignore unauthorized requests.
+        return
+
+    signal_path = pathlib.Path("/opt/daily_stock_analysis/data/quant_herd_signal.json")
+    try:
+        if not signal_path.exists():
+            send_message_plain("Herd signal not found. Run /opt/daily_stock_analysis/ops/run_quant_herd.sh first.", chat_id)
+            return
+
+        hs = json.loads(signal_path.read_text(encoding="utf-8"))
+        sig = hs.get("signal", "WAIT")
+        holding = hs.get("holding", [])
+        uni = hs.get("uniqueness", {}) if isinstance(hs.get("uniqueness"), dict) else {}
+        l2 = hs.get("layer2_candidates", []) if isinstance(hs.get("layer2_candidates"), list) else []
+        date_str = hs.get("date", "")
+        gen_at = hs.get("generated_at", "")
+
+        ratio = uni.get("ratio")
+        ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
+        lines = [
+            f"[Quant Herd Signal] {date_str}",
+            f"Signal: {sig}",
+            f"Holding: {', '.join(holding) if holding else '(none)'}",
+            f"Uniqueness: {uni.get('status', 'N/A')} | ratio: {ratio_text}",
+        ]
+        if uni.get("top1"):
+            lines.append(
+                f"Top1: {uni.get('top1_name', '')}({uni.get('top1')}) {float(uni.get('top1_amount', 0.0) or 0.0):.1f}亿"
+            )
+        if uni.get("top2"):
+            lines.append(
+                f"Top2: {uni.get('top2_name', '')}({uni.get('top2')}) {float(uni.get('top2_amount', 0.0) or 0.0):.1f}亿"
+            )
+        lines.append(f"L2 candidates: {len(l2)}")
+        for c in l2[:5]:
+            if not isinstance(c, dict):
+                continue
+            lines.append(
+                f"  {c.get('name', '')}({c.get('code', '')}) "
+                f"score={int(c.get('score', 0) or 0)} "
+                f"amount={float(c.get('turnover_amount', 0.0) or 0.0):.1f}亿 "
+                f"tr={float(c.get('turnover_rate', 0.0) or 0.0):.1f}% "
+                f"vr={float(c.get('volume_ratio', 0.0) or 0.0):.1f}"
+            )
+        lines.append(f"Generated: {gen_at}")
+        send_message_plain("\n".join(lines), chat_id)
+    except Exception as e:
+        send_message_plain(f"Herd signal error: {e}", chat_id)
+
+
 def handle_message(update):
     try:
         msg = update.get("message", {})
@@ -707,6 +785,7 @@ def handle_message(update):
         elif cmd == "/force_review": cmd_force_review(chat_id)
         elif cmd == "/evening_review": cmd_evening_review(chat_id)
         elif cmd == "/review_boost": cmd_review_boost(chat_id)
+        elif cmd == "/herd": cmd_quant_herd(chat_id)
         elif cmd == "/kill": cmd_kill(chat_id)
         else:
             if text.startswith("/"):

@@ -24,6 +24,15 @@ from pathlib import Path
 import akshare as ak
 import pandas as pd
 
+try:
+    from core.herd_signal_loader import is_herd_active, load_herd_signal as _load_herd_signal
+except Exception:
+    def _load_herd_signal(max_staleness_days: int = 1):  # type: ignore[override]
+        return {}
+
+    def is_herd_active(hs):  # type: ignore[override]
+        return bool(isinstance(hs, dict) and hs.get("signal") not in {None, "", "WAIT"})
+
 # === 日志配置 ===
 logging.basicConfig(
     level=logging.INFO,
@@ -473,9 +482,26 @@ def llm_reflect_trajectory(
     wait_count = actions.count("WAIT")
     pct = _format_pct(result_c.get("pct_change", "N/A"))
 
+    herd_a_snippet = "无"
+    try:
+        hs = _load_herd_signal()
+        if is_herd_active(hs):
+            sig = str(hs.get("signal", "WAIT"))
+            holding = [str(x).strip() for x in hs.get("holding", []) if str(x).strip()]
+            uni = hs.get("uniqueness", {}) if isinstance(hs.get("uniqueness"), dict) else {}
+            top1 = str(uni.get("top1", "") or "")
+            top1_name = str(uni.get("top1_name", "") or "")
+            target_code = holding[0] if holding else top1
+            target_name = top1_name if top1_name else (name or "?")
+            if target_code:
+                herd_a_snippet = f"[量化抱团] 当日信号: {sig} | 标的: {target_name}({target_code})"
+    except Exception:
+        herd_a_snippet = "无"
+
     prompt = f"""**【V8.0 轨迹复盘】**
 
 **A (邮件方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
+**H (量化抱团)**: {herd_a_snippet}
 **股票**: {name} ({code})
 **收盘结果(C)**: 涨跌幅 {pct}%, 收盘 {result_c.get('close', 'N/A')}
 **R (昨晚报告结论)**:

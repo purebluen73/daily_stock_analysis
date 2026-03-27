@@ -29,6 +29,26 @@ from stock_analyzer import StockTrendAnalyzer
 import requests
 from utils.anti_spider import twin_dynamic_sleep, get_random_headers
 
+try:
+    from core.myquant_bridge import MyQuantBridge
+    from core.mq_signal_handler import MQSignalHandler
+    from core.mq_stock_ranker import MQStockRanker
+    HAS_MQ_STACK = True
+except Exception:
+    MyQuantBridge = None
+    MQSignalHandler = None
+    MQStockRanker = None
+    HAS_MQ_STACK = False
+
+try:
+    from core.herd_signal_loader import is_herd_active, load_herd_signal as _load_herd_signal_core
+except Exception:
+    def _load_herd_signal_core(max_staleness_days: int = 1):  # type: ignore[override]
+        return {}
+
+    def is_herd_active(hs):  # type: ignore[override]
+        return bool(isinstance(hs, dict) and hs.get("signal") not in {None, "", "WAIT"})
+
 # === [Anti-Ban] Global User-Agent Monkeypatch ===
 def get_random_ua():
     user_agents = [
@@ -65,6 +85,20 @@ EMAIL_STOCKS_PATH = BASE_DIR / "email_stocks.json"
 ROTATION_POOL_PATH = DATA_DIR / "rotation_pool.json"
 ROTATION_POOL_MAX_AGE_HOURS = int(os.getenv("ROTATION_POOL_MAX_AGE_HOURS", "36"))
 SGT = ZoneInfo("Asia/Singapore")
+
+_HERD_SIGNAL_CACHE: dict = {}
+_HERD_SIGNAL_CACHE_TS: float = 0.0
+_HERD_SIGNAL_CACHE_TTL: float = 10.0  # seconds
+
+
+def _load_herd_signal() -> dict:
+    global _HERD_SIGNAL_CACHE, _HERD_SIGNAL_CACHE_TS
+    now_ts = time.time()
+    if now_ts - _HERD_SIGNAL_CACHE_TS < _HERD_SIGNAL_CACHE_TTL and _HERD_SIGNAL_CACHE:
+        return _HERD_SIGNAL_CACHE
+    _HERD_SIGNAL_CACHE = _load_herd_signal_core()
+    _HERD_SIGNAL_CACHE_TS = now_ts
+    return _HERD_SIGNAL_CACHE
 
 
 # ==================== 工具函数 ====================
@@ -172,6 +206,7 @@ def get_watch_list():
     - B类: 自选股 (target_stocks.json)
     - A类当日: email_stocks.json.codes
     - A类轮动: data/rotation_pool.json.selected_codes（新鲜时）
+    - 抱团信号: quant_herd_signal (ENTRY/HOLD/SWITCH/EXIT_WARNING 时注入)
     - 兼容 fallback: data/market_sentiment.json.hot_stocks
     """
     target_codes = _extract_codes(load_json(BASE_DIR / "target_stocks.json"), key="codes")
@@ -191,7 +226,28 @@ def get_watch_list():
     if isinstance(legacy, dict):
         legacy_hot = _extract_codes({"codes": legacy.get("hot_stocks", [])}, key="codes")
 
-    stocks = sorted(set(target_codes) | set(email_codes) | set(rotation_codes) | set(legacy_hot))
+    herd_codes = []
+    try:
+        cfg = load_config()
+        herd_enabled = str(cfg.get("HERD_AWAKENING_ENABLED", "true")).strip().lower() in {"1", "true", "yes", "on"}
+        if herd_enabled:
+            hs = _load_herd_signal()
+            if is_herd_active(hs):
+                sig = str(hs.get("signal", "WAIT"))
+                if sig in {"ENTRY", "HOLD", "SWITCH", "EXIT_WARNING"}:
+                    holding_codes = [str(x).strip() for x in hs.get("holding", []) if str(x).strip()]
+                    l2_codes = [
+                        str(c.get("code", "")).strip()
+                        for c in hs.get("layer2_candidates", [])
+                        if isinstance(c, dict) and str(c.get("code", "")).strip()
+                    ]
+                    herd_codes = sorted(set(holding_codes) | set(l2_codes))
+    except Exception as exc:
+        logger.warning("[Herd] get_watch_list injection failed (%s): %s", type(exc).__name__, exc)
+
+    stocks = sorted(
+        set(target_codes) | set(email_codes) | set(rotation_codes) | set(herd_codes) | set(legacy_hot)
+    )
 
     MAX_WATCH = 40
     if len(stocks) > MAX_WATCH:
@@ -211,6 +267,7 @@ def get_watch_list():
             _ordered_unique(target_codes),
             _ordered_unique(email_codes),
             _ordered_unique(rotation_codes),
+            _ordered_unique(herd_codes),
             _ordered_unique(legacy_hot),
         ):
             for code in bucket:
@@ -227,8 +284,8 @@ def get_watch_list():
         )
 
     logger.info(
-        "📋 监控池组成: target=%d email=%d rotation=%d legacy=%d total=%d",
-        len(target_codes), len(email_codes), len(rotation_codes), len(legacy_hot), len(stocks)
+        "📋 监控池组成: target=%d email=%d rotation=%d herd=%d legacy=%d total=%d",
+        len(target_codes), len(email_codes), len(rotation_codes), len(herd_codes), len(legacy_hot), len(stocks)
     )
     return stocks
 
@@ -412,6 +469,57 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
     else:
         identity_hint = "🐛跟风杂毛"
 
+    herd_label = ""
+    try:
+        hs = _load_herd_signal()
+        if is_herd_active(hs):
+            holding_set = {str(x).strip() for x in hs.get("holding", []) if str(x).strip()}
+            sig = str(hs.get("signal", "WAIT"))
+            if str(code) in holding_set:
+                l2 = hs.get("layer2_candidates", [])
+                score = next(
+                    (
+                        int(c.get("score", 0) or 0)
+                        for c in l2
+                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
+                    ),
+                    0,
+                )
+                amount = next(
+                    (
+                        float(c.get("turnover_amount", 0.0) or 0.0)
+                        for c in l2
+                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
+                    ),
+                    0.0,
+                )
+                tr = next(
+                    (
+                        float(c.get("turnover_rate", 0.0) or 0.0)
+                        for c in l2
+                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
+                    ),
+                    0.0,
+                )
+                vr = next(
+                    (
+                        float(c.get("volume_ratio", 0.0) or 0.0)
+                        for c in l2
+                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
+                    ),
+                    0.0,
+                )
+                uni = hs.get("uniqueness", {}) if isinstance(hs.get("uniqueness"), dict) else {}
+                ratio = uni.get("ratio")
+                ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
+                herd_label = (
+                    f"\n**量化抱团标记**: signal={sig} score={score} "
+                    f"amount={amount:.1f}亿 tr={tr:.1f}% vr={vr:.1f} "
+                    f"uni={uni.get('status', 'N/A')} ratio={ratio_text}"
+                )
+    except Exception:
+        herd_label = ""
+
     prompt = f"""**【盘中静默模拟 - V8.0.5】**
 你是 A 股量化系统盘中观察者。请结合方针、身份和盘口做模拟决策。
 
@@ -425,6 +533,7 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 - 量比: {metrics['vol_ratio']} (>1.8=放量攻击, <0.6=严重缩量)
 - 乖离率: {metrics['bias']}% (偏离5日线)
 - 已开盘分钟: {metrics['minutes_elapsed']}
+{herd_label}
 
 **今日历史判断**:
 {trajectory_ctx}
@@ -491,6 +600,29 @@ def check_awakening(code, name, vol_ratio, bias, pct_change, metrics,
     rules = evo_config.get("awakening_rules", {})
     modifiers = evo_config.get("context_modifiers", {})
     triggers = []
+
+    # Herd override: if code is current herd holding in actionable state, wake up directly.
+    try:
+        cfg = load_config()
+        herd_enabled = str(cfg.get("HERD_AWAKENING_ENABLED", "true")).strip().lower() in {"1", "true", "yes", "on"}
+        if herd_enabled:
+            hs = _load_herd_signal()
+            if is_herd_active(hs):
+                sig = str(hs.get("signal", "WAIT"))
+                holding_set = {str(x).strip() for x in hs.get("holding", []) if str(x).strip()}
+                if str(code) in holding_set and sig in {"ENTRY", "HOLD"}:
+                    l2 = hs.get("layer2_candidates", [])
+                    score = next(
+                        (
+                            int(c.get("score", 0) or 0)
+                            for c in l2
+                            if isinstance(c, dict) and str(c.get("code", "")) == str(code)
+                        ),
+                        0,
+                    )
+                    return True, [f"抱团唤醒(score={score})"]
+    except Exception:
+        pass
 
     # --- 上下文修改器: 动态阈值调整 ---
     now = datetime.now()
@@ -645,6 +777,110 @@ def get_polling_interval(evo_config):
     return base + random.uniform(*jitter_range)
 
 
+def _as_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    s = str(value).strip().lower()
+    if s in {"1", "true", "yes", "on"}:
+        return True
+    if s in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
+def _safe_float(value, default=0.0):
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+
+def _recent_days_from_hist(df_hist):
+    recent_days = []
+    if df_hist is None or len(df_hist) < 1:
+        return recent_days
+    for _, row in df_hist.tail(3).iterrows():
+        recent_days.append(
+            {
+                "pct_chg": _safe_float(row.get("pct_chg"), 0.0),
+                "vol_ratio": 1.0,
+            }
+        )
+    return recent_days
+
+
+def _build_rank_stock_data(stocks, realtime_df, history_cache):
+    stock_data = {}
+    if realtime_df is None or realtime_df.empty or "代码" not in realtime_df.columns:
+        return stock_data
+
+    rows = realtime_df.copy()
+    rows["代码"] = (
+        rows["代码"]
+        .astype(str)
+        .str.replace(r"^[a-zA-Z]+", "", regex=True)
+        .str.zfill(6)
+    )
+    rows = rows.drop_duplicates(subset=["代码"], keep="last").set_index("代码")
+
+    for code in stocks:
+        hist = history_cache.get(code)
+        if code not in rows.index:
+            stock_data[code] = {
+                "name": code,
+                "suspended": True,
+                "limit_down": False,
+                "opened": False,
+                "current_price": 0.0,
+                "pct_chg": 0.0,
+                "vol_ratio": 0.0,
+                "recent_days": _recent_days_from_hist(hist),
+            }
+            continue
+
+        row = rows.loc[code]
+        current_price = _safe_float(row.get("最新价"), 0.0)
+        pct_chg = _safe_float(row.get("涨跌幅"), 0.0)
+        current_vol = _safe_float(row.get("成交量"), 0.0)
+        avg_vol = 0.0
+        if hist is not None and len(hist) >= 5 and "volume" in hist.columns:
+            avg_vol = _safe_float(hist["volume"].tail(5).mean(), 0.0)
+        vol_ratio = round(current_vol / avg_vol, 2) if avg_vol > 0 else 0.0
+
+        stock_data[code] = {
+            "name": str(row.get("名称") or code),
+            "suspended": current_price <= 0,
+            "limit_down": pct_chg <= -9.5,
+            "opened": True,
+            "current_price": current_price,
+            "pct_chg": pct_chg,
+            "vol_ratio": vol_ratio,
+            "recent_days": _recent_days_from_hist(hist),
+        }
+
+    return stock_data
+
+
+def _extract_latest_prices(realtime_df, codes):
+    if realtime_df is None or realtime_df.empty or "代码" not in realtime_df.columns:
+        return {}
+    rows = realtime_df[["代码", "最新价"]].copy()
+    rows["代码"] = (
+        rows["代码"]
+        .astype(str)
+        .str.replace(r"^[a-zA-Z]+", "", regex=True)
+        .str.zfill(6)
+    )
+    rows = rows.drop_duplicates(subset=["代码"], keep="last").set_index("代码")
+    out = {}
+    for code in codes:
+        if code in rows.index:
+            out[code] = _safe_float(rows.at[code, "最新价"], 0.0)
+    return out
+
+
 # ==================== 主循环 ====================
 
 def run_daemon():
@@ -671,6 +907,34 @@ def run_daemon():
         return
 
     analyzer = StockTrendAnalyzer()
+
+    mq_enabled = _as_bool(config.get("MQ_ENABLED", False), False)
+    mq_bridge = None
+    mq_handler = None
+    mq_ranker = None
+    mq_open_rank_done = False
+    mq_pm_rank_done = False
+    mq_rank_result = None
+
+    if mq_enabled:
+        if not HAS_MQ_STACK:
+            logger.error("❌ MQ_ENABLED=true 但 MQ 栈模块不可用，降级为仅模拟模式")
+            mq_enabled = False
+        else:
+            try:
+                mq_bridge = MyQuantBridge(config)
+                mq_handler = MQSignalHandler(config, mq_bridge)
+                mq_handler.load_state()
+                reconcile_state = mq_handler.reconcile()
+                mq_ranker = MQStockRanker(config, client, model)
+                logger.info(
+                    "✅ MQ 执行链初始化完成: reconcile=%s intended=%d",
+                    reconcile_state,
+                    len(mq_handler.intended_positions),
+                )
+            except Exception as e:
+                logger.error(f"❌ MQ 执行链初始化失败，降级为仅模拟模式: {e}", exc_info=True)
+                mq_enabled = False
 
     # 启动反爬抖动
     twin_dynamic_sleep("start")
@@ -801,6 +1065,62 @@ def run_daemon():
             time.sleep(60)
             continue
 
+        if mq_enabled and mq_ranker and mq_handler:
+            try:
+                stock_memory_all_for_rank = load_json(DATA_DIR / "stock_memory.json")
+                stock_data_for_rank = _build_rank_stock_data(stocks, realtime_df, history_cache)
+                rank_email_context = (
+                    f"battle_plan={market_context.get('battle_plan', '')}\n"
+                    f"mail_concepts={','.join(hot_concepts) if hot_concepts else 'none'}"
+                )
+
+                if (not mq_open_rank_done) and (t >= 9 * 60 + 31):
+                    mq_rank_result = mq_ranker.rank(
+                        stocks,
+                        stock_data_for_rank,
+                        mq_handler.intended_positions,
+                        stock_memory_all_for_rank if isinstance(stock_memory_all_for_rank, dict) else {},
+                        rank_email_context,
+                        cycle_id="open",
+                    )
+                    mq_open_rank_done = True
+                    if mq_rank_result:
+                        mq_handler.process_hold_assessments(mq_rank_result)
+                        logger.info(
+                            "[MQ] open rank ready: buy=%d hold=%d",
+                            len(mq_rank_result.get("buy_candidates", [])),
+                            len(mq_rank_result.get("hold_assessments", [])),
+                        )
+
+                if (not mq_pm_rank_done) and (t >= 13 * 60 + 5):
+                    mq_rank_result = mq_ranker.rank(
+                        stocks,
+                        stock_data_for_rank,
+                        mq_handler.intended_positions,
+                        stock_memory_all_for_rank if isinstance(stock_memory_all_for_rank, dict) else {},
+                        rank_email_context,
+                        cycle_id="pm",
+                    )
+                    mq_pm_rank_done = True
+                    if mq_rank_result:
+                        mq_handler.process_hold_assessments(mq_rank_result)
+                        logger.info(
+                            "[MQ] pm rank ready: buy=%d hold=%d",
+                            len(mq_rank_result.get("buy_candidates", [])),
+                            len(mq_rank_result.get("hold_assessments", [])),
+                        )
+            except Exception as e:
+                logger.error(f"[MQ] rank pipeline failed: {e}", exc_info=True)
+
+        if mq_enabled and mq_handler:
+            try:
+                herd_data = _load_herd_signal()
+                herd_actions = mq_handler.process_herd_signal(herd_data)
+                if herd_actions:
+                    logger.info("[Herd] intents: %s", " | ".join(herd_actions))
+            except Exception as e:
+                logger.error(f"[Herd] process failed: {e}", exc_info=True)
+
         awakened_this_round = 0
 
         for code in stocks:
@@ -929,6 +1249,50 @@ def run_daemon():
                     pattern_warnings=pattern_warnings,
                 )
 
+                action_raw = str(simulation_result.get("action", "WAIT")).upper()
+                if action_raw in {"BUY", "WAIT", "SELL"}:
+                    action_norm = action_raw
+                elif ("BUY" in action_raw) and ("SELL" not in action_raw):
+                    action_norm = "BUY"
+                elif ("SELL" in action_raw) and ("BUY" not in action_raw):
+                    action_norm = "SELL"
+                else:
+                    action_norm = "WAIT"
+                simulation_result["action"] = action_norm
+                confidence_val = int(_safe_float(simulation_result.get("confidence", 0), 0))
+
+                mq_selected = False
+                mq_rank = None
+                if isinstance(mq_rank_result, dict):
+                    for c in mq_rank_result.get("buy_candidates", []):
+                        if isinstance(c, dict) and str(c.get("code", "")) == code:
+                            mq_selected = True
+                            if c.get("rank") is not None:
+                                try:
+                                    mq_rank = int(c.get("rank"))
+                                except Exception:
+                                    mq_rank = None
+                            break
+
+                if mq_enabled and mq_handler:
+                    try:
+                        mq_changed = mq_handler.process_signal(
+                            code=code,
+                            action=action_norm,
+                            confidence=confidence_val,
+                            current_price=current_price,
+                            rank_result=mq_rank_result if isinstance(mq_rank_result, dict) else None,
+                        )
+                        if mq_changed:
+                            logger.info(
+                                "[MQ] signal applied: %s action=%s conf=%d",
+                                code,
+                                action_norm,
+                                confidence_val,
+                            )
+                    except Exception as e:
+                        logger.error(f"[MQ] process_signal failed ({code}): {e}", exc_info=True)
+
                 # === L5: 元认知落盘 (Snapshot) ===
                 record = {
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -964,7 +1328,13 @@ def run_daemon():
                     },
                     "simulated_decision": simulation_result.get("action", "WAIT"),
                     "llm_reason": simulation_result.get("reason", ""),
-                    "confidence": simulation_result.get("confidence", 0)
+                    "confidence": confidence_val,
+                    "mq_selected": bool(mq_selected),
+                    "mq_rank": mq_rank,
+                    "mq_cycle_id": (
+                        mq_rank_result.get("cycle_id", "")
+                        if isinstance(mq_rank_result, dict) else ""
+                    ),
                 }
                 append_to_json(DATA_DIR / "intraday_simulation.json", record)
                 today_sim_cache[code].append(record)
@@ -978,6 +1348,25 @@ def run_daemon():
             except Exception as e:
                 logger.error(f"处理 {code} 异常: {e}", exc_info=True)
                 continue
+
+        if mq_enabled and mq_handler:
+            try:
+                latest_prices = _extract_latest_prices(
+                    realtime_df,
+                    list(mq_handler.intended_positions.keys()),
+                )
+                exited = mq_handler.check_auto_exit(
+                    lambda codes: {
+                        c: latest_prices.get(c)
+                        for c in codes
+                        if c in latest_prices
+                    }
+                )
+                if exited:
+                    logger.info("[MQ] auto_exit triggered: %s", [e.get("code") for e in exited])
+                mq_handler.flush_pending_signals()
+            except Exception as e:
+                logger.error(f"[MQ] end-of-cycle sync failed: {e}", exc_info=True)
 
         logger.info(f"✅ 轮询 #{cycle} 完成: {len(stocks)} 只监控, {awakened_this_round} 只唤醒")
 

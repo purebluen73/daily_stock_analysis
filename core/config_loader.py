@@ -5,6 +5,25 @@ from typing import Dict, Tuple
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 _REQUIRED_KEYS = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "TG_BOT_TOKEN", "TG_CHAT_ID"]
+_MQ_KEYS = [
+    "MQ_ENABLED",
+    "MQ_DRY_RUN",
+    "MQ_TOKEN",
+    "MQ_ACCOUNT_ID",
+    "MQ_ENDPOINT",
+    "MQ_ALLOW_STAR_MARKET",
+    "MQ_REBALANCE_TIMEOUT_SEC",
+    "MQ_ORDER_SETTLEMENT_TIMEOUT_SEC",
+    "MQ_ORDER_POLL_INTERVAL_SEC",
+    "MQ_MAX_POSITIONS",
+    "MQ_SINGLE_POSITION_CAP",
+    "MQ_MIN_CONFIDENCE",
+    "MQ_STOP_LOSS_PCT",
+    "MQ_TAKE_PROFIT_PCT",
+    "MQ_MAX_HOLD_DAYS",
+    "MQ_PROBE_RATIO",
+    "MQ_RANK_EXEMPT_CONFIDENCE",
+]
 
 def _as_bool(value, default: bool) -> bool:
     if isinstance(value, bool):
@@ -60,7 +79,8 @@ def load_runtime_config(env_name: str = "") -> Dict[str, str]:
     if final_env:
         cfg.update(_read_file(BASE_DIR / "config" / f"{final_env}.toml"))
 
-    for k in set(list(cfg.keys()) + _REQUIRED_KEYS):
+    env_keys = set(list(cfg.keys()) + _REQUIRED_KEYS + _MQ_KEYS + ["APP_ENV"])
+    for k in env_keys:
         env_v = os.getenv(k)
         if env_v is not None:
             cfg[k] = env_v
@@ -78,6 +98,21 @@ def load_runtime_config(env_name: str = "") -> Dict[str, str]:
     cfg.setdefault("RISK_MAX_POSITION_PCT", "20")
     cfg.setdefault("RISK_MAX_DAILY_LOSS_PCT", "3")
     cfg.setdefault("RISK_BLACK_SWAN_SWITCH", "off")
+    cfg.setdefault("MQ_ENABLED", "false")
+    cfg.setdefault("MQ_DRY_RUN", "true")
+    cfg.setdefault("MQ_ENDPOINT", "api.myquant.cn:9000")
+    cfg.setdefault("MQ_ALLOW_STAR_MARKET", "false")
+    cfg.setdefault("MQ_REBALANCE_TIMEOUT_SEC", "90")
+    cfg.setdefault("MQ_ORDER_SETTLEMENT_TIMEOUT_SEC", "60")
+    cfg.setdefault("MQ_ORDER_POLL_INTERVAL_SEC", "3")
+    cfg.setdefault("MQ_MAX_POSITIONS", "8")
+    cfg.setdefault("MQ_SINGLE_POSITION_CAP", "0.20")
+    cfg.setdefault("MQ_MIN_CONFIDENCE", "60")
+    cfg.setdefault("MQ_STOP_LOSS_PCT", "0.05")
+    cfg.setdefault("MQ_TAKE_PROFIT_PCT", "0.15")
+    cfg.setdefault("MQ_MAX_HOLD_DAYS", "5")
+    cfg.setdefault("MQ_PROBE_RATIO", "0.5")
+    cfg.setdefault("MQ_RANK_EXEMPT_CONFIDENCE", "85")
 
     cfg["ENABLE_REPORT_CONTEXT_FOR_INTRADAY"] = _as_bool(
         cfg.get("ENABLE_REPORT_CONTEXT_FOR_INTRADAY", True),

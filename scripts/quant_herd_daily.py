@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""
+Quant herd daily signal generator.
+
+Runs after market close and writes:
+- data/quant_herd_signal.json  (single snapshot, includes _state)
+- data/quant_herd_state.json   (compat mirror)
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import math
+import os
+import tempfile
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from core.config_loader import load_runtime_config
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+SIGNAL_PATH = DATA_DIR / "quant_herd_signal.json"
+STATE_PATH = DATA_DIR / "quant_herd_state.json"
+LOCK_PATH = DATA_DIR / ".quant_herd.lock"
+HS300_CACHE_PATH = DATA_DIR / "quant_herd" / "hs300_cache.json"
+
+EASTMONEY_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+# include f8 turnover_rate for scoring
+EASTMONEY_FIELDS = "f12,f14,f13,f2,f3,f8,f21,f6,f10"
+
+SCORE_THRESHOLD = 60
+UNIQUENESS_RATIO = 1.3
+LAYER1_AMOUNT_THRESHOLD = 100.0  # 亿
+CHAOS_MIN_COUNT = 3
+
+log = logging.getLogger("quant_herd_daily")
+
+
+def to_float(v: Any) -> float:
+    if v is None:
+        return 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace(",", "").replace("%", "")
+    if s in {"", "-", "--", "None", "null"}:
+        return 0.0
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, str(path))
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _safe_read_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def load_state_from_snapshot() -> dict[str, Any]:
+    raw = _safe_read_json(SIGNAL_PATH, {})
+    if isinstance(raw, dict):
+        state = raw.get("_state")
+        if isinstance(state, dict):
+            return state
+    state = _safe_read_json(STATE_PATH, {})
+    return state if isinstance(state, dict) else {}
+
+
+def load_hs300_codes() -> set[str]:
+    raw = _safe_read_json(HS300_CACHE_PATH, [])
+    if isinstance(raw, list):
+        return {str(x).strip() for x in raw if str(x).strip()}
+    return set()
+
+
+def _price_pattern(change_pct: float) -> str:
+    if change_pct >= 9.5:
+        return "涨停"
+    if change_pct >= 5.0:
+        return "大涨"
+    if change_pct <= -9.5:
+        return "跌停"
+    if change_pct <= -5.0:
+        return "大跌"
+    return "震荡"
+
+
+def fetch_today_universe() -> list[dict[str, Any]]:
+    """Fetch market snapshot from Eastmoney clist API."""
+    fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    with httpx.Client(timeout=30.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+        page = 1
+        while True:
+            params = {
+                "pn": str(page),
+                "pz": "5000",
+                "po": "1",
+                "np": "1",
+                "fltt": "2",
+                "invt": "2",
+                "fid": "f12",
+                "fs": fs,
+                "fields": EASTMONEY_FIELDS,
+            }
+            r = client.get(EASTMONEY_CLIST_URL, params=params)
+            r.raise_for_status()
+            body = r.json()
+            data = body.get("data", {}) if isinstance(body, dict) else {}
+            diff = data.get("diff", []) if isinstance(data, dict) else []
+            if not diff:
+                break
+
+            for item in diff:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get("f12") or "").strip()
+                name = str(item.get("f14") or "").strip()
+                market = str(item.get("f13") or "").strip()
+                if not code or market not in {"0", "1"} or code in seen:
+                    continue
+                seen.add(code)
+
+                latest_price = to_float(item.get("f2"))
+                change_pct = to_float(item.get("f3"))
+                turnover_rate = to_float(item.get("f8"))
+                float_cap = to_float(item.get("f21")) / 1e8
+                turnover_amount = to_float(item.get("f6")) / 1e8
+                volume_ratio = to_float(item.get("f10"))
+                symbol = ("SH" if market == "1" else "SZ") + code
+
+                out.append(
+                    {
+                        "code": code,
+                        "name": name,
+                        "symbol": symbol,
+                        "latest_price": latest_price,
+                        "change_pct": change_pct,
+                        "turnover_rate": turnover_rate,
+                        "float_cap": max(float_cap, 0.0),
+                        "turnover_amount": max(turnover_amount, 0.0),
+                        "volume_ratio": max(volume_ratio, 0.0),
+                        "price_pattern": _price_pattern(change_pct),
+                    }
+                )
+            page += 1
+    return out
+
+
+def score_stock(stock: dict[str, Any], recent_l2_counts: dict[str, int]) -> dict[str, Any]:
+    code = stock.get("code", "")
+    tr = float(stock.get("turnover_rate", 0.0) or 0.0)
+    cap = float(stock.get("float_cap", 0.0) or 0.0)
+    vr = float(stock.get("volume_ratio", 0.0) or 0.0)
+    pattern = stock.get("price_pattern", "震荡")
+
+    tr_score = 30 if tr >= 20 else (24 if tr >= 10 else (18 if tr >= 5 else 8))
+    cap_score = 25 if cap <= 500 else (18 if cap <= 1000 else 10)
+    vr_score = 30 if vr >= 3 else (24 if vr >= 2 else (18 if vr >= 1.5 else 8))
+    pp_score = {
+        "涨停": 15,
+        "大涨": 10,
+        "震荡": 6,
+        "大跌": 3,
+        "跌停": 2,
+    }.get(pattern, 4)
+
+    repeat = int(recent_l2_counts.get(code, 0))
+    penalty = -15 if repeat >= 4 else (-8 if repeat >= 2 else 0)
+
+    total = tr_score + cap_score + vr_score + pp_score + penalty
+    out = dict(stock)
+    out["score"] = int(total)
+    out["breakdown"] = {
+        "turnover_rate": tr_score,
+        "float_cap": cap_score,
+        "volume_ratio": vr_score,
+        "price_pattern": pp_score,
+        "repeat_penalty": penalty,
+    }
+    return out
+
+
+def apply_uniqueness(scored: list[dict[str, Any]]) -> dict[str, Any]:
+    if not scored:
+        return {
+            "status": "no_candidates",
+            "ratio": None,
+            "top1": None,
+            "top1_name": "",
+            "top1_amount": 0.0,
+            "top2": None,
+            "top2_name": "",
+            "top2_amount": 0.0,
+            "passed_count": 0,
+        }
+
+    ranked = sorted(scored, key=lambda x: x.get("turnover_amount", 0.0), reverse=True)
+    top1 = ranked[0]
+    top2 = ranked[1] if len(ranked) > 1 else None
+    a1 = float(top1.get("turnover_amount", 0.0) or 0.0)
+    a2 = float(top2.get("turnover_amount", 0.0) or 0.0) if top2 else 0.0
+
+    ratio = None
+    if a2 > 0:
+        ratio = a1 / a2
+
+    if ratio is None:
+        status = "strong"
+    elif ratio >= 2.0:
+        status = "strong"
+    elif ratio >= UNIQUENESS_RATIO:
+        status = "normal"
+    else:
+        status = "chaos"
+
+    return {
+        "status": status,
+        "ratio": round(ratio, 4) if isinstance(ratio, float) and math.isfinite(ratio) else None,
+        "top1": top1.get("code"),
+        "top1_name": top1.get("name", ""),
+        "top1_amount": round(a1, 2),
+        "top2": top2.get("code") if top2 else None,
+        "top2_name": top2.get("name", "") if top2 else "",
+        "top2_amount": round(a2, 2),
+        "passed_count": len(scored),
+    }
+
+
+def determine_signal(
+    uni: dict[str, Any],
+    holding: list[str],
+    prev_signal: str,
+    last_exit: dict[str, int],
+    day_index: int,
+    cooldown_days: int = 3,
+) -> tuple[str, list[str]]:
+    top1 = str(uni.get("top1") or "").strip()
+    status = uni.get("status", "no_candidates")
+    ratio = uni.get("ratio")
+
+    # No valid candidates
+    if not top1:
+        if holding:
+            return "EXIT_ALL", []
+        return "WAIT", []
+
+    # Chaos market, avoid fresh entries
+    if status == "chaos" and int(uni.get("passed_count", 0) or 0) >= CHAOS_MIN_COUNT:
+        if holding:
+            return "EXIT_WARNING", holding
+        return "WAIT", []
+
+    if not holding:
+        if status in {"strong", "normal"} and (ratio is None or ratio >= UNIQUENESS_RATIO):
+            return "ENTRY", [top1]
+        return "WAIT", []
+
+    current = holding[0]
+    if current == top1:
+        if status in {"strong", "normal"}:
+            return "HOLD", holding
+        return "EXIT_WARNING", holding
+
+    # Switch candidate with cooldown guard
+    if day_index - int(last_exit.get(top1, -9999)) <= cooldown_days:
+        return "HOLD", holding
+    return "SWITCH", [top1]
+
+
+def _send_tg_auto_push(signal_data: dict[str, Any], cfg: dict[str, Any]) -> None:
+    auto_push = str(cfg.get("HERD_TG_AUTO_PUSH", "true")).strip().lower() in {"1", "true", "yes", "on"}
+    if not auto_push:
+        return
+
+    sig = signal_data.get("signal", "WAIT")
+    if sig not in {"ENTRY", "SWITCH"}:
+        return
+
+    token = str(cfg.get("TG_BOT_TOKEN", "")).strip()
+    chat_id = str(cfg.get("TG_CHAT_ID", "")).strip()
+    if not token or not chat_id:
+        return
+
+    uni = signal_data.get("uniqueness", {}) or {}
+    top1_code = uni.get("top1", "")
+    top1_name = uni.get("top1_name", "")
+    top1_amount = float(uni.get("top1_amount", 0.0) or 0.0)
+    ratio = uni.get("ratio")
+
+    score = 0
+    for item in signal_data.get("layer2_candidates", []):
+        if isinstance(item, dict) and str(item.get("code", "")) == str(top1_code):
+            score = int(item.get("score", 0) or 0)
+            break
+
+    ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
+    msg = (
+        f"[Quant Herd] {sig} | {signal_data.get('date', '')}\n"
+        f"Target: {top1_name}({top1_code})\n"
+        f"Amount: {top1_amount:.1f}亿 | Ratio: {ratio_text} | Score: {score}"
+    )
+
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(url, data={"chat_id": chat_id, "text": msg})
+        if resp.status_code != 200:
+            log.warning("TG auto-push failed: status=%d", resp.status_code)
+    except Exception as exc:
+        log.warning("TG auto-push failed: %s", type(exc).__name__)
+
+
+def run_daily() -> dict[str, Any]:
+    cfg = load_runtime_config()
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    with open(LOCK_PATH, "w", encoding="utf-8") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+
+        state = load_state_from_snapshot()
+        if state.get("last_updated") == today and SIGNAL_PATH.exists():
+            return _safe_read_json(SIGNAL_PATH, {})
+
+        hs300_codes = load_hs300_codes()
+        all_stocks = fetch_today_universe()
+
+        layer1 = [
+            s for s in all_stocks
+            if s.get("turnover_amount", 0.0) >= LAYER1_AMOUNT_THRESHOLD and s.get("code") not in hs300_codes
+        ]
+
+        recent_l2_history = state.get("recent_l2_history", [])
+        if not isinstance(recent_l2_history, list):
+            recent_l2_history = []
+
+        recent_l2_counts: dict[str, int] = {}
+        for day_codes in recent_l2_history[-10:]:
+            if not isinstance(day_codes, list):
+                continue
+            for code in day_codes:
+                code_str = str(code).strip()
+                if code_str:
+                    recent_l2_counts[code_str] = recent_l2_counts.get(code_str, 0) + 1
+
+        scored = []
+        for s in layer1:
+            rs = score_stock(s, recent_l2_counts)
+            if rs["score"] >= SCORE_THRESHOLD:
+                scored.append(rs)
+
+        uni = apply_uniqueness(scored)
+
+        holding = list(state.get("holding", [])) if isinstance(state.get("holding"), list) else []
+        prev_signal = str(state.get("prev_signal", "WAIT"))
+        last_exit = dict(state.get("last_exit", {})) if isinstance(state.get("last_exit"), dict) else {}
+        day_index = int(state.get("day_index", 0) or 0) + 1
+
+        old_holding = list(holding)
+        signal, holding = determine_signal(uni, holding, prev_signal, last_exit, day_index, cooldown_days=3)
+
+        # R3 continuation: SWITCH must have non-empty holding, otherwise degrade to EXIT_ALL
+        if signal == "SWITCH" and not holding:
+            log.warning("herd_signal_degraded: switch_empty_holding")
+            signal = "EXIT_ALL"
+            holding = []
+
+        if signal in {"EXIT_ALL", "SWITCH"} and old_holding:
+            for code in old_holding:
+                if code not in holding:
+                    last_exit[code] = day_index
+
+        day_l2_codes = [s.get("code", "") for s in scored if s.get("code")]
+        recent_l2_history.append(day_l2_codes)
+        if len(recent_l2_history) > 15:
+            recent_l2_history = recent_l2_history[-15:]
+
+        state_out = {
+            "last_updated": today,
+            "holding": holding,
+            "prev_signal": signal,
+            "last_exit": last_exit,
+            "recent_l2_history": recent_l2_history,
+            "day_index": day_index,
+        }
+
+        layer2_for_signal = sorted(scored, key=lambda x: x.get("turnover_amount", 0.0), reverse=True)
+        signal_data = {
+            "date": today,
+            "trading_day": today,
+            "signal_id": str(uuid.uuid4())[:8],
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "signal": signal,
+            "holding": holding,
+            "prev_holding": old_holding,
+            "layer2_candidates": [
+                {
+                    "code": s.get("code", ""),
+                    "name": s.get("name", ""),
+                    "latest_price": round(float(s.get("latest_price", 0.0) or 0.0), 3),
+                    "turnover_amount": round(float(s.get("turnover_amount", 0.0) or 0.0), 2),
+                    "turnover_rate": round(float(s.get("turnover_rate", 0.0) or 0.0), 2),
+                    "float_cap": round(float(s.get("float_cap", 0.0) or 0.0), 2),
+                    "volume_ratio": round(float(s.get("volume_ratio", 0.0) or 0.0), 2),
+                    "change_pct": round(float(s.get("change_pct", 0.0) or 0.0), 2),
+                    "price_pattern": s.get("price_pattern", ""),
+                    "score": int(s.get("score", 0) or 0),
+                    "breakdown": s.get("breakdown", {}),
+                }
+                for s in layer2_for_signal
+            ],
+            "uniqueness": uni,
+            "prev_signal": prev_signal,
+            "strategy_version": "V3",
+            "_state": state_out,
+        }
+
+        _atomic_write_json(SIGNAL_PATH, signal_data)
+        _atomic_write_json(STATE_PATH, state_out)
+
+    # out of lock
+    _send_tg_auto_push(signal_data, cfg)
+
+    log.info(
+        "quant_herd_daily done: signal=%s holding=%s l2=%d",
+        signal_data.get("signal"),
+        signal_data.get("holding"),
+        len(signal_data.get("layer2_candidates", [])),
+    )
+    return signal_data
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    try:
+        result = run_daily()
+        print(
+            "Signal: %s | Holding: %s | L2: %d"
+            % (result.get("signal", "WAIT"), result.get("holding", []), len(result.get("layer2_candidates", [])))
+        )
+        raise SystemExit(0)
+    except Exception as exc:
+        log.exception("quant_herd_daily failed: %s", exc)
+        raise SystemExit(1)
