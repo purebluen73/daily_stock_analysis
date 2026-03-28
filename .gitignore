@@ -42,3 +42,24 @@ config.toml
 data/report_strategy_context.json
 data/email_history.json
 data/rotation_pool.json
+
+# runtime data and caches (boost-obs cleanup 2026-03-29)
+data/evening_review_*.json
+data/evening_review_cache.json
+data/mq_*.json
+data/ops_metrics.json
+data/quant_herd/
+data/quant_herd_signal.json
+data/quant_herd_sina_hybrid/
+data/quant_herd_state.json
+data/snapshots/
+
+# report outputs
+reports/
+
+# quarantine and backups
+quarantine/
+backups/
+
+# bot restart marker
+.force_restart
