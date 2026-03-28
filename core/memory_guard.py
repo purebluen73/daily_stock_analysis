@@ -8,6 +8,8 @@ QUARANTINE_DIR = BASE_DIR / "quarantine"
 SNAPSHOT_DIR = BASE_DIR / "data" / "snapshots"
 
 
+PATTERN_METADATA_KEYS: frozenset = frozenset({"__v81_migrated__"})
+
 _PATTERN_REQUIRED = {"description": str, "total_calls": int, "success_calls": int, "win_rate": (float, int)}
 _MEMORY_REQUIRED = {"name": str, "tags": list, "trap_history": list}
 
@@ -22,12 +24,21 @@ def validate_pattern_library(data: Dict[str, Any]) -> Tuple[bool, str]:
     if not isinstance(data, dict):
         return False, "pattern_library root must be object"
     for k, v in data.items():
+        if k in PATTERN_METADATA_KEYS:
+            if not isinstance(v, dict):
+                return False, f"reserved metadata key {k} must be dict, got {type(v).__name__}"
+            if any(fk in v for fk in _PATTERN_REQUIRED):
+                return False, f"reserved metadata key {k} overwritten with pattern fields"
+            continue
         if not isinstance(v, dict):
             return False, f"pattern entry {k} must be object"
         for rk, rt in _PATTERN_REQUIRED.items():
             if rk not in v:
                 return False, f"pattern entry {k} missing {rk}"
-            if not isinstance(v[rk], rt):
+            val = v[rk]
+            if isinstance(val, bool):
+                return False, f"pattern entry {k}.{rk} is bool, expected {rt}"
+            if not isinstance(val, rt):
                 return False, f"pattern entry {k}.{rk} type invalid"
     return True, "ok"
 

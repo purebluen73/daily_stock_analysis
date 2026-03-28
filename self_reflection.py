@@ -11,7 +11,7 @@ A-B-C-R 四元复盘逻辑:
 import os
 import json
 from core.config_loader import load_runtime_config
-from core.memory_guard import guarded_save
+from core.memory_guard import guarded_save, PATTERN_METADATA_KEYS
 from core.report_context_store import load_report_context, get_report_context_for_stock
 from core.http_client import post_file_with_retry
 import re
@@ -597,6 +597,16 @@ def update_pattern_library(reflection, sim):
         logger.info(f"📚 Pattern skip: verdict={verdict} 不计入样本 (key={raw_key})")
         return
     is_success = verdict_map[verdict]
+
+    # Boost-obs patch: reject overlong / non-printable keys (验收标准 #5)
+    if len(raw_key) > 80 or (raw_key and not raw_key.isprintable()):
+        logger.warning("Pattern key %r rejected: overlong or non-printable chars", raw_key[:20])
+        return
+
+    # Boost-obs patch: reject reserved metadata keys (验收标准 #4)
+    if raw_key in PATTERN_METADATA_KEYS:
+        logger.warning("Pattern key %r is reserved metadata; skipping", raw_key)
+        return
 
     # V8.1: 枚举校验
     if raw_key in PATTERN_TAXONOMY:
