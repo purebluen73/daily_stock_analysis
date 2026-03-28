@@ -13,15 +13,22 @@ logger = logging.getLogger(__name__)
 
 # --- Lazy import: SDK may be absent in dev env ---
 try:
-    # MyQuant SDK package names may vary by environment.
-    # Keep import logic tolerant for integration stage.
+    # Preferred package name in some environments.
     from gmtrade import api as gmtrade_api  # type: ignore[import-not-found]
 
     HAS_MYQUANT = True
 except Exception:
-    gmtrade_api = None
-    HAS_MYQUANT = False
-    logger.warning("[MQ] gmtrade SDK not installed — bridge in compatibility mode")
+    try:
+        # Fallback package name used by current pip distribution.
+        from gm import api as gmtrade_api  # type: ignore[import-not-found]
+
+        HAS_MYQUANT = True
+    except Exception:
+        gmtrade_api = None
+        HAS_MYQUANT = False
+        logger.warning(
+            "[MQ] MyQuant SDK not installed (gmtrade/gm) — bridge in compatibility mode"
+        )
 
 
 # ==================== Code Conversion ====================
@@ -130,7 +137,7 @@ class MyQuantBridge:
             return True
 
         if not HAS_MYQUANT:
-            logger.error("[MQ] gmtrade SDK not installed — cannot connect")
+            logger.error("[MQ] MyQuant SDK not installed (gmtrade/gm) — cannot connect")
             return False
 
         if not self._token:

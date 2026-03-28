@@ -35,6 +35,7 @@ REFLECTION_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REFLECTION_MAX_RUNTI
 # Keep bot timeout slightly larger than script timeout to avoid bot-side premature timeout.
 EVENING_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("EVENING_MAX_RUNTIME_SEC", "5400"), 5400) + 60
 REVIEW_BOOST_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REVIEW_BOOST_MAX_RUNTIME_SEC", "3600"), 3600) + 60
+MQ_DATA_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("MQ_DATA_PUSH_TIMEOUT_SEC", "1200"), 1200) + 60
 
 start_time = datetime.datetime.now()
 current_offset = 0  # [Ver 6.9 Fix] Global offset for cmd_restart
@@ -152,6 +153,7 @@ def register_commands():
         {"command": "force_review", "description": "[V8.0] 手动触发进化复盘"},
         {"command": "evening_review", "description": "手动触发晚间解盘"},
         {"command": "review_boost", "description": "手动触发解盘能力提升"},
+        {"command": "mq_data", "description": "查询并发送MQ模拟盘数据文档 (Admin)"},
         {"command": "herd", "description": "查看量化抱团信号 (Admin)"},
     ]
     try:
@@ -476,6 +478,7 @@ def cmd_start(chat_id):
 /run - 扫描邮件情报并分析
 /market - 查看大盘与热点
 /watchlist - 分析监控列表
+/mq_data - 查询并发送MQ模拟盘数据文档 (仅管理员)
 /herd - 查看量化抱团信号 (仅管理员)
 /restart - 🔄 重启机器人 (仅管理员)
 /kill - 🚨 紧急强杀 (卡死时用)
@@ -499,6 +502,7 @@ def cmd_help(chat_id):
 
 3️⃣ *系统*
 `/market` - 行情与情绪扫描
+`/mq_data` - 查询并发送MQ模拟盘数据文档 (仅管理员)
 `/herd` - 查看量化抱团信号 (仅管理员)
 `/restart` - ⚠️ 重启服务 (运维用)
 `/status` - 查看运行状态
@@ -706,6 +710,48 @@ def cmd_review_boost(chat_id):
     threading.Thread(target=run_review_boost, daemon=True).start()
 
 
+def cmd_mq_data(chat_id):
+    """手动触发 MQ 模拟盘数据文档生成并发送"""
+    if str(chat_id) != str(TG_CHAT_ID):
+        return send_message("⛔ 权限不足", chat_id)
+
+    send_message(
+        "📦 *正在生成 MQ 模拟盘数据文档...*\n\n任务已受理并在后台执行，预计 10-60 秒。完成后自动发送文档。",
+        chat_id,
+    )
+
+    def run_mq_data_push():
+        try:
+            work_dir = "/opt/daily_stock_analysis"
+            result = subprocess.run(
+                [
+                    "/usr/bin/env",
+                    "bash",
+                    work_dir + "/ops/run_mq_data_push.sh",
+                    "--chat-id",
+                    str(chat_id),
+                    "--source",
+                    "manual-tg",
+                ],
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                timeout=MQ_DATA_CMD_TIMEOUT_SEC,
+            )
+            if result.returncode == 0:
+                send_message("✅ *MQ 模拟盘数据文档已生成并发送！*", chat_id)
+            else:
+                error_log = result.stderr[-500:] if result.stderr else (result.stdout[-500:] if result.stdout else "无错误日志")
+                send_message(f"❌ *MQ 数据文档生成失败*\n\n```\n{error_log}\n```", chat_id)
+        except subprocess.TimeoutExpired as e:
+            send_message(f"❌ *MQ 数据文档任务超时* (超过{int(e.timeout)}秒)", chat_id)
+        except Exception as e:
+            send_message(f"❌ *系统异常*: {str(e)}", chat_id)
+
+    threading.Thread(target=run_mq_data_push, daemon=True).start()
+
+
+
 def cmd_quant_herd(chat_id):
     """Handle /herd command — authorized chat only."""
     allowed_chat = str(config.get("TG_CHAT_ID", ""))
@@ -785,6 +831,7 @@ def handle_message(update):
         elif cmd == "/force_review": cmd_force_review(chat_id)
         elif cmd == "/evening_review": cmd_evening_review(chat_id)
         elif cmd == "/review_boost": cmd_review_boost(chat_id)
+        elif cmd == "/mq_data": cmd_mq_data(chat_id)
         elif cmd == "/herd": cmd_quant_herd(chat_id)
         elif cmd == "/kill": cmd_kill(chat_id)
         else:
