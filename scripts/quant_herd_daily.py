@@ -31,6 +31,7 @@ LOCK_PATH = DATA_DIR / ".quant_herd.lock"
 HS300_CACHE_PATH = DATA_DIR / "quant_herd" / "hs300_cache.json"
 
 EASTMONEY_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
 # include f8 turnover_rate for scoring
 EASTMONEY_FIELDS = "f12,f14,f13,f2,f3,f8,f21,f6,f10"
 
@@ -40,6 +41,27 @@ LAYER1_AMOUNT_THRESHOLD = 100.0  # 亿
 CHAOS_MIN_COUNT = 3
 
 log = logging.getLogger("quant_herd_daily")
+
+
+def _safe_error_text(exc: Exception, limit: int = 200) -> str:
+    txt = str(exc).strip() or exc.__class__.__name__
+    txt = " ".join(txt.split())
+    return txt[:limit]
+
+
+def _record_source_attempt(
+    attempts: list[dict[str, Any]],
+    source: str,
+    ok: bool,
+    error: str = "",
+) -> None:
+    attempts.append(
+        {
+            "source": str(source),
+            "ok": bool(ok),
+            "error": str(error or ""),
+        }
+    )
 
 
 def to_float(v: Any) -> float:
@@ -176,6 +198,173 @@ def fetch_today_universe() -> list[dict[str, Any]]:
     return out
 
 
+def fetch_today_universe_sina() -> list[dict[str, Any]]:
+    """Fetch market snapshot from Sina HQNode API."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    page = 1
+    with httpx.Client(
+        timeout=30.0,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://finance.sina.com.cn/",
+        },
+    ) as client:
+        while True:
+            params = {
+                "page": str(page),
+                "num": "100",
+                "sort": "symbol",
+                "asc": "1",
+                "node": "hs_a",
+                "symbol": "",
+                "_s_r_a": "init",
+            }
+            r = client.get(SINA_HQNODE_URL, params=params)
+            r.raise_for_status()
+            body = r.json()
+            if not isinstance(body, list) or not body:
+                break
+
+            for item in body:
+                if not isinstance(item, dict):
+                    continue
+
+                code = str(item.get("code") or "").strip()
+                symbol_raw = str(item.get("symbol") or "").strip().lower()
+                name = str(item.get("name") or "").strip()
+                if not code or len(code) != 6 or code in seen:
+                    continue
+
+                if symbol_raw.startswith("sh"):
+                    symbol = f"SH{code}"
+                elif symbol_raw.startswith("sz"):
+                    symbol = f"SZ{code}"
+                elif symbol_raw.startswith("bj"):
+                    symbol = f"BJ{code}"
+                else:
+                    # Fallback by code prefix when symbol field is malformed.
+                    symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
+
+                seen.add(code)
+                latest_price = to_float(item.get("trade"))
+                change_pct = to_float(item.get("changepercent"))
+                turnover_rate = to_float(item.get("turnoverratio"))
+                # Sina nmc/mktcap are in 10k CNY; convert to 100M CNY.
+                float_cap = to_float(item.get("nmc")) / 10000.0
+                turnover_amount = to_float(item.get("amount")) / 1e8
+
+                out.append(
+                    {
+                        "code": code,
+                        "name": name,
+                        "symbol": symbol,
+                        "latest_price": latest_price,
+                        "change_pct": change_pct,
+                        "turnover_rate": turnover_rate,
+                        "float_cap": max(float_cap, 0.0),
+                        "turnover_amount": max(turnover_amount, 0.0),
+                        # Sina endpoint has no stable per-stock volume_ratio field.
+                        "volume_ratio": 0.0,
+                        "price_pattern": _price_pattern(change_pct),
+                    }
+                )
+            page += 1
+    return out
+
+
+def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
+    """
+    Fetch universe with primary + secondary source fallback.
+
+    Returns:
+      (stocks, source_name, source_attempts)
+    where source_name in {"eastmoney", "sina", ""}.
+    """
+    attempts: list[dict[str, Any]] = []
+
+    try:
+        stocks = fetch_today_universe()
+        if not stocks:
+            raise RuntimeError("empty_universe")
+        _record_source_attempt(attempts, "eastmoney", True, "")
+        return stocks, "eastmoney", attempts
+    except Exception as exc:
+        err = _safe_error_text(exc)
+        _record_source_attempt(attempts, "eastmoney", False, err)
+        log.warning("herd_source_primary_failed: source=eastmoney error=%s", err)
+
+    try:
+        stocks = fetch_today_universe_sina()
+        if not stocks:
+            raise RuntimeError("empty_universe")
+        _record_source_attempt(attempts, "sina", True, "")
+        return stocks, "sina", attempts
+    except Exception as exc:
+        err = _safe_error_text(exc)
+        _record_source_attempt(attempts, "sina", False, err)
+        log.warning("herd_source_secondary_failed: source=sina error=%s", err)
+
+    return [], "", attempts
+
+
+def build_dual_failure_fallback(
+    today: str,
+    state_out: dict[str, Any],
+    source_attempts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build stale fallback payload when both data sources fail."""
+    stale_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    prev = _safe_read_json(SIGNAL_PATH, {})
+
+    if isinstance(prev, dict) and prev:
+        fallback = dict(prev)
+        fallback["_stale"] = True
+        fallback["_stale_reason"] = "dual_source_failed"
+        fallback["_stale_at"] = stale_at
+        fallback["_source"] = "snapshot_fallback"
+        fallback["_source_attempts"] = source_attempts
+        fallback["generated_at"] = stale_at
+        fallback["date"] = str(fallback.get("date", today) or today)
+        fallback["trading_day"] = str(fallback.get("trading_day", today) or today)
+        fallback["_state"] = state_out
+        log.warning("herd_snapshot_fallback_used: mode=previous_snapshot")
+        return fallback
+
+    # No prior snapshot: emit safe empty signal, no crash.
+    fallback = {
+        "date": today,
+        "trading_day": today,
+        "signal_id": str(uuid.uuid4())[:8],
+        "generated_at": stale_at,
+        "signal": "WAIT",
+        "holding": [],
+        "prev_holding": [],
+        "layer2_candidates": [],
+        "uniqueness": {
+            "status": "no_candidates",
+            "ratio": None,
+            "top1": None,
+            "top1_name": "",
+            "top1_amount": 0.0,
+            "top2": None,
+            "top2_name": "",
+            "top2_amount": 0.0,
+            "passed_count": 0,
+        },
+        "prev_signal": "WAIT",
+        "strategy_version": "V3",
+        "_stale": True,
+        "_stale_reason": "dual_source_failed_no_snapshot",
+        "_stale_at": stale_at,
+        "_source": "snapshot_fallback",
+        "_source_attempts": source_attempts,
+        "_state": state_out,
+    }
+    log.error("herd_snapshot_fallback_used: mode=safe_empty_no_snapshot")
+    return fallback
+
+
 def score_stock(stock: dict[str, Any], recent_l2_counts: dict[str, int]) -> dict[str, Any]:
     code = stock.get("code", "")
     tr = float(stock.get("turnover_rate", 0.0) or 0.0)
@@ -298,6 +487,13 @@ def determine_signal(
 
 
 def _send_tg_auto_push(signal_data: dict[str, Any], cfg: dict[str, Any]) -> None:
+    if signal_data.get("_stale"):
+        log.warning(
+            "herd_signal_stale: skip_tg_auto_push reason=%s",
+            signal_data.get("_stale_reason", ""),
+        )
+        return
+
     auto_push = str(cfg.get("HERD_TG_AUTO_PUSH", "true")).strip().lower() in {"1", "true", "yes", "on"}
     if not auto_push:
         return
@@ -351,17 +547,45 @@ def run_daily() -> dict[str, Any]:
         if state.get("last_updated") == today and SIGNAL_PATH.exists():
             return _safe_read_json(SIGNAL_PATH, {})
 
+        holding = list(state.get("holding", [])) if isinstance(state.get("holding"), list) else []
+        prev_signal = str(state.get("prev_signal", "WAIT"))
+        last_exit = dict(state.get("last_exit", {})) if isinstance(state.get("last_exit"), dict) else {}
+        recent_l2_history = state.get("recent_l2_history", [])
+        if not isinstance(recent_l2_history, list):
+            recent_l2_history = []
+        day_index_raw = int(state.get("day_index", 0) or 0)
+
+        all_stocks, source_name, source_attempts = fetch_market_snapshot_with_fallback()
+        if not all_stocks:
+            stale_state = {
+                "last_updated": today,
+                "holding": holding,
+                "prev_signal": prev_signal,
+                "last_exit": last_exit,
+                "recent_l2_history": recent_l2_history,
+                "day_index": day_index_raw,
+            }
+            signal_data = build_dual_failure_fallback(
+                today=today,
+                state_out=stale_state,
+                source_attempts=source_attempts,
+            )
+            _atomic_write_json(SIGNAL_PATH, signal_data)
+            _atomic_write_json(STATE_PATH, stale_state)
+            log.warning(
+                "herd_signal_stale: signal=%s reason=%s source=%s",
+                signal_data.get("signal", "WAIT"),
+                signal_data.get("_stale_reason", ""),
+                signal_data.get("_source", ""),
+            )
+            return signal_data
+
         hs300_codes = load_hs300_codes()
-        all_stocks = fetch_today_universe()
 
         layer1 = [
             s for s in all_stocks
             if s.get("turnover_amount", 0.0) >= LAYER1_AMOUNT_THRESHOLD and s.get("code") not in hs300_codes
         ]
-
-        recent_l2_history = state.get("recent_l2_history", [])
-        if not isinstance(recent_l2_history, list):
-            recent_l2_history = []
 
         recent_l2_counts: dict[str, int] = {}
         for day_codes in recent_l2_history[-10:]:
@@ -380,10 +604,7 @@ def run_daily() -> dict[str, Any]:
 
         uni = apply_uniqueness(scored)
 
-        holding = list(state.get("holding", [])) if isinstance(state.get("holding"), list) else []
-        prev_signal = str(state.get("prev_signal", "WAIT"))
-        last_exit = dict(state.get("last_exit", {})) if isinstance(state.get("last_exit"), dict) else {}
-        day_index = int(state.get("day_index", 0) or 0) + 1
+        day_index = day_index_raw + 1
 
         old_holding = list(holding)
         signal, holding = determine_signal(uni, holding, prev_signal, last_exit, day_index, cooldown_days=3)
@@ -441,6 +662,9 @@ def run_daily() -> dict[str, Any]:
             "uniqueness": uni,
             "prev_signal": prev_signal,
             "strategy_version": "V3",
+            "_source": source_name,
+            "_source_attempts": source_attempts,
+            "_stale": False,
             "_state": state_out,
         }
 

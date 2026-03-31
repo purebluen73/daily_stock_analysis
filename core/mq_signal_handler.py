@@ -438,7 +438,12 @@ class MQSignalHandler:
             return actions
 
         sig = str(herd_data.get("signal", "WAIT"))
-        if sig == "WAIT" or herd_data.get("_stale"):
+        if sig == "WAIT" or herd_data.get("_stale") or herd_data.get("stale"):
+            if herd_data.get("_stale") or herd_data.get("stale"):
+                logger.warning(
+                    "herd_signal_stale: skip trading action reason=%s",
+                    herd_data.get("_stale_reason", ""),
+                )
             return actions
 
         self._prune_herd_signal_seen(max_trading_days=2)

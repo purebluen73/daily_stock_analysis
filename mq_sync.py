@@ -4,6 +4,7 @@ Usage:
   python3 mq_sync.py pull     # 15:10 cron — pull trades + backfill prices
   python3 mq_sync.py enrich   # 23:00 before reflection — enrich simulation data
   python3 mq_sync.py nav      # optional — append NAV history
+  python3 mq_sync.py probe    # diagnose endpoint candidates + get_position behavior
 """
 from __future__ import annotations
 
@@ -162,9 +163,36 @@ def cmd_nav(config: dict) -> bool:
     return True
 
 
+def cmd_probe(config: dict) -> bool:
+    """Print endpoint candidates, active endpoint, and get_position result."""
+    bridge = MyQuantBridge(config)
+
+    candidates = list(getattr(bridge, "_endpoint_candidates", []))
+    print(f"[mq_sync] probe: endpoint_candidates={json.dumps(candidates, ensure_ascii=False)}")
+    print(
+        f"[mq_sync] probe: timeout_sec={getattr(bridge, '_position_query_timeout_sec', 'NA')}"
+    )
+
+    if not bridge.connect():
+        print("[mq_sync] probe: connect_ok=false")
+        logger.error("[mq_sync] probe: connect failed")
+        return False
+
+    active = getattr(bridge, "_active_endpoint", "")
+    print(f"[mq_sync] probe: connect_ok=true active_endpoint={active}")
+
+    positions = bridge.pull_positions()
+    if positions is None:
+        print("[mq_sync] probe: get_position_result=none")
+        return True
+
+    print(f"[mq_sync] probe: get_position_result=ok count={len(positions)}")
+    return True
+
+
 def main():
     if len(sys.argv) < 2:
-        print("Usage: mq_sync.py [pull|enrich|nav]")
+        print("Usage: mq_sync.py [pull|enrich|nav|probe]")
         sys.exit(1)
 
     config = load_runtime_config()
@@ -187,6 +215,8 @@ def main():
         ok = cmd_enrich(config)
     elif cmd == "nav":
         ok = cmd_nav(config)
+    elif cmd == "probe":
+        ok = cmd_probe(config)
     else:
         print(f"Unknown command: {cmd}")
         sys.exit(1)

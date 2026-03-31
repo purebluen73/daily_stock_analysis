@@ -11,6 +11,9 @@ _MQ_KEYS = [
     "MQ_TOKEN",
     "MQ_ACCOUNT_ID",
     "MQ_ENDPOINT",
+    "MQ_ENDPOINT_CANDIDATES",
+    "MQ_API_MAX_WAIT_MS",
+    "MQ_POSITION_QUERY_TIMEOUT_SEC",
     "MQ_ALLOW_STAR_MARKET",
     "MQ_REBALANCE_TIMEOUT_SEC",
     "MQ_ORDER_SETTLEMENT_TIMEOUT_SEC",
@@ -101,6 +104,9 @@ def load_runtime_config(env_name: str = "") -> Dict[str, str]:
     cfg.setdefault("MQ_ENABLED", "false")
     cfg.setdefault("MQ_DRY_RUN", "true")
     cfg.setdefault("MQ_ENDPOINT", "api.myquant.cn:9000")
+    cfg.setdefault("MQ_ENDPOINT_CANDIDATES", "")
+    cfg.setdefault("MQ_API_MAX_WAIT_MS", "15000")
+    cfg.setdefault("MQ_POSITION_QUERY_TIMEOUT_SEC", "20")
     cfg.setdefault("MQ_ALLOW_STAR_MARKET", "false")
     cfg.setdefault("MQ_REBALANCE_TIMEOUT_SEC", "90")
     cfg.setdefault("MQ_ORDER_SETTLEMENT_TIMEOUT_SEC", "60")

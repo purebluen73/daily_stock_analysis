@@ -2,7 +2,10 @@
 set -u
 
 BASE_DIR="/opt/daily_stock_analysis"
-PY_BIN="${BASE_DIR}/venv/bin/python3"
+PY_BIN="${BASE_DIR}/venv_mq310/bin/python"
+if [ ! -x "${PY_BIN}" ]; then
+  PY_BIN="${BASE_DIR}/venv/bin/python3"
+fi
 LOCK_FILE="${BASE_DIR}/.mq_sync_pull.lock"
 RUNNER_LOG="${BASE_DIR}/mq_sync_runner.log"
 MQ_SYNC_LOG="${BASE_DIR}/mq_sync.log"

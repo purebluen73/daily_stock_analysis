@@ -5,6 +5,8 @@ for MyQuant execution and account synchronization.
 from __future__ import annotations
 
 import logging
+import multiprocessing as mp
+import re
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -101,6 +103,17 @@ class MyQuantBridge:
         self._token = config.get("MQ_TOKEN", "")
         self._account_id = config.get("MQ_ACCOUNT_ID", "")
         self._endpoint = config.get("MQ_ENDPOINT", "api.myquant.cn:9000")
+        self._endpoint_candidates = _parse_endpoint_candidates(
+            config.get("MQ_ENDPOINT_CANDIDATES", ""),
+            self._endpoint,
+        )
+        self._active_endpoint = self._endpoint_candidates[0]
+        self._api_max_wait_ms = max(
+            1000, _as_int(config.get("MQ_API_MAX_WAIT_MS", "15000"), 15000)
+        )
+        self._position_query_timeout_sec = max(
+            5, _as_int(config.get("MQ_POSITION_QUERY_TIMEOUT_SEC", "20"), 20)
+        )
 
         self.dry_run = _as_bool(config.get("MQ_DRY_RUN", "true"))
         self.allow_star_market = _as_bool(config.get("MQ_ALLOW_STAR_MARKET", "false"))
@@ -144,22 +157,64 @@ class MyQuantBridge:
             logger.error("[MQ] empty token — cannot connect")
             return False
 
-        try:
-            _sdk_call("set_token", self._token)
-            # Some environments need endpoint/account explicit setup.
-            _sdk_try_call("set_endpoint", self._endpoint)
-            _sdk_try_call("set_account", self._account_id)
-            self._connected = True
-            logger.info("[MQ] connected successfully")
-            return True
-        except Exception as e:
-            logger.error(f"[MQ] connect failed: {e}")
-            self._connected = False
-            return False
+        last_err: Optional[Exception] = None
+        for endpoint in self._endpoint_candidates:
+            try:
+                self._connect_with_endpoint(endpoint)
+                self._connected = True
+                logger.info(
+                    f"[MQ] connected successfully endpoint={self._active_endpoint}"
+                )
+                return True
+            except Exception as e:
+                last_err = e
+                status_code = _error_status_code(e)
+                logger.warning(
+                    f"[MQ] connect endpoint failed endpoint={endpoint} "
+                    f"status={status_code if status_code is not None else 'NA'} err={e}"
+                )
+
+        logger.error(f"[MQ] connect failed for all endpoints: {last_err}")
+        self._connected = False
+        return False
 
     def reconnect(self) -> bool:
         self._connected = False
         return self.connect()
+
+    def _connect_with_endpoint(self, endpoint: str) -> None:
+        _sdk_call("set_token", self._token)
+
+        _sdk_invoke_first_available(
+            ["set_option"],
+            max_wait_time=self._api_max_wait_ms,
+        )
+
+        if endpoint:
+            endpoint_ok = _sdk_invoke_first_available(
+                ["set_serv_addr_v5", "set_serv_addr", "set_endpoint"],
+                endpoint,
+            )
+            if not endpoint_ok:
+                logger.warning(
+                    f"[MQ] endpoint setter missing, continue with SDK default endpoint={endpoint}"
+                )
+
+        if self._account_id:
+            account_ok = _bind_account_context_with_api(gmtrade_api, self._account_id)
+            if not account_ok:
+                logger.warning(
+                    "[MQ] account context bind unavailable; continue with per-call account argument"
+                )
+
+        # Warm-up probe with orders API to avoid false-positive connect state.
+        probe = _sdk_call_first_available(
+            ["get_orders", "get_unfinished_orders"],
+            self._account_id,
+        )
+        if probe is None:
+            raise RuntimeError("[MQ] warm-up probe returned None")
+        self._active_endpoint = endpoint
 
     # ---------- Retry helper ----------
 
@@ -188,7 +243,10 @@ class MyQuantBridge:
             return 1_000_000.0
         try:
             data = self._retry("get_cash", _sdk_call, "get_cash", self._account_id)
-            return _extract_float(data, ["cash", "available_cash", "total_cash", "balance"])
+            return _extract_float(
+                data,
+                ["cash", "available_cash", "available", "total_cash", "balance", "nav"],
+            )
         except Exception as e:
             logger.error(f"[MQ] get_cash failed: {e}")
             return None
@@ -199,7 +257,12 @@ class MyQuantBridge:
         if self.dry_run:
             return []
         try:
-            data = self._retry("get_positions", _sdk_call, "get_positions", self._account_id)
+            data = self._retry(
+                "get_positions",
+                _sdk_call_first_available,
+                ["get_positions", "get_position"],
+                self._account_id,
+            )
             return _as_records(data)
         except Exception as e:
             logger.error(f"[MQ] get_positions failed: {e}")
@@ -231,15 +294,12 @@ class MyQuantBridge:
             logger.error(f"[MQ] get_execution_reports failed: {e}")
             return []
 
-    def _get_broker_positions(self) -> Dict[str, float]:
-        """Broker position snapshot as {6-digit-code: weight}."""
-        positions = self.get_positions()
-        if positions is None:
-            raise self.BrokerStateUnavailable("positions unavailable")
-
+    def _positions_to_weights(self, positions: List[dict]) -> Dict[str, float]:
+        """Normalize raw position rows to {6-digit-code: weight}."""
         if not positions:
             return {}
 
+        nav_cache: Optional[float] = None
         weights: Dict[str, float] = {}
         for row in positions:
             code = _extract_code(row)
@@ -259,9 +319,13 @@ class MyQuantBridge:
             )
             if weight is None:
                 market_value = _extract_float(row, ["market_value", "amount", "value"])
-                nav = self.get_nav()
-                if market_value is not None and nav and nav > 0:
-                    weight = market_value / nav
+                if market_value is not None:
+                    if nav_cache is None:
+                        nav_cache = self.get_nav()
+                    if nav_cache and nav_cache > 0:
+                        weight = market_value / nav_cache
+                    else:
+                        weight = 0.0
                 else:
                     weight = 0.0
 
@@ -269,17 +333,86 @@ class MyQuantBridge:
 
         return weights
 
+    def _get_broker_positions(self) -> Dict[str, float]:
+        """Broker position snapshot as {6-digit-code: weight}."""
+        positions = self.get_positions()
+        if positions is None:
+            raise self.BrokerStateUnavailable("positions unavailable")
+        return self._positions_to_weights(positions)
+
     def pull_positions(self) -> Optional[Dict[str, float]]:
-        """Pull broker positions as normalized target weights."""
-        try:
-            return self._get_broker_positions()
-        except Exception as e:
-            logger.error(f"[MQ] pull_positions failed: {e}")
+        """Pull broker positions as normalized target weights.
+        Return None when SDK query truly fails to avoid empty snapshot overwrite.
+        """
+        if not self.connect():
             return None
+        if self.dry_run:
+            return {}
+
+        ordered_endpoints = _ordered_endpoints(
+            self._endpoint_candidates,
+            self._active_endpoint,
+        )
+        for endpoint in ordered_endpoints:
+            try:
+                if (not self._connected) or endpoint != self._active_endpoint:
+                    self._connect_with_endpoint(endpoint)
+                    self._connected = True
+
+                if _is_gmtrade_runtime_api(gmtrade_api):
+                    # gmtrade runtime is stable with direct in-process position query.
+                    data = _sdk_call_first_available(
+                        ["get_positions", "get_position"],
+                        self._account_id,
+                    )
+                else:
+                    # gm.api runtime may block; keep subprocess timeout guard.
+                    data = _query_positions_in_subprocess(
+                        token=self._token,
+                        account_id=self._account_id,
+                        endpoint=endpoint,
+                        max_wait_ms=self._api_max_wait_ms,
+                        timeout_sec=self._position_query_timeout_sec,
+                    )
+                positions = _as_records(data)
+                logger.info(
+                    f"[MQ] pull_positions success endpoint={self._active_endpoint} rows={len(positions)}"
+                )
+                return self._positions_to_weights(positions)
+            except Exception as e:
+                status_code = _error_status_code(e)
+                retryable = _is_query_server_addr_error(e) or _is_timeout_error(e)
+                logger.warning(
+                    f"[MQ] pull_positions endpoint failed endpoint={endpoint} "
+                    f"status={status_code if status_code is not None else 'NA'} "
+                    f"retryable={retryable} err={e}"
+                )
+                self._connected = False
+                if not retryable:
+                    logger.error(f"[MQ] pull_positions failed (non-retryable): {e}")
+                    return None
+
+        logger.error(
+            f"[MQ] pull_positions failed for all endpoints candidates={ordered_endpoints}"
+        )
+        return None
 
     def pull_trades(self) -> Optional[List[dict]]:
-        """Pull execution reports/trades."""
-        return self.get_execution_reports()
+        """Pull execution reports/trades.
+        Return None on real SDK pull failure so callers can avoid writing empty snapshots.
+        """
+        if not self.connect():
+            return None
+        if self.dry_run:
+            return []
+        try:
+            data = self._retry(
+                "pull_trades", _sdk_call, "get_execution_reports", self._account_id
+            )
+            return _as_records(data)
+        except Exception as e:
+            logger.error(f"[MQ] pull_trades failed: {e}")
+            return None
 
     def get_nav(self) -> Optional[float]:
         """Approximate NAV from cash + position market values."""
@@ -313,17 +446,41 @@ class MyQuantBridge:
             }
 
         # Keep signature tolerant for different SDK variants.
-        result = self._retry(
-            "order_target_percent",
-            _sdk_call,
-            "order_target_percent",
-            mq_code,
-            float(percent),
-            order_type="OrderType_Market",
-            account_id=self._account_id,
-        )
+        order_type = getattr(gmtrade_api, "OrderType_Market", "OrderType_Market")
+        position_side = getattr(gmtrade_api, "PositionSide_Long", None)
+        if position_side is None:
+            position_side = getattr(gmtrade_api, "PositionSide_Buy", None)
 
-        order_id = _extract_str(result, ["order_id", "id", "cl_ord_id", "entrust_no"])
+        try:
+            if position_side is None:
+                raise TypeError("position_side enum unavailable")
+            result = self._retry(
+                "order_target_percent",
+                _sdk_call,
+                "order_target_percent",
+                mq_code,
+                float(percent),
+                position_side,
+                order_type,
+                account=self._account_id,
+            )
+        except TypeError as e:
+            logger.warning(
+                f"[MQ] order_target_percent modern signature mismatch, fallback to legacy: {e}"
+            )
+            result = self._retry(
+                "order_target_percent",
+                _sdk_call,
+                "order_target_percent",
+                mq_code,
+                float(percent),
+                order_type=order_type,
+                account_id=self._account_id,
+            )
+
+        rows = _as_records(result)
+        order_base: Any = rows[0] if rows else result
+        order_id = _extract_str(order_base, ["order_id", "id", "cl_ord_id", "entrust_no"])
         if not order_id:
             order_id = f"unknown-{mq_code}-{int(time.time())}"
 
@@ -455,42 +612,253 @@ def _as_int(v: Any, default: int) -> int:
         return default
 
 
+def _parse_endpoint_candidates(raw: Any, primary: str) -> List[str]:
+    tokens: List[str] = []
+    if isinstance(raw, str):
+        for part in raw.replace("\n", ",").split(","):
+            item = part.strip()
+            if item:
+                tokens.append(item)
+    endpoints: List[str] = []
+    for candidate in [primary, *tokens]:
+        item = str(candidate or "").strip()
+        if item and item not in endpoints:
+            endpoints.append(item)
+    if not endpoints:
+        endpoints = ["api.myquant.cn:9000"]
+    return endpoints
+
+
+def _ordered_endpoints(candidates: List[str], current: str) -> List[str]:
+    unique = [x for x in candidates if x]
+    if current and current in unique:
+        return [current] + [x for x in unique if x != current]
+    return unique
+
+
+def _query_positions_in_subprocess(
+    token: str,
+    account_id: str,
+    endpoint: str,
+    max_wait_ms: int,
+    timeout_sec: int,
+):
+    ctx = mp.get_context("fork")
+    queue = ctx.Queue(maxsize=1)
+    proc = ctx.Process(
+        target=_position_query_worker,
+        args=(queue, token, account_id, endpoint, max_wait_ms),
+        daemon=True,
+    )
+    proc.start()
+    proc.join(max(1, int(timeout_sec)))
+
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(2)
+        raise TimeoutError(
+            f"position query timeout > {timeout_sec}s endpoint={endpoint}"
+        )
+
+    if queue.empty():
+        raise RuntimeError(
+            f"position query worker no result endpoint={endpoint} exitcode={proc.exitcode}"
+        )
+
+    payload = queue.get()
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"position query worker invalid payload: {payload}")
+
+    if payload.get("ok"):
+        return payload.get("data", [])
+
+    err = str(payload.get("error", "position query worker failed"))
+    status = payload.get("status")
+    if status is not None:
+        raise RuntimeError(f"{err} status={status}")
+    raise RuntimeError(err)
+
+
+def _position_query_worker(
+    queue: "mp.Queue",
+    token: str,
+    account_id: str,
+    endpoint: str,
+    max_wait_ms: int,
+):
+    try:
+        api = _load_gm_api_module()
+        _sdk_call_with_api(api, "set_token", token)
+        _sdk_invoke_first_available_with_api(
+            api, ["set_option"], max_wait_time=max_wait_ms
+        )
+        if endpoint:
+            _sdk_invoke_first_available_with_api(
+                api, ["set_serv_addr_v5", "set_serv_addr", "set_endpoint"], endpoint
+            )
+        if account_id:
+            _bind_account_context_with_api(api, account_id)
+        data = _sdk_call_first_available_with_api(
+            api,
+            ["get_positions", "get_position"],
+            account_id,
+        )
+        queue.put({"ok": True, "data": _as_records(data)})
+    except Exception as e:
+        queue.put({"ok": False, "error": str(e), "status": _error_status_code(e)})
+
+
+def _load_gm_api_module():
+    try:
+        from gmtrade import api as api  # type: ignore[import-not-found]
+
+        return api
+    except Exception:
+        from gm import api as api  # type: ignore[import-not-found]
+
+        return api
+
+
 def _as_records(data: Any) -> List[dict]:
     if data is None:
         return []
     if isinstance(data, list):
-        return [x for x in data if isinstance(x, dict)]
+        rows: List[dict] = []
+        for item in data:
+            row = _to_record(item)
+            if row:
+                rows.append(row)
+        return rows
     # pandas.DataFrame-compatible path without importing pandas.
     if hasattr(data, "to_dict"):
         try:
             rows = data.to_dict("records")
             if isinstance(rows, list):
-                return [x for x in rows if isinstance(x, dict)]
+                normalized_rows: List[dict] = []
+                for item in rows:
+                    row = _to_record(item)
+                    if row:
+                        normalized_rows.append(row)
+                return normalized_rows
         except Exception:
             pass
+    row = _to_record(data)
+    if row:
+        return [row]
     return []
 
 
 def _extract_float(data: Any, keys: List[str]) -> Optional[float]:
-    if not isinstance(data, dict):
-        return None
     for k in keys:
-        if k in data and data[k] is not None:
-            try:
-                return float(data[k])
-            except Exception:
-                continue
+        value = _extract_field_value(data, k)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except Exception:
+            if isinstance(value, str):
+                try:
+                    return float(value.replace(",", "").strip())
+                except Exception:
+                    pass
     return None
 
 
 def _extract_str(data: Any, keys: List[str]) -> str:
-    if not isinstance(data, dict):
-        return ""
     for k in keys:
-        v = data.get(k)
+        v = _extract_field_value(data, k)
         if v is not None and str(v).strip():
             return str(v).strip()
     return ""
+
+
+def _extract_field_value(data: Any, key: str) -> Any:
+    if isinstance(data, dict):
+        return data.get(key)
+    return getattr(data, key, None)
+
+
+def _to_record(item: Any) -> Optional[dict]:
+    if item is None:
+        return None
+    if isinstance(item, dict):
+        return item
+
+    # Protobuf message path (gmtrade Order/Cash/...).
+    list_fields = getattr(item, "ListFields", None)
+    if callable(list_fields):
+        try:
+            record: Dict[str, Any] = {}
+            for field_desc, value in list_fields():
+                key = getattr(field_desc, "name", "")
+                if not key:
+                    continue
+                record[key] = _to_plain_value(value)
+            if record:
+                return record
+        except Exception:
+            pass
+
+    # Generic object attribute path for frequently used broker fields.
+    candidate_keys = [
+        "order_id",
+        "id",
+        "cl_ord_id",
+        "entrust_no",
+        "symbol",
+        "code",
+        "order_book_id",
+        "sec_id",
+        "stock_code",
+        "status",
+        "state",
+        "order_status",
+        "entrust_status",
+        "exec_type",
+        "fill_status",
+        "cash",
+        "available_cash",
+        "available",
+        "total_cash",
+        "balance",
+        "nav",
+        "market_value",
+        "amount",
+        "value",
+    ]
+    record = {}
+    for key in candidate_keys:
+        value = getattr(item, key, None)
+        if value is not None:
+            record[key] = _to_plain_value(value)
+    if record:
+        return record
+
+    raw_dict = getattr(item, "__dict__", None)
+    if isinstance(raw_dict, dict):
+        normalized: Dict[str, Any] = {}
+        for key, value in raw_dict.items():
+            if key.startswith("_"):
+                continue
+            normalized[str(key)] = _to_plain_value(value)
+        if normalized:
+            return normalized
+    return None
+
+
+def _to_plain_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8", errors="ignore")
+        except Exception:
+            return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_value(x) for x in value]
+    if isinstance(value, dict):
+        return {str(k): _to_plain_value(v) for k, v in value.items()}
+    return str(value)
 
 
 def _extract_code(row: dict) -> str:
@@ -524,16 +892,128 @@ def _extract_code(row: dict) -> str:
 def _sdk_call(fn_name: str, *args, **kwargs):
     if not HAS_MYQUANT or gmtrade_api is None:
         raise RuntimeError("gmtrade SDK unavailable")
-    fn = getattr(gmtrade_api, fn_name, None)
+    return _sdk_call_with_api(gmtrade_api, fn_name, *args, **kwargs)
+
+
+def _sdk_call_first_available(fn_names: List[str], *args, **kwargs):
+    if not HAS_MYQUANT or gmtrade_api is None:
+        raise RuntimeError("gmtrade SDK unavailable")
+    return _sdk_call_first_available_with_api(gmtrade_api, fn_names, *args, **kwargs)
+
+
+def _sdk_call_with_api(api, fn_name: str, *args, **kwargs):
+    fn = getattr(api, fn_name, None)
     if not callable(fn):
         raise AttributeError(f"gmtrade api missing method: {fn_name}")
 
     # First try provided kwargs, then progressively relaxed fallbacks.
     try:
         return fn(*args, **kwargs)
-    except TypeError:
+    except TypeError as e_kwargs:
         # Drop kwargs if signature is strict positional in some SDK builds.
-        return fn(*args)
+        try:
+            return fn(*args)
+        except TypeError as e_args:
+            # Some query APIs in gm SDK variants only accept zero args.
+            if args:
+                try:
+                    return fn()
+                except TypeError:
+                    pass
+            raise e_args from e_kwargs
+
+
+def _sdk_call_first_available_with_api(api, fn_names: List[str], *args, **kwargs):
+    last_err: Optional[Exception] = None
+    for fn_name in fn_names:
+        try:
+            return _sdk_call_with_api(api, fn_name, *args, **kwargs)
+        except AttributeError as e:
+            last_err = e
+            continue
+    if last_err is not None:
+        raise last_err
+    raise AttributeError("gmtrade api missing method list")
+
+
+def _sdk_invoke_first_available(fn_names: List[str], *args, **kwargs) -> bool:
+    if not HAS_MYQUANT or gmtrade_api is None:
+        return False
+    return _sdk_invoke_first_available_with_api(gmtrade_api, fn_names, *args, **kwargs)
+
+
+def _sdk_invoke_first_available_with_api(api, fn_names: List[str], *args, **kwargs) -> bool:
+    for fn_name in fn_names:
+        fn = getattr(api, fn_name, None)
+        if not callable(fn):
+            continue
+        try:
+            fn(*args, **kwargs)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _bind_account_context_with_api(api, account_id: str) -> bool:
+    """Bind account context across SDK variants while keeping gm.api non-blocking."""
+    account_id = str(account_id or "").strip()
+    if not account_id:
+        return True
+
+    module_name = str(getattr(api, "__name__", ""))
+    has_login_api = callable(getattr(api, "login", None)) or callable(
+        getattr(api, "account", None)
+    )
+
+    if module_name.startswith("gm.api") and not has_login_api:
+        # gm.api runtime can block on set_account_id in some environments.
+        logger.warning(
+            "[MQ] skip set_account_id on gm.api runtime to avoid SDK blocking;"
+            " account id will be passed per-call"
+        )
+        return True
+
+    if _sdk_invoke_first_available_with_api(
+        api,
+        ["set_account_id", "set_account"],
+        account_id,
+    ):
+        return True
+
+    account_fn = getattr(api, "account", None)
+    if callable(account_fn):
+        for call in (
+            lambda: account_fn(account_id),
+            lambda: account_fn(account_id=account_id),
+            lambda: account_fn(account_alias=account_id),
+        ):
+            try:
+                call()
+                return True
+            except Exception:
+                continue
+
+    login_fn = getattr(api, "login", None)
+    if callable(login_fn):
+        for call in (
+            lambda: login_fn(account_id),
+            lambda: login_fn(account_id=account_id),
+            lambda: login_fn(account=account_id),
+            lambda: login_fn(),
+        ):
+            try:
+                call()
+                return True
+            except Exception:
+                continue
+
+    return False
+
+
+def _is_gmtrade_runtime_api(api) -> bool:
+    module_name = str(getattr(api, "__name__", ""))
+    return module_name.startswith("gmtrade.api")
 
 
 def _sdk_try_call(fn_name: str, *args, **kwargs):
@@ -546,6 +1026,50 @@ def _sdk_try_call(fn_name: str, *args, **kwargs):
         return fn(*args, **kwargs)
     except Exception:
         return None
+
+
+def _sdk_try_call_first_available(fn_names: List[str], *args, **kwargs):
+    if not HAS_MYQUANT or gmtrade_api is None:
+        return None
+    for fn_name in fn_names:
+        out = _sdk_try_call(fn_name, *args, **kwargs)
+        if out is not None:
+            return out
+    return None
+
+
+def _error_status_code(exc: Exception) -> Optional[int]:
+    for attr in ("status", "code", "errno"):
+        v = getattr(exc, attr, None)
+        if v is None:
+            continue
+        try:
+            return int(v)
+        except Exception:
+            continue
+    text = str(exc)
+    match = re.search(r"\bstatus\s*[:=]\s*(\d+)\b", text, flags=re.IGNORECASE)
+    if match:
+        try:
+            return int(match.group(1))
+        except Exception:
+            return None
+    return None
+
+
+def _is_query_server_addr_error(exc: Exception) -> bool:
+    status = _error_status_code(exc)
+    if status == 1010:
+        return True
+    text = str(exc)
+    return ("服务器地址列表" in text) or ("server address list" in text.lower())
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    text = str(exc).lower()
+    return ("timeout" in text) or ("timed out" in text)
 
 
 def _build_order_state_map(orders: List[dict], execs: List[dict]) -> Dict[str, str]:
