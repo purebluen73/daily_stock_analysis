@@ -22,6 +22,7 @@ from openai import OpenAI
 
 from core.config_loader import load_runtime_config
 from core.http_client import post_file_with_retry
+from evening_review import collect_concepts, collect_index_data, collect_spot_data
 
 # === Constants ===
 BASE_DIR = Path(__file__).parent
@@ -175,6 +176,50 @@ def _infer_domain_quality(market_data: dict[str, Any]) -> dict[str, str]:
     return result
 
 
+def _load_same_day_market_data_with_evening_sources(
+    next_date_str: str,
+    em_api_key: str = "",
+) -> tuple[dict[str, Any] | None, str, dict[str, str]]:
+    """Load today's market data using the same collectors as evening_review.
+
+    This aligns review_boost's spot/concept source strategy with evening_review
+    for the freshest evaluable pair (T -> T+1 where T+1 is today).
+    """
+    try:
+        target_date = dt.datetime.strptime(next_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return None, "none", {"index": "none", "concept": "none", "spot": "none"}
+
+    today = dt.datetime.now(MARKET_TZ).date()
+    if target_date != today:
+        return None, "none", {"index": "none", "concept": "none", "spot": "none"}
+
+    try:
+        logger.info("T+1 is today (%s), loading with evening_review collectors", next_date_str)
+        index_data = collect_index_data(logger, cached=None)
+        spot_full = collect_spot_data(logger, cached=None)
+        spot_lookup = spot_full.get("spot_lookup", {}) if isinstance(spot_full, dict) else {}
+        concepts = collect_concepts(
+            spot_lookup=spot_lookup if isinstance(spot_lookup, dict) else {},
+            logger=logger,
+            cached=None,
+            em_api_key=em_api_key,
+        )
+        spot_data = {k: v for k, v in (spot_full or {}).items() if k != "spot_lookup"}
+        market_data = {
+            "date": next_date_str,
+            "index_data": index_data if isinstance(index_data, dict) else {},
+            "spot_data": spot_data if isinstance(spot_data, dict) else {},
+            "concepts": concepts if isinstance(concepts, list) else [],
+        }
+        domain_quality = _infer_domain_quality(market_data)
+        logger.info("Loaded same-day market data via evening_review sources: quality=%s", domain_quality)
+        return market_data, "same_day_evening_sources", domain_quality
+    except Exception as exc:
+        logger.warning("same-day evening sources failed for %s: %s", next_date_str, exc)
+        return None, "none", {"index": "none", "concept": "none", "spot": "none"}
+
+
 def load_next_day_market_data(next_date_str: str, em_api_key: str = "") -> tuple[dict[str, Any] | None, str, dict[str, str]]:
     """Load T+1 actual market data with three-tier fallback.
     Returns: (market_data, source_tag, domain_quality_dict)
@@ -183,6 +228,25 @@ def load_next_day_market_data(next_date_str: str, em_api_key: str = "") -> tuple
     NOTE: collect_index_data/collect_spot_data/collect_concepts only fetch real-time
     data (no date parameter). They MUST NOT be used here.
     """
+    # Guard: do not attempt to evaluate future days.
+    try:
+        target_date = dt.datetime.strptime(next_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        logger.warning("Invalid next_date_str format: %s", next_date_str)
+        return None, "none", {"index": "none", "concept": "none", "spot": "none"}
+    today = dt.datetime.now(MARKET_TZ).date()
+    if target_date > today:
+        logger.info("Skip future T+1 date %s (> today %s)", next_date_str, today)
+        return None, "future", {"index": "none", "concept": "none", "spot": "none"}
+
+    # Tier 0: if T+1 is today, fetch with evening_review-aligned live sources first.
+    same_day_data, same_day_source, same_day_quality = _load_same_day_market_data_with_evening_sources(
+        next_date_str,
+        em_api_key=em_api_key,
+    )
+    if same_day_data:
+        return same_day_data, same_day_source, same_day_quality
+
     # Tier 1: from T+1's evening review report
     review = load_evening_review(next_date_str)
     if review and "market_data" in review:
@@ -581,6 +645,19 @@ def extract_eval_parts(raw: str) -> tuple[dict[str, Any], str, bool]:
     return eval_data, markdown, is_valid
 
 
+def enforce_markdown_title_date(markdown: str, today_str: str) -> str:
+    """Force first-level report title to use today's date before saving."""
+    title = f"# 解盘能力提升报告 — {today_str}"
+    text = (markdown or "").strip()
+    if not text:
+        return f"{title}\n\n（模型未返回正文）"
+
+    pattern = re.compile(r"^#\s*解盘能力提升报告(?:\s*[—-]\s*\d{4}-\d{2}-\d{2})?.*$", re.MULTILINE)
+    if pattern.search(text):
+        return pattern.sub(title, text, count=1)
+    return f"{title}\n\n{text}"
+
+
 def save_review_boost(
     today_str: str,
     eval_data: dict[str, Any],
@@ -592,6 +669,10 @@ def save_review_boost(
     """Save review boost outputs with validity flag."""
     REVIEW_BOOST_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
+    normalized_eval = dict(eval_data) if isinstance(eval_data, dict) else {}
+    # Enforce deterministic date to avoid LLM drifting to tomorrow/yesterday.
+    normalized_eval["evaluation_date"] = today_str
+
     json_path = REVIEW_BOOST_REPORTS_DIR / f"{today_str}.json"
     json_tmp = json_path.with_name(f"{json_path.name}.tmp")
     payload = {
@@ -599,7 +680,7 @@ def save_review_boost(
         "generated_at": dt.datetime.now(MARKET_TZ).isoformat(),
         "pairs_evaluated": pairs_count,
         "valid": is_valid,
-        "evaluation": eval_data,
+        "evaluation": normalized_eval,
         "raw_response": raw_response,
     }
     json_tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -608,7 +689,8 @@ def save_review_boost(
 
     md_path = REVIEW_BOOST_REPORTS_DIR / f"{today_str}.md"
     md_tmp = md_path.with_name(f"{md_path.name}.tmp")
-    md_tmp.write_text(markdown, encoding="utf-8")
+    normalized_markdown = enforce_markdown_title_date(markdown, today_str)
+    md_tmp.write_text(normalized_markdown, encoding="utf-8")
     md_tmp.replace(md_path)
     logger.info("Saved review boost markdown to %s", md_path)
 
