@@ -53,6 +53,9 @@ QUALITY_GATE_CONFIG = BASE_DIR / "tools" / "evening_review_quality_gate.config.j
 QUALITY_GATE_TIMEOUT_SECONDS = 45
 QUALITY_GATE_REWRITE_MAX_ATTEMPTS = 1
 QUALITY_GATE_REWRITE_MIN_REMAINING_SECONDS = int(LLM_REQUEST_TIMEOUT_SECONDS + QUALITY_GATE_TIMEOUT_SECONDS + 15)
+# "次日轮动候选" is intentionally NOT included here.
+# It is soft-checked by soft_check_rotation_section() within evening_review.py
+# to avoid coupling with the external quality gate script (evening_review_quality_gate.py).
 QUALITY_GATE_REQUIRED_SECTIONS = ("盘面定调", "题材强度", "明日观察", "应对策略")
 QUALITY_GATE_REQUIRED_SECTIONS_ARG = ",".join(QUALITY_GATE_REQUIRED_SECTIONS)
 QUALITY_GATE_WEAK_MARKET_MAX_STOCKS = 18
@@ -63,9 +66,19 @@ REVIEW_META_SCHEMA: dict[str, dict[str, Any]] = {
     "title": {"type": "text", "prompt_hint": "2-6字情绪标题"},
     "emotion": {"type": "text", "prompt_hint": "亢奋|正常|分歧|低迷|极度恐慌"},
     "emotion_phase": {"type": "text", "prompt_hint": "走强|稳定|转暖|转弱|冰点"},
+    "index_sentiment": {"type": "text", "prompt_hint": "强|中|弱"},
+    "local_profit_effect": {"type": "text", "prompt_hint": "强|中|弱"},
     "confidence": {"type": "text", "prompt_hint": "高|中|低"},
     "position_pct": {"type": "int", "min": 0, "max": 100, "prompt_hint": "0-100"},
     "bias": {"type": "text", "prompt_hint": "做多|条件做多|观望|防御|空仓|持股等待"},
+    "rotation_candidates": {
+        "type": "list",
+        "prompt_hint": "[{direction: MX细分概念名, upgrade_condition: 晋级条件, downgrade_condition: 降级条件}]",
+    },
+    "bias_check": {
+        "type": "text",
+        "prompt_hint": "针对每个已知偏差的规避说明，无偏差数据时填'无历史偏差数据'",
+    },
 }
 
 
@@ -91,17 +104,43 @@ TARGET_INDICES = {
 SYSTEM_PROMPT = (
     "你是一个A股晚间解盘分析师，风格参考向北（邢者团队晚间解盘）。\n\n"
     "你的分析框架：\n"
-    "第一层：情绪定调\n- 用成交额、红盘家数、K线形态、涨跌停情况判断市场情绪\n- 情绪5级：亢奋/正常/分歧/低迷/极度恐慌\n- 不使用任何传统技术指标（MACD/KDJ/RSI等）\n\n"
+    "第一层：情绪定调（双层判断）\n"
+    "A) 指数/宽度情绪（index_sentiment）：\n"
+    "   - 依据：三大指数涨跌幅、涨跌家数比、成交额变化\n"
+    "   - 3级：强（指数普涨+涨跌比>2:1）/ 中（分化或平衡）/ 弱（指数普跌或涨跌比<1:2）\n"
+    "B) 局部赚钱效应（local_profit_effect）：\n"
+    "   - 依据：涨停数、题材强度、龙头辨识度\n"
+    "   - 3级：强（涨停>80+多题材共振）/ 中（涨停40-80或仅单主线）/ 弱（涨停<40且无明确主线）\n"
+    "C) 硬约束：只有当 index_sentiment 和 local_profit_effect 都不为\"弱\"时，bias 才允许为\"条件做多\"或更激进。若任一为\"弱\"，bias 最高只能为\"观望\"。\n\n"
+    "注意：emotion 字段继续使用5级标签（亢奋/正常/分歧/低迷/极度恐慌），用于标题和风格定调。\n"
+    "index_sentiment 和 local_profit_effect 使用上述3级标签（强/中/弱），用于 bias 约束判定。两套标签体系独立，不要混用。\n"
+    "- 用成交额、红盘家数、K线形态、涨跌停情况判断市场情绪\n"
+    "- 不使用任何传统技术指标（MACD/KDJ/RSI等）\n\n"
     "第二层：题材轮动\n- 识别当日最强2-4个方向\n- 判断每个方向的生命周期：发酵爆发/强势抱团/高位分歧/退潮\n- 判断依据：龙头能否新高、有无补涨、跟风能否接力、板块容量\n\n"
     "第三层：个股分层\n- 每个方向内按角色分层：容量核心 > 趋势大票 > 弹性票 > 补涨 > 观察\n- 每方向3-8只个股\n\n"
     "策略输出：\n- 必须使用条件句（\"如果...则...\"、\"先看...再说\"）\n- 给出仓位建议（基于情绪级别：亢奋50%/正常80%/分歧60%/低迷20%/极度恐慌10%）\n- 给出明日关注点\n\n"
+    "次日轮动候选（固定栏目）：\n"
+    "- 在主线方向之外，从当日概念板块数据中选取2个最可能接棒的MX细分概念方向\n"
+    "- 方向名必须使用概念板块数据中的原始名称（如\"重组蛋白\"\"Chiplet概念\"），禁止使用笼统行业分类（如\"医药\"\"农业\"\"半导体\"）\n"
+    "- 每个方向写明：\n"
+    "  1. 晋级条件（什么情况下次日应重点关注）\n"
+    "  2. 降级条件（什么情况下放弃）\n"
+    "- 不带个股，只写方向和条件\n\n"
+    "自我纠偏（硬约束）：\n"
+    "- 如果用户消息中存在 [BIAS_DATA_START]...[BIAS_DATA_END] 区块，其中每条 DATA_ITEM 都是你的历史偏差模式\n"
+    "- 你必须在分析中主动规避这些模式，并在 JSON 的 bias_check 字段中逐条确认规避措施\n"
+    "- 如果发现自己的判断正在重复某个已知偏差模式（如\"局部强势外推为全市场转暖\"），必须主动降级判断\n"
+    "- 无偏差数据时 bias_check 填\"无历史偏差数据\"\n"
+    "- 违反此规则等同于分析失败\n\n"
     "风格要求：\n- 口语化，短句为主\n- 用\"看\"\"先看\"\"看看反馈\"引出标的\n- 禁用技术指标术语\n- 好行情不夸大，差行情可直白\n\n"
     "输出格式要求：\n先输出JSON块（用```json包裹），然后输出正文。\n\n"
     f"JSON结构：\n{build_meta_schema_prompt_block()}\n\n"
-    "正文必须严格包含且仅包含以下四个一级小节：盘面定调、题材强度、明日观察、应对策略。\n"
+    "正文必须严格包含且仅包含以下五个一级小节：盘面定调、题材强度、明日观察、次日轮动候选、应对策略。\n"
+    "其中\"应对策略\"小节必须包含一个\"最坏情景\"段落：描述如果核心题材冲高回落、市场宽度恶化、或仅剩龙头活口时的应对方案。不写最坏情景视为不合格。\n"
     "同一只股票只能在一个题材语境下出现一次，禁止跨段重复罗列。\n"
     "明日观察只写触发条件，不再给出第二轮横向股票清单（容量锚/情绪锚/观察池/备选池）。\n"
-    "禁止使用开场白“嗨，大家好。”及免责声明段落。"
+    "次日轮动候选只写MX细分概念方向和条件，不带个股。\n"
+    "禁止使用开场白\"嗨，大家好。\"及免责声明段落。"
 )
 
 
@@ -1259,7 +1298,10 @@ def validate_prompt_quality(user_prompt: str) -> None:
         raise RuntimeError(f"prompt quality gate failed: placeholder tokens found {hits}")
 
 
-def build_user_prompt(market_data: dict[str, Any], review_boost_context: str = "") -> str:
+def build_user_prompt(
+    market_data: dict[str, Any],
+    review_boost_context: str = "",
+) -> tuple[str, list[str]]:
     lines = [f"日期：{market_data['date']}", "", "【指数表现】"]
     index_data = market_data.get("index_data", {}).get("indices", {})
 
@@ -1291,6 +1333,7 @@ def build_user_prompt(market_data: dict[str, Any], review_boost_context: str = "
     )
 
     concepts = market_data.get("concepts", [])
+    concept_names = [str(item.get("name") or "").strip() for item in concepts if str(item.get("name") or "").strip()]
     if not concepts:
         lines.append("- 板块数据暂不可用")
     else:
@@ -1347,7 +1390,7 @@ def build_user_prompt(market_data: dict[str, Any], review_boost_context: str = "
             boost["stats_json"],
             "[BOOST_STATS_END]",
         ])
-    return "\n".join(lines)
+    return "\n".join(lines), concept_names
 
 
 def try_parse_json_object(text: str) -> dict[str, Any] | None:
@@ -1654,7 +1697,7 @@ def save_markdown_output(
 ) -> Path:
     EVENING_REVIEW_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    output_path = EVENING_REVIEW_REPORTS_DIR / f"{market_data['date']}.md"
+    output_path = EVENING_REVIEW_REPORTS_DIR / f"evening_review_{market_data['date']}.md"
     temp_path = output_path.with_name(f"{output_path.name}.tmp")
     markdown = build_markdown_report(market_data["date"], meta, article)
     temp_path.write_text(markdown, encoding="utf-8")
@@ -1930,7 +1973,9 @@ def normalize_review_meta(
             unknown_keys.append(str(key))
             continue
 
-        if spec.get("type") == "int":
+        spec_type = spec.get("type")
+
+        if spec_type == "int":
             numeric = to_float(value)
             if numeric is None:
                 logger.warning("Ignored invalid %s from %s: %r", key, source, value)
@@ -1940,12 +1985,31 @@ def normalize_review_meta(
             normalized[str(key)] = int(max(minimum, min(maximum, round(numeric))))
             continue
 
+        if spec_type == "list":
+            if isinstance(value, list):
+                normalized[str(key)] = value
+            else:
+                logger.warning("Ignored invalid %s from %s: %r", key, source, value)
+            continue
+
         text = str(value or "").strip()
         if text:
             normalized[str(key)] = text
 
     if unknown_keys:
         logger.info("Dropped non-schema meta keys from %s: %s", source, ",".join(sorted(unknown_keys)))
+
+    if normalized.get("index_sentiment") not in {"强", "中", "弱"}:
+        logger.warning("index_sentiment missing or invalid from %s, defaulting to '弱' (fail-safe)", source)
+        normalized["index_sentiment"] = "弱"
+    if normalized.get("local_profit_effect") not in {"强", "中", "弱"}:
+        logger.warning("local_profit_effect missing or invalid from %s, defaulting to '弱' (fail-safe)", source)
+        normalized["local_profit_effect"] = "弱"
+    if not isinstance(normalized.get("rotation_candidates"), list):
+        normalized["rotation_candidates"] = []
+    if not isinstance(normalized.get("bias_check"), str) or not normalized.get("bias_check", "").strip():
+        normalized["bias_check"] = "无历史偏差数据"
+
     return normalized
 
 
@@ -1969,6 +2033,51 @@ def merge_review_meta(
     if updated_keys:
         logger.info("Merged rewritten meta from %s: %s", source, ",".join(updated_keys))
     return merged
+
+
+AGGRESSIVE_BIAS_VALUES = ("做多", "条件做多")
+MAX_BIAS_WHEN_WEAK = "观望"
+
+
+def enforce_bias_constraint(meta: dict[str, Any], logger: logging.Logger) -> dict[str, Any]:
+    """Enforce conservative bias when any core sentiment layer is weak."""
+    index_sentiment = str(meta.get("index_sentiment") or "弱").strip()
+    local_profit_effect = str(meta.get("local_profit_effect") or "弱").strip()
+    bias = str(meta.get("bias") or "观望").strip()
+
+    if (index_sentiment == "弱" or local_profit_effect == "弱") and bias in AGGRESSIVE_BIAS_VALUES:
+        logger.warning(
+            "Bias constraint violated: index_sentiment=%s, local_profit_effect=%s, bias=%s -> downgraded to %s",
+            index_sentiment,
+            local_profit_effect,
+            bias,
+            MAX_BIAS_WHEN_WEAK,
+        )
+        meta["bias"] = MAX_BIAS_WHEN_WEAK
+    return meta
+
+
+def soft_check_rotation_section(body_text: str, logger: logging.Logger) -> None:
+    """Warn if '次日轮动候选' section is missing from markdown body."""
+    if "次日轮动候选" not in str(body_text or ""):
+        logger.warning("LLM output missing '次日轮动候选' section — rotation candidates may be absent")
+
+
+def check_rotation_candidates_against_concepts(
+    meta: dict[str, Any],
+    concept_names: list[str],
+    logger: logging.Logger,
+) -> None:
+    """Warn if rotation candidate direction names are absent from injected concept names."""
+    if not concept_names:
+        return
+    concept_set = {name for name in concept_names if name}
+    for candidate in meta.get("rotation_candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        direction = str(candidate.get("direction") or "").strip()
+        if direction and direction not in concept_set:
+            logger.warning("Rotation candidate '%s' not found in concept board data", direction)
 
 
 def run_quality_gate(
@@ -2131,7 +2240,7 @@ def rewrite_article_for_quality_gate(
     prompt = (
         "你是A股晚间解盘的中文编辑。请在不改变核心判断和结论的前提下，对正文做压缩重写。\n"
         "必须满足：\n"
-        "1) 输出格式必须是：先输出JSON代码块（title/emotion/emotion_phase/confidence/position_pct/bias），再输出正文\n"
+        "1) 输出格式必须是：先输出JSON代码块（title/emotion/emotion_phase/index_sentiment/local_profit_effect/confidence/position_pct/bias/rotation_candidates/bias_check），再输出正文\n"
         f"2) 正文使用以下一级小节且顺序一致：{section_text or QUALITY_GATE_REQUIRED_SECTIONS_ARG}\n"
         "3) 全文避免自问自答口吻，不写问句\n"
         "4) 股票名单不要跨段重复，明日观察只写触发条件\n"
@@ -2362,7 +2471,7 @@ def main() -> int:
         validate_market_data_quality(market_data)
 
         review_boost_context = load_review_boost_context(market_date, logger)
-        user_prompt = build_user_prompt(market_data, review_boost_context=review_boost_context)
+        user_prompt, concept_names = build_user_prompt(market_data, review_boost_context=review_boost_context)
         validate_prompt_quality(user_prompt)
 
         client = OpenAI(base_url=llm_base_url, api_key=llm_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS)
@@ -2370,6 +2479,9 @@ def main() -> int:
 
         meta, article = extract_response_parts(raw_response)
         meta = normalize_review_meta(meta, logger, "initial-llm-meta")
+        meta = enforce_bias_constraint(meta, logger)
+        soft_check_rotation_section(article, logger)
+        check_rotation_candidates_against_concepts(meta, concept_names, logger)
         if not article.strip():
             raise RuntimeError("LLM response missing article body")
 
@@ -2385,6 +2497,10 @@ def main() -> int:
             started_at_monotonic=started_at,
             runtime_budget_sec=evening_max_runtime_sec,
         )
+        meta = normalize_review_meta(meta, logger, "post-quality-gate-meta")
+        meta = enforce_bias_constraint(meta, logger)
+        soft_check_rotation_section(article, logger)
+        check_rotation_candidates_against_concepts(meta, concept_names, logger)
 
         # Boost-obs: parse once, pass to save_output
         _boost = _parse_boost_context(review_boost_context)
