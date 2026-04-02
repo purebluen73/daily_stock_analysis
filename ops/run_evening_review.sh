@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Thin wrapper — all orchestration (including Pool B update) is inside evening_review.py.
+# Do NOT add Pool B triggers here.
 set -euo pipefail
 
 PROJECT_DIR="/opt/daily_stock_analysis"
@@ -9,4 +11,4 @@ QUALITY_GATE_MODE="${EVENING_QUALITY_GATE_MODE:-A}"
 
 cd "$PROJECT_DIR"
 exec /usr/bin/timeout --signal=TERM --kill-after=30s "$TIMEOUT_SEC" \
-  "$PY_BIN" "$TARGET_SCRIPT" --quality-gate-mode "$QUALITY_GATE_MODE"
+  "$PY_BIN" "$TARGET_SCRIPT" --quality-gate-mode "$QUALITY_GATE_MODE" "$@"

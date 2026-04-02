@@ -147,3 +147,115 @@ def build_rotation_pool(
     ROTATION_POOL_PATH.parent.mkdir(parents=True, exist_ok=True)
     ROTATION_POOL_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return payload
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Three-sub-pool state machine (added for REQ5)
+# ─────────────────────────────────────────────────────────────────────────────
+
+POOL_STATE_PATH = DATA_DIR / "rotation_pool_state.json"
+
+
+def _load_pool_state() -> dict:
+    try:
+        with open(POOL_STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"entries": {}, "updated_at": ""}
+
+
+def _save_pool_state(state: dict) -> None:
+    POOL_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = POOL_STATE_PATH.with_suffix(".tmp")
+    import os
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    with open(tmp, "rb") as f:
+        os.fsync(f.fileno())
+    os.replace(tmp, POOL_STATE_PATH)
+
+
+def update_pool_from_analysis(results: list, mail_concepts: list) -> dict:
+    """
+    Called by main_fusion after analysis loop.
+    Updates rotation_pool_state.json with wyckoff_phase, is_demon,
+    has_signal_today, last_signal_date for each analyzed stock.
+    Also runs exit-rule pruning on existing entries.
+    """
+    from core.rotation_strategy import evaluate_stock_for_pool, POOL_CONFIG
+
+    state = _load_pool_state()
+    entries: dict = state.get("entries", {})
+    now = datetime.now(SGT)
+    today_str = now.strftime("%Y-%m-%d")
+    mail_concept_set = set(str(c).strip() for c in mail_concepts if c)
+
+    # Update entries from analysis results
+    for item in results:
+        if not isinstance(item, dict) or item.get("is_error"):
+            continue
+        code = str(item.get("code", "")).strip()
+        if not code:
+            continue
+
+        wyckoff_phase = str(item.get("wyckoff_phase") or item.get("phase") or "").upper()
+        is_demon = bool(item.get("is_demon", False))
+        limit_up_count = int(item.get("limit_up_count_6d") or item.get("limit_up_count") or 0)
+        thresholds = item.get("thresholds") or item.get("dynamic_thresholds") or {}
+        last_decision = item.get("decision") or item.get("action") or ""
+        concept_tags = item.get("concept_tags") or item.get("concepts") or []
+        concept_in_mail = bool(mail_concept_set & set(str(c) for c in concept_tags))
+
+        has_signal = bool(item.get("has_signal") or last_decision in ("BUY", "WATCH", "buy", "watch"))
+
+        if code not in entries:
+            # Determine pool type for new entry
+            if is_demon and concept_in_mail:
+                pool_type = "demon"
+            elif wyckoff_phase in ("C", "D"):
+                pool_type = "low_buy"
+            else:
+                pool_type = "concept_momentum"
+
+            entries[code] = {
+                "code": code,
+                "name": item.get("name", code),
+                "pool_type": pool_type,
+                "entry_date": today_str,
+                "days_in_pool": 0,
+            }
+        else:
+            # Increment days_in_pool
+            entry_date = entries[code].get("entry_date", today_str)
+            try:
+                delta = (now.date() - datetime.strptime(entry_date, "%Y-%m-%d").date()).days
+            except Exception:
+                delta = entries[code].get("days_in_pool", 0)
+            entries[code]["days_in_pool"] = delta
+
+        entries[code].update({
+            "wyckoff_phase": wyckoff_phase,
+            "is_demon": is_demon,
+            "limit_up_count": limit_up_count,
+            "thresholds": thresholds,
+            "last_decision": last_decision,
+            "has_signal_today": has_signal,
+            "last_signal_date": today_str if has_signal else entries[code].get("last_signal_date", ""),
+            "concept_in_mail_concepts": concept_in_mail,
+            "updated_at": today_str,
+        })
+
+    # Prune entries that should exit
+    to_remove = []
+    for code, entry in entries.items():
+        pool_type = entry.get("pool_type", "low_buy")
+        eval_result = evaluate_stock_for_pool(entry, pool_type)
+        if eval_result["should_exit"]:
+            to_remove.append(code)
+
+    for code in to_remove:
+        del entries[code]
+
+    state["entries"] = entries
+    state["updated_at"] = today_str
+    _save_pool_state(state)
+    return state

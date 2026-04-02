@@ -48,6 +48,11 @@ MX_CONCEPT_STOCK_TOP_N = 5
 MX_CONCEPT_STOCK_TIMEOUT_SECONDS = 8.0
 DEFAULT_EVENING_MAX_RUNTIME_SEC = 5400
 MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS = float(DEFAULT_EVENING_MAX_RUNTIME_SEC)
+
+MX_DEMON_LIMIT_UP_STREAK_QUERY = "热门概念板块内连续涨停股（连板股）"
+MX_DEMON_RECENT_LIMIT_UP_QUERY = "热门概念板块内近5日涨停股"
+MX_DEMON_RECENT_DAYS = 5
+ROTATION_POOL_B_PATH = BASE_DIR / "data" / "rotation_pool_b.json"
 QUALITY_GATE_SCRIPT = BASE_DIR / "tools" / "evening_review_quality_gate.py"
 QUALITY_GATE_CONFIG = BASE_DIR / "tools" / "evening_review_quality_gate.config.json"
 QUALITY_GATE_TIMEOUT_SECONDS = 45
@@ -78,6 +83,22 @@ REVIEW_META_SCHEMA: dict[str, dict[str, Any]] = {
     "bias_check": {
         "type": "text",
         "prompt_hint": "针对每个已知偏差的规避说明，无偏差数据时填'无历史偏差数据'",
+    },
+    "demon_stocks": {
+        "type": "list",
+        "prompt_hint": "[{code,name,concept,limit_up_count,phase,current_height,identity,short_term_entry_condition,entry,stop_loss,target,circuit_breaker_line,valid_for_trading,reject_reasons,source_branches}]",
+    },
+    "meta_schema_version": {
+        "type": "text",
+        "prompt_hint": "evening_review.v2.1",
+    },
+    "operability_summary": {
+        "type": "text",
+        "prompt_hint": "{tradable_count:N, observe_only_count:N, rejected_count:N}",
+    },
+    "mx_branch_coverage": {
+        "type": "text",
+        "prompt_hint": "{limit_up_streak:{executed:true,row_count:N}, recent_limit_up:{executed:true,row_count:N}}",
     },
 }
 
@@ -117,7 +138,7 @@ SYSTEM_PROMPT = (
     "- 用成交额、红盘家数、K线形态、涨跌停情况判断市场情绪\n"
     "- 不使用任何传统技术指标（MACD/KDJ/RSI等）\n\n"
     "第二层：题材轮动\n- 识别当日最强2-4个方向\n- 判断每个方向的生命周期：发酵爆发/强势抱团/高位分歧/退潮\n- 判断依据：龙头能否新高、有无补涨、跟风能否接力、板块容量\n\n"
-    "第三层：个股分层\n- 每个方向内按角色分层：容量核心 > 趋势大票 > 弹性票 > 补涨 > 观察\n- 每方向3-8只个股\n\n"
+    "第三层：个股分层\n- 每个方向内按角色分层：容量核心 > 趋势大票 > 弹性票 > 补涨 > 情绪龙 > 观察\n- 情绪龙：该方向内的妖股/连板股，必须输出：连板数、威科夫phase、当前高度（几板）、短线参与条件（触发点+止损+目标）、熔断线\n- 情绪龙参与条件必须遵循可操作原则：给出具体entry/stop_loss/target，不只是温度计\n- 每方向3-8只个股\n\n"
     "策略输出：\n- 必须使用条件句（\"如果...则...\"、\"先看...再说\"）\n- 给出仓位建议（基于情绪级别：亢奋50%/正常80%/分歧60%/低迷20%/极度恐慌10%）\n- 给出明日关注点\n\n"
     "次日轮动候选（固定栏目）：\n"
     "- 在主线方向之外，从当日概念板块数据中选取2个最可能接棒的MX细分概念方向\n"
@@ -627,6 +648,194 @@ def fetch_mx_concept_stocks(
 
     logger.info("fetch_mx_concept_stocks concept=%s count=%s", concept_name, len(stocks))
     return stocks
+
+
+def _mx_query_demon(query: str, logger: logging.Logger, api_key: str, timeout: float = 15.0) -> list[dict[str, Any]]:
+    """Internal: run a single MX demon query and return raw stock rows."""
+    payload = {
+        "query": query,
+        "selectType": "个股",
+        "toolContext": {"callId": str(uuid.uuid4()), "userInfo": {"userId": api_key}},
+    }
+    headers = {"Content-Type": "application/json", "em_api_key": api_key}
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(MX_CONCEPT_URL, headers=headers, json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+    except Exception as exc:
+        logger.warning("_mx_query_demon failed query=%r: %s", query[:60], exc)
+        return []
+
+    data_node = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data_node, dict):
+        return []
+    result_node = {}
+    all_results = data_node.get("allResults")
+    if isinstance(all_results, dict):
+        r = all_results.get("result")
+        if isinstance(r, dict):
+            result_node = r
+    data_list = result_node.get("dataList", []) if isinstance(result_node, dict) else []
+    columns = result_node.get("columns", []) if isinstance(result_node, dict) else []
+    rows: list[dict[str, Any]] = []
+    if isinstance(data_list, list) and data_list:
+        column_map = build_mx_column_map(columns)
+        rows = [map_mx_row_fields(row, column_map) for row in data_list if isinstance(row, dict)]
+    if not rows:
+        rows = parse_markdown_table_rows(str(data_node.get("partialResults") or ""))
+    return rows
+
+
+def query_mx_limit_up_streak(concepts: list[dict[str, Any]], logger: logging.Logger, api_key: str = "") -> list[dict[str, Any]]:
+    """Branch 1: fetch 连板股 within hot concept sectors."""
+    if not api_key:
+        api_key = str(os.getenv("EM_API_KEY", "")).strip()
+    concept_names = "/".join(c.get("name", "") for c in concepts[:10] if c.get("name"))
+    query = f"{concept_names} {MX_DEMON_LIMIT_UP_STREAK_QUERY}"
+    rows = _mx_query_demon(query, logger, api_key)
+    results = []
+    for row in rows:
+        code = norm_code(str(pick_row_value(row, ("代码", "SECURITY_CODE", "证券代码", "code")) or "").strip())
+        name = str(pick_row_value(row, ("名称", "SECURITY_SHORT_NAME", "证券简称", "name")) or "").strip()
+        if not code or not name:
+            continue
+        limit_up_count = to_float(pick_row_value(row, ("连板数", "连续涨停", "连板", "limit_up_count"))) or 0
+        results.append({
+            "code": code, "name": name,
+            "limit_up_count": int(limit_up_count),
+            "source_branch": "limit_up_streak",
+        })
+    logger.info("query_mx_limit_up_streak count=%d", len(results))
+    return results
+
+
+def query_mx_recent_limit_up(concepts: list[dict[str, Any]], logger: logging.Logger, api_key: str = "", n_days: int = MX_DEMON_RECENT_DAYS) -> list[dict[str, Any]]:
+    """Branch 2: fetch 近N日涨停股 within hot concept sectors."""
+    if not api_key:
+        api_key = str(os.getenv("EM_API_KEY", "")).strip()
+    concept_names = "/".join(c.get("name", "") for c in concepts[:10] if c.get("name"))
+    query = f"{concept_names} 近{n_days}日涨停股"
+    rows = _mx_query_demon(query, logger, api_key)
+    results = []
+    for row in rows:
+        code = norm_code(str(pick_row_value(row, ("代码", "SECURITY_CODE", "证券代码", "code")) or "").strip())
+        name = str(pick_row_value(row, ("名称", "SECURITY_SHORT_NAME", "证券简称", "name")) or "").strip()
+        if not code or not name:
+            continue
+        limit_up_count = to_float(pick_row_value(row, ("连板数", "连续涨停", "连板", "limit_up_count"))) or 0
+        results.append({
+            "code": code, "name": name,
+            "limit_up_count": int(limit_up_count),
+            "source_branch": "recent_limit_up",
+        })
+    logger.info("query_mx_recent_limit_up count=%d", len(results))
+    return results
+
+
+def fetch_mx_demon_stocks(concepts: list[dict[str, Any]], logger: logging.Logger, api_key: str = "") -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Fetch demon stocks via dual-branch MX query. Returns (merged_list, branch_coverage)."""
+    if not api_key:
+        api_key = str(os.getenv("EM_API_KEY", "")).strip()
+
+    branch_coverage: dict[str, Any] = {
+        "limit_up_streak": {"executed": False, "row_count": 0, "error": None},
+        "recent_limit_up": {"executed": False, "row_count": 0, "error": None},
+    }
+
+    streak_results: list[dict[str, Any]] = []
+    recent_results: list[dict[str, Any]] = []
+
+    try:
+        streak_results = query_mx_limit_up_streak(concepts, logger, api_key)
+        branch_coverage["limit_up_streak"]["executed"] = True
+        branch_coverage["limit_up_streak"]["row_count"] = len(streak_results)
+    except Exception as exc:
+        branch_coverage["limit_up_streak"]["error"] = str(exc)
+        logger.error("query_mx_limit_up_streak failed: %s", exc)
+
+    try:
+        recent_results = query_mx_recent_limit_up(concepts, logger, api_key)
+        branch_coverage["recent_limit_up"]["executed"] = True
+        branch_coverage["recent_limit_up"]["row_count"] = len(recent_results)
+    except Exception as exc:
+        branch_coverage["recent_limit_up"]["error"] = str(exc)
+        logger.error("query_mx_recent_limit_up failed: %s", exc)
+
+    # Merge and deduplicate by code, preserving source_branches list
+    merged: dict[str, dict[str, Any]] = {}
+    for stock in streak_results + recent_results:
+        code = stock["code"]
+        if code not in merged:
+            merged[code] = {**stock, "source_branches": [stock["source_branch"]]}
+            del merged[code]["source_branch"]
+        else:
+            if stock["source_branch"] not in merged[code]["source_branches"]:
+                merged[code]["source_branches"].append(stock["source_branch"])
+            # Keep higher limit_up_count
+            if stock.get("limit_up_count", 0) > merged[code].get("limit_up_count", 0):
+                merged[code]["limit_up_count"] = stock["limit_up_count"]
+
+    demon_list = list(merged.values())
+    logger.info("fetch_mx_demon_stocks merged=%d branch_coverage=%s", len(demon_list), branch_coverage)
+    return demon_list, branch_coverage
+
+
+def validate_tradeability_hard(candidate: dict[str, Any], layer: str = "") -> dict[str, Any]:
+    """Hard tradeability validation for all tradeable layers.
+    Returns dict with valid_for_trading (bool) and reject_reasons (list[str]).
+    """
+    reject_reasons: list[str] = []
+
+    entry = to_float(candidate.get("entry"))
+    stop_loss = to_float(candidate.get("stop_loss"))
+    target = to_float(candidate.get("target"))
+    entry_condition = candidate.get("entry_condition") or candidate.get("short_term_entry_condition")
+
+    # Required fields
+    if not entry_condition:
+        reject_reasons.append("missing entry_condition")
+    if entry is None:
+        reject_reasons.append("missing entry price")
+    if stop_loss is None:
+        reject_reasons.append("missing stop_loss")
+    if target is None:
+        reject_reasons.append("missing target")
+
+    if entry is not None and stop_loss is not None and target is not None:
+        # Direction check
+        if entry <= stop_loss:
+            reject_reasons.append(f"entry({entry}) <= stop_loss({stop_loss}): invalid direction")
+        if target <= entry:
+            reject_reasons.append(f"target({target}) <= entry({entry}): no upside")
+
+        if entry > 0 and entry > stop_loss:
+            risk_pct = (entry - stop_loss) / entry * 100
+            if risk_pct < 1.5:
+                reject_reasons.append(f"stop too tight: risk={risk_pct:.1f}% < 1.5%")
+            if risk_pct > 10.0:
+                reject_reasons.append(f"stop too wide: risk={risk_pct:.1f}% > 10%")
+
+            reward_pct = (target - entry) / entry * 100 if target > entry else 0
+            if reward_pct < 4.0:
+                reject_reasons.append(f"reward too small: {reward_pct:.1f}% < 4%")
+
+            rr = reward_pct / risk_pct if risk_pct > 0 else 0
+            if rr < 1.8:
+                reject_reasons.append(f"RR={rr:.2f} < 1.8")
+
+    # Emotion dragon extra fields
+    if layer == "情绪龙":
+        for field in ("limit_up_count", "phase", "current_height", "circuit_breaker_line"):
+            if not candidate.get(field) and candidate.get(field) != 0:
+                reject_reasons.append(f"情绪龙 missing required field: {field}")
+        circuit_breaker = to_float(candidate.get("circuit_breaker_line"))
+        if circuit_breaker is not None and stop_loss is not None and circuit_breaker > stop_loss:
+            reject_reasons.append(f"circuit_breaker({circuit_breaker}) > stop_loss({stop_loss})")
+
+    valid = len(reject_reasons) == 0
+    return {"valid_for_trading": valid, "reject_reasons": reject_reasons}
+
 
 
 def normalize_cached_spot_data(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -1356,6 +1565,23 @@ def build_user_prompt(
 
     lines.extend(["", "请基于以上数据完成晚间复盘。", "要求严格按照系统提示输出：先给JSON块，再给正文。"])
 
+    # Inject demon_stocks structured block if available
+    demon_stocks = market_data.get("demon_stocks", [])
+    if demon_stocks:
+        lines.extend(["", "【情绪龙/妖股数据（双分支MX查询结果）】"])
+        for ds in demon_stocks[:10]:
+            lines.append(
+                f"- {ds.get('name','?')}({ds.get('code','?')}): "
+                f"连板数={ds.get('limit_up_count',0)}, "
+                f"来源={'/'.join(ds.get('source_branches',[]))}"
+            )
+        lines.extend([
+            "",
+            "请在题材强度分析中，对上述情绪龙/妖股按六层分层（容量核心/趋势大票/弹性票/补涨/情绪龙/观察）进行分析。",
+            "情绪龙层必须输出：连板数、phase、当前高度、短线参与条件（entry/stop_loss/target）、熔断线。",
+            "所有可交易标的必须包含 entry、stop_loss、target，不满足可操作条件的降级为观察。",
+        ])
+
     # Boost-obs patch: parse once and inject as structured mandatory constraints
     boost = _parse_boost_context(review_boost_context)
     if boost["context_used"] and boost["context_parse_ok"]:
@@ -1635,6 +1861,38 @@ def save_output(
 
     if boost is None:
         boost = _parse_boost_context("")
+    # Ensure meta_schema_version and demon_stocks are in meta
+    if "meta_schema_version" not in meta:
+        meta["meta_schema_version"] = "evening_review.v2.1"
+    if "demon_stocks" not in meta:
+        meta["demon_stocks"] = market_data.get("demon_stocks", [])
+    if "mx_branch_coverage" not in meta:
+        meta["mx_branch_coverage"] = market_data.get("mx_branch_coverage", {})
+    # Ensure stop_loss_price compat alias (v2.x dual-write)
+    for ds in meta.get("demon_stocks", []):
+        if isinstance(ds, dict) and "stop_loss" in ds and "stop_loss_price" not in ds:
+            ds["stop_loss_price"] = ds["stop_loss"]
+    # Run tradeability validation on demon_stocks
+    tradable_count = 0
+    observe_only_count = 0
+    rejected_count = 0
+    for ds in meta.get("demon_stocks", []):
+        if not isinstance(ds, dict):
+            continue
+        result = validate_tradeability_hard(ds, layer="情绪龙")
+        ds["valid_for_trading"] = result["valid_for_trading"]
+        ds["reject_reasons"] = result["reject_reasons"]
+        if result["valid_for_trading"]:
+            tradable_count += 1
+        else:
+            observe_only_count += 1
+            rejected_count += 1
+    meta["operability_summary"] = {
+        "tradable_count": tradable_count,
+        "observe_only_count": observe_only_count,
+        "rejected_count": rejected_count,
+    }
+
     payload = {
         "date": market_data["date"],
         "generated_at": dt.datetime.now(MARKET_TZ).isoformat(),
@@ -2397,6 +2655,7 @@ def notify_failure(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate A-share evening review and send to Telegram.")
     parser.add_argument("--dry-run", action="store_true", help="Print output instead of sending Telegram messages.")
+    parser.add_argument("--date", default="", help="Override trade date (YYYY-MM-DD). Defaults to today.")
     parser.add_argument(
         "--quality-gate-mode",
         default="",
@@ -2406,7 +2665,10 @@ def main() -> int:
 
     logger = setup_logger()
     started_at = time.monotonic()
-    market_date = dt.datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
+    if args.date:
+        market_date = args.date.strip()
+    else:
+        market_date = dt.datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
 
     try:
         runtime_cfg = load_runtime_config()
@@ -2462,11 +2724,21 @@ def main() -> int:
             ths_source_timeout_seconds=evening_max_runtime_sec,
         )
 
+        # Fetch demon stocks via dual-branch MX query
+        demon_stocks: list[dict] = []
+        mx_branch_coverage: dict = {}
+        try:
+            demon_stocks, mx_branch_coverage = fetch_mx_demon_stocks(concepts, logger, em_api_key)
+        except Exception as _demon_exc:
+            logger.warning("fetch_mx_demon_stocks failed (non-fatal): %s", _demon_exc)
+
         market_data = {
             "date": market_date,
             "index_data": index_data,
             "spot_data": {k: v for k, v in spot_data.items() if k != "spot_lookup"},
             "concepts": concepts,
+            "demon_stocks": demon_stocks,
+            "mx_branch_coverage": mx_branch_coverage,
         }
         validate_market_data_quality(market_data)
 
@@ -2532,6 +2804,17 @@ def main() -> int:
                 _boost_suffix = f" | bias:{_boost['bias_count']} theme_miss:{_boost['theme_miss_count']}"
             caption = f"🌙 {market_date} 晚间解盘{_boost_suffix}"
             send_telegram_document(tg_bot_token, tg_chat_id, markdown_path, logger, caption=caption)
+
+        # Auto-update rotation pool B after successful report
+        report_json_path = EVENING_REVIEW_REPORTS_DIR / f"{market_date}.json"
+        try:
+            from core.rotation_pool_b import update_rotation_pool_b_from_report
+            b_result = update_rotation_pool_b_from_report(report_json_path, logger)
+            logger.info("rotation_pool_b updated: trade_date=%s pool_size=%s",
+                        b_result.get("trade_date"), len(b_result.get("pool", [])))
+        except Exception as b_exc:
+            logger.error("rotation_pool_b update FAILED: %s", b_exc)
+            raise RuntimeError(f"rotation_pool_b update failed: {b_exc}") from b_exc
 
         logger.info("Evening review completed successfully for %s", market_date)
         return 0

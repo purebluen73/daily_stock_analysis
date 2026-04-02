@@ -415,6 +415,15 @@ def run(file_path="email_stocks.json", report_type="email"):
 
     duration = time.time() - start_time
 
+    # Feed analysis results back to rotation pool A state
+    if report_type == "email" and rotation_meta is not None:
+        try:
+            from core.rotation_pool import update_pool_from_analysis
+            update_pool_from_analysis(results, concepts)
+            print("🔁 轮换池A状态已更新")
+        except Exception as _rp_exc:
+            print(f"⚠️ 轮换池A状态更新失败(不影响主报告): {_rp_exc}")
+
     today = datetime.date.today()
     if report_type == "watchlist":
         report_name = f"{today.month}月{today.day}日自选股报告.md"
