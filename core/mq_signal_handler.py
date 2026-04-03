@@ -211,14 +211,25 @@ class MQSignalHandler:
         rank_result: Optional[dict],
     ) -> bool:
         if confidence < self.min_confidence:
+            logger.info(
+                f"[MQ] {code} BUY rejected — confidence {confidence} < "
+                f"min_confidence {self.min_confidence}"
+            )
             return False
 
         if code in self.exit_cooldown_set:
-            logger.info(f"[MQ] {code} in exit_cooldown — BUY rejected")
+            logger.info(
+                f"[MQ] {code} BUY rejected — in exit_cooldown "
+                f"(cooldown_size={len(self.exit_cooldown_set)})"
+            )
             return False
 
         if code not in self.intended_positions and len(self.intended_positions) >= self.max_positions:
-            logger.info(f"[MQ] {code} BUY rejected — at max {self.max_positions} positions")
+            logger.info(
+                f"[MQ] {code} BUY rejected — at max positions "
+                f"(current={len(self.intended_positions)}, max={self.max_positions}, "
+                f"existing={sorted(self.intended_positions.keys())})"
+            )
             return False
 
         buy_candidates = {}
@@ -226,6 +237,13 @@ class MQSignalHandler:
             buy_candidates = {c["code"]: c for c in rank_result.get("buy_candidates", []) if isinstance(c, dict)}
         in_candidates = code in buy_candidates
         if not in_candidates and confidence < self.rank_exempt_confidence:
+            candidate_preview = ",".join(sorted(buy_candidates.keys())[:5]) if buy_candidates else "none"
+            logger.info(
+                f"[MQ] {code} BUY rejected — not in rank buy_candidates and confidence "
+                f"{confidence} < rank_exempt_confidence {self.rank_exempt_confidence} "
+                f"(rank_result={'present' if rank_result else 'missing'}, "
+                f"candidate_count={len(buy_candidates)}, candidate_preview={candidate_preview})"
+            )
             return False
 
         base_weight = 1.0 / self.max_positions

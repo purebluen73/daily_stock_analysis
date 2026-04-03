@@ -8,6 +8,7 @@ import json
 import threading
 import sys # Added for restart
 import subprocess  # [V8.0] for force_review
+from queue import Empty, Full, Queue
 from data_fetcher import get_500day_csv, get_stock_name, get_stock_news, get_market_summary
 from stock_analyzer import StockTrendAnalyzer
 from concept_db import get_concept_tag
@@ -16,6 +17,35 @@ from core.config_loader import load_runtime_config, validate_config
 from core.metrics import inc, observe_ms, mark_success, get_snapshot
 from core.risk_control import apply_risk_policy
 from core.http_client import get_with_retry, post_file_with_retry, post_json_with_retry
+try:
+    from core.herd_signal_loader import load_herd_signal
+except Exception:
+    def load_herd_signal(max_staleness_days: int = 1):  # type: ignore[override]
+        signal_path = pathlib.Path("/opt/daily_stock_analysis/data/quant_herd_signal.json")
+        if not signal_path.exists():
+            return {
+                "signal": "WAIT",
+                "holding": [],
+                "layer2_candidates": [],
+                "uniqueness": {},
+                "_stale": True,
+                "stale": True,
+                "_stale_reason": "missing_signal_file",
+                "meta": {"exists": False},
+            }
+        try:
+            hs = json.loads(signal_path.read_text(encoding="utf-8"))
+            if not isinstance(hs, dict):
+                hs = {}
+        except Exception:
+            hs = {}
+        hs.setdefault("signal", "WAIT")
+        hs.setdefault("holding", [])
+        hs.setdefault("layer2_candidates", [])
+        hs.setdefault("uniqueness", {})
+        hs.setdefault("meta", {"exists": True})
+        hs.setdefault("stale", bool(hs.get("_stale", False)))
+        return hs
 
 config = load_runtime_config()
 BOT_TOKEN = config.get("TG_BOT_TOKEN")
@@ -42,6 +72,16 @@ current_offset = 0  # [Ver 6.9 Fix] Global offset for cmd_restart
 is_running = False
 last_run_time = None
 last_run_count = 0
+MAX_JOB_QUEUE_SIZE = 5
+cancel_event = threading.Event()
+state_lock = threading.Lock()
+job_queue = Queue(maxsize=MAX_JOB_QUEUE_SIZE)
+active_job = None
+worker_thread = None
+
+
+class TaskCancelledException(Exception):
+    """Raised when admin requests cancellation for active background job."""
 
 
 def classify_error(err: Exception) -> str:
@@ -185,43 +225,169 @@ def load_stocks():
 def save_stocks(data):
     with open("target_stocks.json", "w") as f: json.dump(data, f)
 
-def cmd_add(chat_id, codes):
+def _worker_alive() -> bool:
+    return worker_thread is not None and worker_thread.is_alive()
+
+
+def _queue_depth() -> int:
+    try:
+        return job_queue.qsize()
+    except Exception:
+        return 0
+
+
+def _snapshot_active_job():
+    with state_lock:
+        if not active_job:
+            return None
+        return dict(active_job)
+
+
+def _set_active_job(job_type, chat_id, total=0):
+    global active_job, is_running
+    with state_lock:
+        active_job = {
+            "type": str(job_type),
+            "chat_id": int(chat_id),
+            "started_at": time.time(),
+            "progress": 0,
+            "total": int(total or 0),
+            "detail": "",
+        }
+    is_running = True
+
+
+def _update_active_job(progress=None, total=None, detail=None):
+    with state_lock:
+        if not active_job:
+            return
+        if progress is not None:
+            active_job["progress"] = int(progress)
+        if total is not None:
+            active_job["total"] = int(total)
+        if detail is not None:
+            active_job["detail"] = str(detail)
+
+
+def _clear_active_job():
+    global active_job, is_running
+    with state_lock:
+        active_job = None
+    cancel_event.clear()
+    is_running = False
+
+
+def _check_cancel():
+    if cancel_event.is_set():
+        raise TaskCancelledException("任务已取消")
+
+
+def _drain_pending_jobs():
+    drained = 0
+    while True:
+        try:
+            job_queue.get_nowait()
+            job_queue.task_done()
+            drained += 1
+        except Empty:
+            break
+    return drained
+
+
+def _ensure_worker_for_heavy(chat_id):
+    if _worker_alive():
+        return True
+    send_message("❌ 后台任务线程未运行，请联系管理员或稍后重试", chat_id)
+    return False
+
+
+def _enqueue_job(chat_id, job_type, payload=None):
+    if not _ensure_worker_for_heavy(chat_id):
+        return False
+    job = {
+        "type": str(job_type),
+        "chat_id": int(chat_id),
+        "payload": payload or {},
+        "timestamp": time.time(),
+    }
+    try:
+        job_queue.put_nowait(job)
+    except Full:
+        send_message(f"⚠️ 任务队列已满（最多{MAX_JOB_QUEUE_SIZE}个），请稍后重试", chat_id)
+        return False
+    send_message(
+        f"✅ 任务已入队: `{job_type}`\n📦 当前队列长度: {_queue_depth()}",
+        chat_id,
+    )
+    return True
+
+
+def _add_codes_impl(chat_id, codes, allow_cancel=False):
+    if isinstance(codes, str):
+        codes = [codes]
+    codes = [c.strip() for c in codes if str(c).strip()]
     if not codes:
         return send_message("❌ 请提供股票代码\n用法: `/add 600519 000001`", chat_id)
-    
-    # [Ver 6.5] Support batch add
-    if isinstance(codes, str): codes = [codes] 
-    
+
+    total = len(codes)
+    _update_active_job(total=total, progress=0, detail="开始校验股票代码")
     data = load_stocks()
     current_codes = data.get("codes", [])
     added = []
-    
-    for code in codes:
-        code = code.strip()
+    invalid = 0
+    duplicated = 0
+
+    for idx, code in enumerate(codes, 1):
+        if allow_cancel:
+            _check_cancel()
+        _update_active_job(progress=idx, detail=f"校验 {code}")
         if not code.isdigit() or len(code) != 6:
+            invalid += 1
             send_message(f"⚠️ `{code}` 格式错误，已跳过", chat_id)
             continue
         if code in current_codes:
+            duplicated += 1
             continue
-            
-        # Verify stock validity
+
         name = get_stock_name(code)
-        if name == code: # Basic check failure
-             send_message(f"⚠️ `{code}` 无法获取名称/已退市，跳过", chat_id)
-             continue
-             
+        if allow_cancel:
+            _check_cancel()
+        if name == code:
+            invalid += 1
+            send_message(f"⚠️ `{code}` 无法获取名称/已退市，跳过", chat_id)
+            continue
+
         current_codes.append(code)
-        added.append(f"{name}")
-        
+        added.append(name)
+
     if not added:
         stock_count = len(current_codes)
-        return send_message(f"⚠️ 未添加任何新股票 (全重复或无效)\n当前监控: {stock_count} 只", chat_id)
-        
+        return send_message(
+            f"⚠️ 未添加任何新股票 (重复: {duplicated}, 无效: {invalid})\n当前监控: {stock_count} 只",
+            chat_id,
+        )
+
     data["codes"] = current_codes
     save_stocks(data)
-    
-    msg = f"✅ 批量添加成功 ({len(added)}):\n" + ", ".join(added) + f"\n\n当前监控: {len(current_codes)} 只"
+    msg = (
+        f"✅ 批量添加成功 ({len(added)}):\n"
+        + ", ".join(added)
+        + f"\n\n当前监控: {len(current_codes)} 只"
+    )
     send_message(msg, chat_id)
+
+
+def cmd_add(chat_id, codes):
+    if not codes:
+        return send_message("❌ 请提供股票代码\n用法: `/add 600519 000001`", chat_id)
+
+    if isinstance(codes, str):
+        codes = [codes]
+    codes = [c.strip() for c in codes if str(c).strip()]
+    if len(codes) >= 2:
+        return _enqueue_job(chat_id, "add_batch", {"codes": codes, "total": len(codes)})
+
+    return _add_codes_impl(chat_id, codes, allow_cancel=False)
 
 def cmd_remove(chat_id, codes):
     if not codes:
@@ -388,85 +554,157 @@ def cmd_market(chat_id):
     except Exception as e:
         send_message(f"❌ 获取失败: {e}", chat_id)
 
-def cmd_run(chat_id):
-    global is_running, last_run_time, last_run_count
-    if is_running:
-        return send_message("⚠️ 分析正在进行中，请稍候...", chat_id)
-    def run_analysis():
-        global is_running, last_run_time, last_run_count
-        is_running = True
+def _run_analysis_impl(chat_id):
+    global last_run_time, last_run_count
+    inc("bot.run.total")
+    run_t0 = time.time()
+    _check_cancel()
+    task_notice(chat_id, "已接收", "run", eta="~2-6min", detail="即将扫描邮件情报")
+    send_message("📧 *邮件分析模式*\n\n1️⃣ 扫描邮件情报...", chat_id)
+    _update_active_job(detail="扫描邮件情报")
+    import auto_feed
+    import importlib
+    importlib.reload(auto_feed)
+    _check_cancel()
+    auto_feed.main()
+    _check_cancel()
+
+    email_count = 0
+    if os.path.exists("email_stocks.json"):
         try:
-            inc("bot.run.total")
-            run_t0 = time.time()
-            task_notice(chat_id, "已接收", "run", eta="~2-6min", detail="即将扫描邮件情报")
-            send_message("📧 *邮件分析模式*\n\n1️⃣ 扫描邮件情报...", chat_id)
-            import auto_feed
-            import importlib
-            importlib.reload(auto_feed)
-            auto_feed.main()
-            
-            email_count = 0
-            if os.path.exists("email_stocks.json"):
-                try:
-                    with open("email_stocks.json") as f:
-                        email_count = len(json.load(f).get("codes", []))
-                except: pass
-            
-            task_notice(chat_id, "执行中", "run", eta="~1-5min", detail=f"分析 {email_count} 只邮件股票")
-            send_message(f"2️⃣ 分析 {email_count} 只邮件股票...", chat_id)
-            
-            import main_fusion
-            importlib.reload(main_fusion)
-            filename = main_fusion.run()
-            
-            last_run_time = datetime.datetime.now()
-            last_run_count = email_count
-            
-            elapsed = int(time.time() - run_t0)
-            observe_ms("bot.run.ms", elapsed * 1000)
-            mark_success("bot.run")
-            send_message(f"✅ *邮件分析完成!*\n📈 共分析 {email_count} 只邮件股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`", chat_id)
+            with open("email_stocks.json") as f:
+                email_count = len(json.load(f).get("codes", []))
+        except Exception:
+            pass
+
+    _update_active_job(total=email_count, progress=0, detail=f"分析 {email_count} 只邮件股票")
+    task_notice(chat_id, "执行中", "run", eta="~1-5min", detail=f"分析 {email_count} 只邮件股票")
+    send_message(f"2️⃣ 分析 {email_count} 只邮件股票...", chat_id)
+    _check_cancel()
+
+    import main_fusion
+    importlib.reload(main_fusion)
+    filename = main_fusion.run()
+    _check_cancel()
+
+    last_run_time = datetime.datetime.now()
+    last_run_count = email_count
+    elapsed = int(time.time() - run_t0)
+    observe_ms("bot.run.ms", elapsed * 1000)
+    mark_success("bot.run")
+    send_message(
+        f"✅ *邮件分析完成!*\n📈 共分析 {email_count} 只邮件股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`",
+        chat_id,
+    )
+
+
+def _watchlist_analysis_impl(chat_id):
+    inc("bot.watchlist.total")
+    run_t0 = time.time()
+    data = load_stocks()
+    codes = data.get("codes", [])
+    if not codes:
+        send_message("📭 监控列表为空\n使用 `/add 600519` 添加股票", chat_id)
+        return
+
+    _update_active_job(total=len(codes), progress=0, detail=f"分析 {len(codes)} 只监控股票")
+    task_notice(chat_id, "已接收", "watchlist", eta="~2-6min", detail=f"分析 {len(codes)} 只监控股票")
+    send_message(f"📋 *监控列表分析模式*\n\n正在分析 {len(codes)} 只监控股票...", chat_id)
+    _check_cancel()
+
+    import main_fusion
+    import importlib
+    importlib.reload(main_fusion)
+    filename = main_fusion.run_watchlist()
+    _check_cancel()
+
+    elapsed = int(time.time() - run_t0)
+    observe_ms("bot.watchlist.ms", elapsed * 1000)
+    mark_success("bot.watchlist")
+    send_message(
+        f"✅ *监控列表分析完成!*\n📈 共分析 {len(codes)} 只股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`",
+        chat_id,
+    )
+
+
+def _run_job(job):
+    job_type = job.get("type")
+    chat_id = int(job.get("chat_id"))
+    payload = job.get("payload", {})
+    if job_type == "run":
+        _run_analysis_impl(chat_id)
+        return
+    if job_type == "watchlist":
+        _watchlist_analysis_impl(chat_id)
+        return
+    if job_type == "add_batch":
+        _add_codes_impl(chat_id, payload.get("codes", []), allow_cancel=True)
+        return
+    send_message_plain(f"Unknown background job type: {job_type}", chat_id)
+
+
+def _worker_loop():
+    while True:
+        job = None
+        job_type = "unknown"
+        chat_id = None
+        try:
+            job = job_queue.get()
+            job_type = str(job.get("type", "unknown"))
+            chat_id = int(job.get("chat_id"))
+            payload = job.get("payload", {}) if isinstance(job.get("payload"), dict) else {}
+            total = int(payload.get("total", 0) or 0)
+            cancel_event.clear()
+            _set_active_job(job_type, chat_id, total=total)
+            _run_job(job)
+        except TaskCancelledException:
+            snap = _snapshot_active_job() or {}
+            progress = int(snap.get("progress", 0) or 0)
+            total = int(snap.get("total", 0) or 0)
+            prog_text = f" ({progress}/{total})" if total > 0 else ""
+            if chat_id is not None:
+                send_message(f"🛑 任务已取消: `{job_type}`{prog_text}", chat_id)
         except Exception as e:
-            inc("bot.run.fail")
-            cat = classify_error(e)
-            send_message(f"❌ 分析过程出错[{cat}]: {e}", chat_id)
+            print(f"[worker] job failed type={job_type} chat_id={chat_id}: {e}", flush=True)
+            try:
+                cat = classify_error(e)
+                if chat_id is not None:
+                    send_message(f"❌ 后台任务失败[{cat}]: {e}", chat_id)
+            except Exception:
+                pass
         finally:
-            is_running = False
-    # Remove Threading for stability
-    run_analysis()
+            _clear_active_job()
+            if job is not None:
+                try:
+                    job_queue.task_done()
+                except Exception:
+                    pass
+
+
+def start_worker():
+    global worker_thread
+    if _worker_alive():
+        return True
+    worker_thread = threading.Thread(target=_worker_loop, daemon=True, name="tg-heavy-worker")
+    worker_thread.start()
+    time.sleep(1)
+    if not worker_thread.is_alive():
+        print("❌ 后台任务线程启动失败", flush=True)
+        return False
+    print("✅ 后台任务线程已启动", flush=True)
+    return True
+
+
+def cmd_run(chat_id):
+    return _enqueue_job(chat_id, "run", {"total": 0})
+
 
 def cmd_watchlist(chat_id):
-    global is_running
-    if is_running:
-        return send_message("⚠️ 分析正在进行中，请稍候...", chat_id)
     data = load_stocks()
     codes = data.get("codes", [])
     if not codes:
         return send_message("📭 监控列表为空\n使用 `/add 600519` 添加股票", chat_id)
-    def run_watchlist_analysis():
-        global is_running
-        is_running = True
-        try:
-            inc("bot.watchlist.total")
-            run_t0 = time.time()
-            task_notice(chat_id, "已接收", "watchlist", eta="~2-6min", detail=f"分析 {len(codes)} 只监控股票")
-            send_message(f"📋 *监控列表分析模式*\n\n正在分析 {len(codes)} 只监控股票...", chat_id)
-            import main_fusion
-            import importlib
-            importlib.reload(main_fusion)
-            filename = main_fusion.run_watchlist()
-            elapsed = int(time.time() - run_t0)
-            observe_ms("bot.watchlist.ms", elapsed * 1000)
-            mark_success("bot.watchlist")
-            send_message(f"✅ *监控列表分析完成!*\n📈 共分析 {len(codes)} 只股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`", chat_id)
-        except Exception as e:
-            inc("bot.run.fail")
-            cat = classify_error(e)
-            send_message(f"❌ 分析过程出错[{cat}]: {e}", chat_id)
-        finally:
-            is_running = False
-    # Remove Threading for stability
-    run_watchlist_analysis()
+    return _enqueue_job(chat_id, "watchlist", {"total": len(codes)})
 
 # === 基础指令 ===
 def cmd_start(chat_id):
@@ -528,29 +766,26 @@ def cmd_restart(chat_id):
 
 
 def cmd_kill(chat_id):
-    """[紧急指令] 立即触发强制重启链路"""
+    """[紧急指令] 取消当前后台任务并清理等待队列"""
     if str(chat_id) != str(TG_CHAT_ID):
         return send_message("⛔ 权限不足", chat_id)
 
-    try:
-        with open(".force_restart", "w", encoding="utf-8") as f:
-            f.write(f"{datetime.datetime.now().isoformat()}|source=tg_bot|reason=admin_kill\n")
-    except Exception as e:
-        print(f"写入 .force_restart 失败: {e}")
+    snap = _snapshot_active_job()
+    drained = _drain_pending_jobs()
+    if snap:
+        cancel_event.set()
+        active_type = snap.get("type", "unknown")
+        send_message(
+            f"🛑 已请求取消任务: `{active_type}`\n🧹 已清理等待任务: {drained}",
+            chat_id,
+        )
+        return
 
-    send_message("🚨 收到 /kill，立即退出当前进程并触发守护重拉...", chat_id)
+    if drained > 0:
+        send_message(f"🧹 当前无运行任务，已清理等待任务: {drained}", chat_id)
+        return
 
-    global current_offset
-    if current_offset > 0:
-        try:
-            with open("bot_offset.json", "w") as f:
-                f.write(str(current_offset))
-        except Exception as e:
-            print(f"保存 offset 失败: {e}")
-
-    time.sleep(1)
-    sys.exit(0)
-
+    send_message("ℹ️ 当前没有运行中的后台任务", chat_id)
 
 def cmd_clear(chat_id):
     """[Ver 6.9] 清空积压消息队列，防止重启后刷屏"""
@@ -596,12 +831,33 @@ def cmd_status(chat_id):
     snapshot = get_snapshot()
     last = snapshot.get("last_success", {})
     counters = snapshot.get("counters", {})
+    active = _snapshot_active_job()
+    queue_len = _queue_depth()
+    worker_ok = _worker_alive()
+    cancel_flag = cancel_event.is_set()
+
+    job_text = "(idle)"
+    if active:
+        elapsed = int(time.time() - float(active.get("started_at", time.time())))
+        progress = int(active.get("progress", 0) or 0)
+        total = int(active.get("total", 0) or 0)
+        detail = str(active.get("detail", "") or "")
+        progress_text = f"{progress}/{total}" if total > 0 else "N/A"
+        job_text = f"{active.get('type', 'unknown')} | elapsed={elapsed}s | progress={progress_text}"
+        if detail:
+            job_text += f" | {detail}"
 
     msg = f"""
 ✅ *系统运行正常*
 ⏱️ 运行时长: {uptime}
 🧠 内存占用: {mem}
 📅 启动时间: {start_time.strftime('%Y-%m-%d %H:%M:%S')}
+
+🧵 *后台任务状态*
+- worker: {'alive' if worker_ok else 'dead'}
+- active_job: {job_text}
+- queue_length: {queue_len}
+- cancel_requested: {cancel_flag}
 
 📌 *最近成功任务*
 - run: {last.get('bot.run', 'N/A')}
@@ -759,19 +1015,24 @@ def cmd_quant_herd(chat_id):
         # Silently ignore unauthorized requests.
         return
 
-    signal_path = pathlib.Path("/opt/daily_stock_analysis/data/quant_herd_signal.json")
     try:
-        if not signal_path.exists():
+        hs = load_herd_signal(max_staleness_days=1)
+        if not isinstance(hs, dict):
+            hs = {}
+
+        meta = hs.get("meta", {}) if isinstance(hs.get("meta"), dict) else {}
+        if meta.get("exists") is False:
             send_message_plain("Herd signal not found. Run /opt/daily_stock_analysis/ops/run_quant_herd.sh first.", chat_id)
             return
 
-        hs = json.loads(signal_path.read_text(encoding="utf-8"))
         sig = hs.get("signal", "WAIT")
         holding = hs.get("holding", [])
         uni = hs.get("uniqueness", {}) if isinstance(hs.get("uniqueness"), dict) else {}
         l2 = hs.get("layer2_candidates", []) if isinstance(hs.get("layer2_candidates"), list) else []
         date_str = hs.get("date", "")
         gen_at = hs.get("generated_at", "")
+        stale = bool(hs.get("stale") or hs.get("_stale"))
+        source = str(hs.get("_source", "unknown") or "unknown")
 
         ratio = uni.get("ratio")
         ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
@@ -780,7 +1041,32 @@ def cmd_quant_herd(chat_id):
             f"Signal: {sig}",
             f"Holding: {', '.join(holding) if holding else '(none)'}",
             f"Uniqueness: {uni.get('status', 'N/A')} | ratio: {ratio_text}",
+            f"Source: {source} | Stale: {'YES' if stale else 'NO'}",
         ]
+        if stale:
+            stale_reason = str(hs.get("_stale_reason", "") or "")
+            stale_at = str(hs.get("_stale_at", "") or "")
+            if stale_reason:
+                lines.append(f"Stale reason: {stale_reason}")
+            if stale_at:
+                lines.append(f"Stale at: {stale_at}")
+
+        attempts = hs.get("_source_attempts", [])
+        if isinstance(attempts, list) and attempts:
+            attempt_parts = []
+            for item in attempts:
+                if not isinstance(item, dict):
+                    continue
+                src = str(item.get("source", "") or "?")
+                ok = "ok" if bool(item.get("ok", False)) else "fail"
+                err = str(item.get("error", "") or "")
+                if err:
+                    attempt_parts.append(f"{src}:{ok}({err})")
+                else:
+                    attempt_parts.append(f"{src}:{ok}")
+            if attempt_parts:
+                lines.append("Attempts: " + " | ".join(attempt_parts[:3]))
+
         if uni.get("top1"):
             lines.append(
                 f"Top1: {uni.get('top1_name', '')}({uni.get('top1')}) {float(uni.get('top1_amount', 0.0) or 0.0):.1f}亿"
@@ -925,4 +1211,7 @@ if __name__ == "__main__":
         print("❌ 请在 config.toml/.env 中配置 TG_BOT_TOKEN")
     else:
         register_commands()  # 启动时注册菜单
+        if not start_worker():
+            print("❌ worker 初始化失败，拒绝启动 polling")
+            sys.exit(1)
         poll()

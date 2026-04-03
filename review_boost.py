@@ -687,7 +687,7 @@ def save_review_boost(
     json_tmp.replace(json_path)
     logger.info("Saved review boost JSON to %s (valid=%s)", json_path, is_valid)
 
-    md_path = REVIEW_BOOST_REPORTS_DIR / f"{today_str}.md"
+    md_path = REVIEW_BOOST_REPORTS_DIR / f"review_boost_{today_str}.md"
     md_tmp = md_path.with_name(f"{md_path.name}.tmp")
     normalized_markdown = enforce_markdown_title_date(markdown, today_str)
     md_tmp.write_text(normalized_markdown, encoding="utf-8")
