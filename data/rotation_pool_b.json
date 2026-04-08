@@ -1,31 +1,31 @@
 {
-  "trade_date": "2026-04-02",
-  "generated_at": "2026-04-02 21:19:57",
-  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-04-02.json",
+  "trade_date": "2026-04-06",
+  "generated_at": "2026-04-06 21:03:51",
+  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-04-06.json",
   "meta_schema_version": "evening_review.v2.1",
   "operability_status": "actionable",
   "operability_summary": {
     "tradable_count": 0,
-    "observe_only_count": 5,
-    "rejected_count": 5
+    "observe_only_count": 3,
+    "rejected_count": 3
   },
   "pool": [
     {
-      "code": "603122",
-      "name": "合富中国",
+      "code": "002792",
+      "name": "通宇通讯",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
+      "entry_date": "2026-04-06",
       "days_in_pool": 0,
       "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "跌破昨日收盘价且30分钟内不能收回",
-      "target": "先看冲击连板，连板失败则冲高兑现",
+      "limit_up_count": 1,
+      "phase": "发酵期",
+      "stop_loss": "跌破今日涨停价3%离场",
+      "target": "次日看8%-12%溢价，强则看连板",
       "valid_for_trading": false,
       "reject_reasons": [
         "missing entry price",
@@ -33,26 +33,28 @@
         "missing target"
       ],
       "source_branches": [
-        "recent_limit_up"
+        "F5G概念",
+        "6G概念",
+        "WiFi"
       ],
-      "identity": "情绪龙"
+      "identity": "6G-F5G情绪龙"
     },
     {
-      "code": "002828",
-      "name": "贝肯能源",
+      "code": "600488",
+      "name": "津药药业",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
+      "entry_date": "2026-04-06",
       "days_in_pool": 0,
       "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "炸板且跌破日内均价线",
-      "target": "先看次日溢价，再看是否带动板块形成2板梯队",
+      "limit_up_count": 1,
+      "phase": "分歧后修复",
+      "stop_loss": "跌破今日涨停价4%离场",
+      "target": "先看次日5%-8%溢价，再看是否有二次加速",
       "valid_for_trading": false,
       "reject_reasons": [
         "missing entry price",
@@ -60,26 +62,26 @@
         "missing target"
       ],
       "source_branches": [
-        "recent_limit_up"
+        "昨日打二板以上表现"
       ],
-      "identity": "情绪龙"
+      "identity": "短线修复情绪龙"
     },
     {
-      "code": "000968",
-      "name": "蓝焰控股",
+      "code": "600487",
+      "name": "亨通光电",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
+      "entry_date": "2026-04-06",
       "days_in_pool": 0,
       "has_signal_today": false,
       "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "回落跌破开盘价",
-      "target": "看连板预期，不能连板则以日内强度兑现",
+      "phase": "强势趋势",
+      "stop_loss": "跌破今日收盘价3%离场",
+      "target": "先看前高附近反馈，强则看趋势延续",
       "valid_for_trading": false,
       "reject_reasons": [
         "missing entry price",
@@ -87,82 +89,29 @@
         "missing target"
       ],
       "source_branches": [
-        "recent_limit_up"
+        "F5G概念",
+        "量子通信"
       ],
-      "identity": "情绪龙"
-    },
-    {
-      "code": "000950",
-      "name": "重药控股",
-      "pool_type": "concept_momentum",
-      "score": 0.98,
-      "valid_for_pool": true,
-      "reject_reason": null,
-      "should_exit": false,
-      "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
-      "days_in_pool": 0,
-      "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "跌回昨日收盘价下方",
-      "target": "板块扩散下看冲高溢价",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
-      "source_branches": [
-        "recent_limit_up"
-      ],
-      "identity": "观察"
-    },
-    {
-      "code": "002038",
-      "name": "双鹭药业",
-      "pool_type": "concept_momentum",
-      "score": 0.98,
-      "valid_for_pool": true,
-      "reject_reason": null,
-      "should_exit": false,
-      "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
-      "days_in_pool": 0,
-      "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "不适用",
-      "target": "不适用",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
-      "source_branches": [
-        "recent_limit_up"
-      ],
-      "identity": "观察"
+      "identity": "通信链容量核心"
     }
   ],
   "all_candidates": [
     {
-      "code": "603122",
-      "name": "合富中国",
+      "code": "002792",
+      "name": "通宇通讯",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
+      "entry_date": "2026-04-06",
       "days_in_pool": 0,
       "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "跌破昨日收盘价且30分钟内不能收回",
-      "target": "先看冲击连板，连板失败则冲高兑现",
+      "limit_up_count": 1,
+      "phase": "发酵期",
+      "stop_loss": "跌破今日涨停价3%离场",
+      "target": "次日看8%-12%溢价，强则看连板",
       "valid_for_trading": false,
       "reject_reasons": [
         "missing entry price",
@@ -170,26 +119,28 @@
         "missing target"
       ],
       "source_branches": [
-        "recent_limit_up"
+        "F5G概念",
+        "6G概念",
+        "WiFi"
       ],
-      "identity": "情绪龙"
+      "identity": "6G-F5G情绪龙"
     },
     {
-      "code": "002828",
-      "name": "贝肯能源",
+      "code": "600488",
+      "name": "津药药业",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
+      "entry_date": "2026-04-06",
       "days_in_pool": 0,
       "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "炸板且跌破日内均价线",
-      "target": "先看次日溢价，再看是否带动板块形成2板梯队",
+      "limit_up_count": 1,
+      "phase": "分歧后修复",
+      "stop_loss": "跌破今日涨停价4%离场",
+      "target": "先看次日5%-8%溢价，再看是否有二次加速",
       "valid_for_trading": false,
       "reject_reasons": [
         "missing entry price",
@@ -197,26 +148,26 @@
         "missing target"
       ],
       "source_branches": [
-        "recent_limit_up"
+        "昨日打二板以上表现"
       ],
-      "identity": "情绪龙"
+      "identity": "短线修复情绪龙"
     },
     {
-      "code": "000968",
-      "name": "蓝焰控股",
+      "code": "600487",
+      "name": "亨通光电",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
+      "entry_date": "2026-04-06",
       "days_in_pool": 0,
       "has_signal_today": false,
       "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "回落跌破开盘价",
-      "target": "看连板预期，不能连板则以日内强度兑现",
+      "phase": "强势趋势",
+      "stop_loss": "跌破今日收盘价3%离场",
+      "target": "先看前高附近反馈，强则看趋势延续",
       "valid_for_trading": false,
       "reject_reasons": [
         "missing entry price",
@@ -224,65 +175,12 @@
         "missing target"
       ],
       "source_branches": [
-        "recent_limit_up"
+        "F5G概念",
+        "量子通信"
       ],
-      "identity": "情绪龙"
-    },
-    {
-      "code": "000950",
-      "name": "重药控股",
-      "pool_type": "concept_momentum",
-      "score": 0.98,
-      "valid_for_pool": true,
-      "reject_reason": null,
-      "should_exit": false,
-      "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
-      "days_in_pool": 0,
-      "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "跌回昨日收盘价下方",
-      "target": "板块扩散下看冲高溢价",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
-      "source_branches": [
-        "recent_limit_up"
-      ],
-      "identity": "观察"
-    },
-    {
-      "code": "002038",
-      "name": "双鹭药业",
-      "pool_type": "concept_momentum",
-      "score": 0.98,
-      "valid_for_pool": true,
-      "reject_reason": null,
-      "should_exit": false,
-      "concept_status": "ENTER",
-      "entry_date": "2026-04-02",
-      "days_in_pool": 0,
-      "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "发酵爆发",
-      "stop_loss": "不适用",
-      "target": "不适用",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
-      "source_branches": [
-        "recent_limit_up"
-      ],
-      "identity": "观察"
+      "identity": "通信链容量核心"
     }
   ],
-  "allowlist_size": 5,
-  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 0}, 'recent_limit_up': {'executed': True, 'row_count': 10}}"
+  "allowlist_size": 3,
+  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 1}, 'recent_limit_up': {'executed': True, 'row_count': 2}}"
 }
