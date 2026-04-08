@@ -311,6 +311,29 @@ class FusionStrategy:
 
         dynamic_thresholds = self._build_dynamic_thresholds(symbol, name, quant_data, history_csv)
         dt_meta = dynamic_thresholds.get("_meta", {})
+
+        # [V9.0] VWAP 数据提取与格式化
+        import numpy as _np
+        _vwap_raw = quant_data.get('vwap_data')
+        vwap_d = _vwap_raw if isinstance(_vwap_raw, dict) else {}
+        _VALID_ROLES = {'context_only', 'soft_reference', 'primary'}
+        _VALID_POSITIONS = {'above', 'below', 'at'}
+        _vwap_role = vwap_d.get('role') if vwap_d.get('role') in _VALID_ROLES else 'context_only'
+        _vwap_avail = vwap_d.get('available_periods')
+        _vwap_avail = list(_vwap_avail) if isinstance(_vwap_avail, (list, tuple)) else []
+        _vwap_avail = sorted(set(x for x in _vwap_avail if x in {5, 10, 20, 60, 120}))
+
+        def _fmt_vwap(key):
+            entry = vwap_d.get(key) or {}
+            if not entry.get('available', False):
+                return 'N/A (数据不足)'
+            v = entry.get('value')
+            b = entry.get('bias_pct')
+            p = entry.get('position', '')
+            p = p if p in _VALID_POSITIONS else 'at'
+            v_str = f"{v}" if isinstance(v, (int, float)) and _np.isfinite(v) else 'N/A'
+            b_str = f"{b:+.1f}%" if isinstance(b, (int, float)) and _np.isfinite(b) else 'N/A'
+            return f"{v_str}  乖离 {b_str}  [{p}]"
         used_fallback_literal = "true" if dt_meta.get("used_fallback") else "false"
 
         # [V8.0] 读取进化引擎记忆
@@ -414,6 +437,24 @@ class FusionStrategy:
         **普涨日检测 (NLP兜底)**:
         * 若 market_sentiment 含 "普涨/普反/全红/红盘4000" -> **启动"去弱留强"模式**：只做前排核心，杂毛一律降级。
         * 若 market_sentiment 含 "恐慌/冰点/股灾/A杀" -> **启动"全员熔断"模式**：禁止反核，强制空仓。
+
+        **【第三层A：VWAP资金成本层 (V9.0)】**
+        * VWAP排列: {vwap_d.get('alignment', 'N/A')}  (有效周期 {_vwap_avail}，价格在 {vwap_d.get('above_count', '?')}/{len(_vwap_avail)} 条VWAP上方)
+        * VWAP5(周):    {_fmt_vwap('vwap5')}
+        * VWAP10(半月): {_fmt_vwap('vwap10')}
+        * VWAP20(月):   {_fmt_vwap('vwap20')}
+        * VWAP60(季):   {_fmt_vwap('vwap60')}
+        * VWAP120(半年):{_fmt_vwap('vwap120')}
+        * 数据角色: [{_vwap_role}] {vwap_d.get('role_reason', '')}
+
+        **VWAP使用规则（严格按role执行，不得越权）**:
+        - [context_only] 妖股: VWAP仅作主力成本背景，**禁止**用VWAP乖离判断超买超卖，**禁止**用VWAP作止损依据
+        - [soft_reference] 情绪连板: VWAP5为本周游资成本软支撑，可作回踩参考，**不得**用中长周期VWAP乖离约束上涨空间
+        - [primary] 趋势/普通股: VWAP已替换MA作为支撑压力主要依据，**必须**在support_resistance_analysis中分析VWAP位置，并辅助确认Wyckoff阶段:
+          * Phase C/Spring: 价格短暂跌破VWAP60后收回 → Spring信号增强
+          * Phase D/SOS: 价格放量站上VWAP20 → 强度确认
+          * Phase E: above_count等于有效周期数 → 多头成本结构完整
+          * Distribution风险: VWAP60乖离>25% → 派发风险提示
 
         **【第三层B：战法映射 (Logic Mapping)】**
         * 连板高度: 近6天 {quant_data['limit_up_count_6d']} 板

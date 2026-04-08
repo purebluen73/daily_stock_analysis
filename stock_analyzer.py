@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Dict, Any
 import pandas as pd
+import math
 import numpy as np
 
 class TrendStatus(Enum):
@@ -51,6 +52,7 @@ class TrendAnalysisResult:
     is_demon: bool = False
     is_shrink_drop: bool = False
     semantic_tags: Dict[str, Any] = field(default_factory=dict)  # [V7.0] 身份核验与博弈边界
+    vwap_data: Dict[str, Any] = field(default_factory=dict)  # [V9.0] 多周期VWAP
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -72,7 +74,8 @@ class TrendAnalysisResult:
             'support_levels': [round(x, 2) for x in self.support_levels],
             'resistance_levels': [round(x, 2) for x in self.resistance_levels],
             'reasons': self.signal_reasons,
-            'semantic_tags': self.semantic_tags  # [V7.0] 身份核验与博弈边界
+            'semantic_tags': self.semantic_tags,  # [V7.0] 身份核验与博弈边界
+            'vwap_data': self.vwap_data,  # [V9.0]
         }
 
 class StockTrendAnalyzer:
@@ -131,8 +134,140 @@ class StockTrendAnalyzer:
         if result.volume_ratio_5d > 1.5: result.volume_status = VolumeStatus.HEAVY_VOLUME_UP
         elif result.volume_ratio_5d < 0.8: result.volume_status = VolumeStatus.SHRINK_VOLUME_DOWN
         
-        result.support_levels = [result.ma5, result.ma10]
-        
+        # ==================== [V9.0] 多周期 VWAP ====================
+        # 典型价：(H+L+2C)/4，A股收盘价加权（局部Series，不写入df）
+        _tp = (df['high'] + df['low'] + 2 * df['close']) / 4
+        _tp_vol = _tp * df['volume']  # 局部Series，不写入df
+
+        _vwap_periods = [5, 10, 20, 60, 120]
+        _vwap_vals = {}
+        _available_periods = []
+        _created_cols = []  # 白名单：本函数实际创建的列
+        _vwap_error = None  # 异常诊断字段
+        # 复权一致性检测：检查最大窗口内adj_factor是否发生变化
+        _consistency_warning = None
+        if 'adj_factor' in df.columns:
+            _adj_window = df['adj_factor'].iloc[-120:] if len(df) >= 120 else df['adj_factor']
+            if _adj_window.nunique() > 1:
+                _consistency_warning = 'price_adjusted_volume_raw: VWAP may be biased (adj_factor changed in window)'
+
+        try:
+            for _n in _vwap_periods:
+                _col = f'_VWAP{_n}'
+                if len(df) >= _n:
+                    _vol_sum = df['volume'].rolling(_n).sum().replace(0, np.nan)
+                    _vwap_series = _tp_vol.rolling(_n).sum() / _vol_sum
+                    df[_col] = _vwap_series
+                    _created_cols.append(_col)
+                    _v_raw = df[_col].iat[-1]
+                    # 有效性：必须是有限值且 > 0
+                    _is_valid = bool(np.isfinite(_v_raw) and _v_raw > 0)
+                    _v = float(_v_raw) if _is_valid else result.current_price
+                    if _is_valid:
+                        _available_periods.append(_n)
+                else:
+                    _v = result.current_price
+                    _is_valid = False
+
+                # position语义：above = price > VWAP = VWAP在价格下方 = 支撑
+                #               below = price < VWAP = VWAP在价格上方 = 压力
+                _bias = round((result.current_price - _v) / _v * 100, 1) if _v > 0 else 0.0
+                if result.current_price > _v * 1.005:
+                    _pos = 'above'
+                elif result.current_price < _v * 0.995:
+                    _pos = 'below'
+                else:
+                    _pos = 'at'
+                _vwap_vals[_n] = {
+                    'value': round(_v, 2),
+                    'bias_pct': _bias,
+                    'position': _pos,
+                    'available': _is_valid,
+                }
+
+            # 仅用有效周期计算排列，避免数据不足产生伪信号
+            _valid_positions = [_vwap_vals[_n]['position'] for _n in _available_periods]
+            _above_count = sum(1 for _p in _valid_positions if _p in ('above', 'at'))
+            _total_valid = len(_available_periods)
+
+            if _total_valid < 3:
+                _alignment = 'insufficient_data'
+            elif _above_count == _total_valid:
+                _alignment = '强多头VWAP排列'
+            elif _above_count >= math.ceil(_total_valid * 0.6):
+                _alignment = '多头VWAP排列'
+            elif _above_count == 0:
+                _alignment = '强空头VWAP排列'
+            else:
+                _alignment = '空头VWAP排列'
+
+        except Exception as _vwap_exc:
+            # 计算失败时强制重置全部周期，避免半成功状态污染
+            _fallback_entry = {'value': result.current_price, 'bias_pct': 0.0, 'position': 'at', 'available': False}
+            for _n in _vwap_periods:
+                _vwap_vals[_n] = _fallback_entry.copy()
+            _above_count = 0
+            _alignment = 'insufficient_data'
+            _available_periods = []
+            _vwap_error = type(_vwap_exc).__name__
+
+        finally:
+            # 只清理本函数实际创建的列（白名单驱动）
+            df.drop(columns=[c for c in _created_cols if c in df.columns], inplace=True, errors='ignore')
+        # ==================== [V9.0 VWAP计算结束] ====================
+
+        # [V9.0] 按股票类型分层设置支撑位
+        if result.is_demon:
+            # 妖股：完全保持原逻辑，VWAP不介入
+            _vwap_role = 'context_only'
+            _vwap_role_reason = '妖股情绪驱动，VWAP乖离无约束意义，仅供主力成本参考'
+            result.support_levels = [result.ma5, result.ma10]  # 原逻辑不变
+            _vwap_resist_extra = []
+        elif 2 <= result.limit_up_count_6d <= 3:
+            # 情绪连板：追加VWAP5作软支撑，保留MA5/MA10
+            _vwap_role = 'soft_reference'
+            _vwap_role_reason = '情绪连板，VWAP5为本周游资成本软支撑，中长周期VWAP乖离不作约束'
+            _v5 = _vwap_vals[5]['value']
+            if _v5 < result.current_price:
+                result.support_levels = [result.ma5, result.ma10, _v5]
+            else:
+                result.support_levels = [result.ma5, result.ma10]
+            _vwap_resist_extra = []
+        elif result.limit_up_count_6d >= 4:
+            # 高板情绪股（4板+，非妖股）：同soft_reference
+            _vwap_role = 'soft_reference'
+            _vwap_role_reason = '高板情绪股，VWAP5为本周游资成本软支撑，中长周期VWAP乖离不作约束'
+            _v5 = _vwap_vals[5]['value']
+            if _v5 < result.current_price:
+                result.support_levels = [result.ma5, result.ma10, _v5]
+            else:
+                result.support_levels = [result.ma5, result.ma10]
+            _vwap_resist_extra = []
+        else:
+            # 趋势/普通股：VWAP替换MA作为支撑压力主依据
+            _vwap_role = 'primary'
+            _vwap_role_reason = '趋势股，VWAP为机构资金成本，主导支撑压力判断'
+            # above/at → VWAP在价格下方 → 支撑，取最近2个（严格要求 < current_price）
+            _supports = sorted(
+                [_vwap_vals[_n]['value'] for _n in _available_periods
+                 if _vwap_vals[_n]['position'] in ('above', 'at')
+                 and _vwap_vals[_n]['value'] < result.current_price],
+                reverse=True
+            )[:2]
+            # fallback链：VWAP无效 → MA20 → MA10 → MA5，取第一个 < current_price 的
+            if not _supports:
+                for _fb in [result.ma20, result.ma10, result.ma5]:
+                    if isinstance(_fb, float) and np.isfinite(_fb) and _fb < result.current_price:
+                        _supports = [_fb]
+                        break
+            result.support_levels = _supports if _supports else [round(result.current_price * 0.95, 2)]
+            # below → VWAP在价格上方 → 压力，严格要求 > current_price
+            _vwap_resist_extra = sorted(
+                [_vwap_vals[_n]['value'] for _n in _available_periods
+                 if _vwap_vals[_n]['position'] == 'below'
+                 and _vwap_vals[_n]['value'] > result.current_price]
+            )[:1]
+
         # === [Ver 6.8] 智能压力位计算 v2.0 (威科夫 + 涨停链 + ATR) ===
         high_20d = df["high"].tail(20).max()
         high_60d = df["high"].tail(60).max() if len(df) >= 60 else high_20d
@@ -162,6 +297,15 @@ class StockTrendAnalyzer:
         else:
             result.resistance_levels = [round(float(high_20d), 2)]
         
+        # [V9.0] 趋势股：将 VWAP 压力位合并到 resistance_levels 前端
+        if _vwap_role == 'primary' and _vwap_resist_extra:
+            _merged = _vwap_resist_extra + result.resistance_levels
+            _deduped = []
+            for _rv in _merged:
+                if not any(abs(_rv - _x) / max(_x, 0.01) < 0.01 for _x in _deduped):
+                    _deduped.append(round(_rv, 2))
+            result.resistance_levels = _deduped
+
         if result.is_demon:
             if latest['is_limit_up'] or latest['pct_chg'] > 7.0:
                 result.buy_signal = BuySignal.HOLD 
@@ -200,9 +344,28 @@ class StockTrendAnalyzer:
         # 平台底 (Platform Pad) - 近5日最低收盘
         tags['platform_pad'] = round(float(df['close'].tail(5).min()), 2)
         
-        # 熔断价 (Stop Loss) - 妖股/连板用MA5，趋势股用MA20
+        # 熔断价 (Stop Loss) - 妖股/连板用MA5，趋势股用VWAP（含显式倒挂 fallback）
         if result.is_demon or result.limit_up_count_6d >= 2:
             tags['stop_loss_price'] = round(result.ma5, 2)
+        elif _vwap_role == 'primary':
+            # [V9.0] 趋势股止损价升级为 VWAP（含显式倒挂 fallback）
+            _sl_vwap = (
+                _vwap_vals[20]['value']
+                if result.trend_status == TrendStatus.BULL
+                else _vwap_vals[60]['value']
+            )
+            if _sl_vwap < result.current_price and np.isfinite(_sl_vwap):
+                tags['stop_loss_price'] = round(_sl_vwap, 2)
+            else:
+                # VWAP倒挂或无效，fallback链：MA20 → MA10 → MA5 → current_price*0.95
+                _set_sl = False
+                for _fb_sl in [result.ma20, result.ma10, result.ma5]:
+                    if isinstance(_fb_sl, float) and np.isfinite(_fb_sl) and _fb_sl < result.current_price:
+                        tags['stop_loss_price'] = round(_fb_sl, 2)
+                        _set_sl = True
+                        break
+                if not _set_sl:
+                    tags['stop_loss_price'] = round(result.current_price * 0.95, 2)
         else:
             tags['stop_loss_price'] = round(result.ma20, 2)
         
@@ -225,6 +388,25 @@ class StockTrendAnalyzer:
             tags['prev_status'] = "NORMAL (常态)"
         
         result.semantic_tags = tags
+
+        # [V9.0] 填充 vwap_data
+        result.vwap_data = {
+            'role': _vwap_role,
+            'role_reason': _vwap_role_reason,
+            'vwap5':   _vwap_vals[5],
+            'vwap10':  _vwap_vals[10],
+            'vwap20':  _vwap_vals[20],
+            'vwap60':  _vwap_vals[60],
+            'vwap120': _vwap_vals[120],
+            'above_count': _above_count,
+            'available_periods': _available_periods,
+            'alignment': _alignment,
+            'vwap5_extended':  abs(_vwap_vals[5]['bias_pct'])  > 8.0,
+            'vwap20_extended': abs(_vwap_vals[20]['bias_pct']) > 15.0,
+            'vwap60_extended': abs(_vwap_vals[60]['bias_pct']) > 25.0,
+            'vwap_error': _vwap_error,
+            'consistency_warning': _consistency_warning,
+        }
         # ==================== [V7.0 增量结束] ====================
         
         return result
