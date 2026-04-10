@@ -4,14 +4,126 @@ for MyQuant execution and account synchronization.
 """
 from __future__ import annotations
 
+import json
 import logging
 import multiprocessing as mp
+import os
 import re
+import subprocess as _sp
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+# --- Subprocess delegation constants ---
+_MQ_GMTRADE_PYTHON_DEFAULT = "/opt/daily_stock_analysis/venv_mq310/bin/python3"
+_MQ_WORKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_mq_subprocess_worker.py")
+_SUBPROCESS_PROTOCOL_VERSION = 1
+_RESULT_PREFIX = "__MQ_RESULT__"
+_WRITE_COMMANDS = frozenset({
+    "order_target_percent", "order_percent", "order_volume", "order_value",
+    "order_cancel", "order_cancel_all", "order_close_all",
+})
+_SENSITIVE_RE = re.compile(r"[0-9a-fA-F]{20,}|ac[0-9a-f-]{30,}")
+
+
+class _MQWriteNonRetryableError(RuntimeError):
+    """Raised when a write (order) command fails with uncertain broker state.
+    Must NOT be retried - caller should check order status first."""
+    pass
+
+
+def _parse_framed_stdout(stdout: str) -> "str | None":
+    """Extract the last __MQ_RESULT__<json> line from stdout, ignoring SDK noise."""
+    result = None
+    for line in stdout.splitlines():
+        if line.startswith(_RESULT_PREFIX):
+            result = line[len(_RESULT_PREFIX):]
+    return result
+
+
+def _sanitize_stderr(stderr: str, max_len: int = 200) -> str:
+    """Truncate and strip sensitive info from stderr for logging."""
+    s = stderr[:max_len] if stderr else ""
+    return _SENSITIVE_RE.sub("***", s)
+
+
+def _subprocess_sdk_call(
+    cmd: str,
+    token: str,
+    account_id: str,
+    endpoint: str,
+    max_wait_ms: int = 15000,
+    timeout_sec: int = 30,
+    args: "list | None" = None,
+    kwargs: "dict | None" = None,
+    gmtrade_python: str = _MQ_GMTRADE_PYTHON_DEFAULT,
+) -> Any:
+    """Execute an MQ SDK call via subprocess using venv_mq310/gmtrade."""
+    if not os.path.isabs(gmtrade_python) or not os.path.isfile(gmtrade_python):
+        raise RuntimeError(f"MQ_GMTRADE_PYTHON not found: {gmtrade_python}")
+
+    req = json.dumps({
+        "v": _SUBPROCESS_PROTOCOL_VERSION,
+        "cmd": cmd,
+        "token": token,
+        "account_id": account_id,
+        "endpoint": endpoint,
+        "max_wait_ms": max_wait_ms,
+        "args": args or [],
+        "kwargs": kwargs or {},
+    })
+
+    proc = _sp.Popen(
+        [gmtrade_python, _MQ_WORKER_SCRIPT],
+        stdin=_sp.PIPE,
+        stdout=_sp.PIPE,
+        stderr=_sp.PIPE,
+        text=True,
+    )
+    stdout = ""
+    stderr = ""
+    try:
+        stdout, stderr = proc.communicate(input=req, timeout=timeout_sec)
+    except _sp.TimeoutExpired:
+        try:
+            stdout, stderr = proc.communicate(timeout=1)
+        except Exception:
+            pass
+        proc.kill()
+        proc.wait()
+        err = json.dumps({
+            "status": None,
+            "message": f"subprocess SDK call \'{cmd}\' timeout > {timeout_sec}s",
+            "function": cmd,
+            "non_retryable": cmd in _WRITE_COMMANDS,
+        })
+        raise TimeoutError(err)
+
+    result_json = _parse_framed_stdout(stdout)
+    if result_json is None:
+        safe_stderr = _sanitize_stderr(stderr)
+        raise RuntimeError(
+            json.dumps({"status": None, "message": f"no framed result in stdout stderr={safe_stderr}", "function": cmd})
+        )
+
+    try:
+        resp = json.loads(result_json)
+    except json.JSONDecodeError:
+        raise RuntimeError(
+            json.dumps({"status": None, "message": f"invalid JSON in framed result: {result_json[:200]}", "function": cmd})
+        )
+
+    if resp.get("ok"):
+        return resp.get("data")
+
+    err_msg = resp.get("error", "unknown error")
+    status = resp.get("status")
+    raise RuntimeError(
+        json.dumps({"status": status, "message": err_msg, "function": cmd})
+    )
+
 
 # --- Lazy import: SDK may be absent in dev env ---
 try:
@@ -127,6 +239,32 @@ class MyQuantBridge:
         if self.rebalance_timeout_sec <= self.order_settlement_timeout_sec:
             self.rebalance_timeout_sec = self.order_settlement_timeout_sec + 30
 
+        # Subprocess delegation config
+        self._gmtrade_python = config.get("MQ_GMTRADE_PYTHON", _MQ_GMTRADE_PYTHON_DEFAULT)
+        self._subprocess_mode = False
+        if not self.dry_run and not _is_gmtrade_runtime_api(gmtrade_api):
+            self._subprocess_mode = True
+            _problems = []
+            if not os.path.isfile(self._gmtrade_python):
+                _problems.append(f"MQ_GMTRADE_PYTHON not found: {self._gmtrade_python}")
+            elif not os.access(self._gmtrade_python, os.X_OK):
+                _problems.append(f"MQ_GMTRADE_PYTHON not executable: {self._gmtrade_python}")
+            if not os.path.isfile(_MQ_WORKER_SCRIPT):
+                _problems.append(f"worker script not found: {_MQ_WORKER_SCRIPT}")
+            if _problems:
+                for p in _problems:
+                    logger.error(f"[MQ] STARTUP CHECK FAILED: {p}")
+                logger.error(
+                    "[MQ] FAIL-CLOSED: subprocess delegation required but health check failed. "
+                    "Forcing dry_run=True. Fix MQ_GMTRADE_PYTHON/worker path to re-enable trading."
+                )
+                self.dry_run = True
+            else:
+                logger.info(
+                    f"[MQ] subprocess delegation active: python={self._gmtrade_python} "
+                    f"worker={_MQ_WORKER_SCRIPT}"
+                )
+
         self._connected = False
         self._max_retries = 3
         self._retry_delays = [2, 4, 8]
@@ -218,12 +356,42 @@ class MyQuantBridge:
 
     # ---------- Retry helper ----------
 
+    def _sdk_or_subprocess(self, cmd: str, *args, **kwargs) -> Any:
+        """Route SDK call: in-process gmtrade or subprocess venv_mq310.
+
+        For write commands, ALL failures from subprocess path are non-retryable.
+        """
+        if _is_gmtrade_runtime_api(gmtrade_api):
+            return _sdk_call(cmd, *args, **kwargs)
+
+        is_write = cmd in _WRITE_COMMANDS
+        try:
+            return _subprocess_sdk_call(
+                cmd=cmd,
+                token=self._token,
+                account_id=self._account_id,
+                endpoint=self._active_endpoint,
+                max_wait_ms=self._api_max_wait_ms,
+                timeout_sec=self._position_query_timeout_sec,
+                args=list(args),
+                kwargs=kwargs,
+                gmtrade_python=self._gmtrade_python,
+            )
+        except Exception as e:
+            if is_write:
+                logger.error(f"[MQ] write command \'{cmd}\' failed with uncertain state, non-retryable: {e}")
+                raise _MQWriteNonRetryableError(str(e)) from e
+            raise
+
     def _retry(self, op_name: str, fn, *args, **kwargs):
         last_err = None
         for attempt in range(self._max_retries):
             try:
                 return fn(*args, **kwargs)
             except Exception as e:
+                if isinstance(e, _MQWriteNonRetryableError):
+                    logger.error(f"[MQ] {op_name} non-retryable write failure, aborting retry: {e}")
+                    raise
                 last_err = e
                 delay = self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
                 logger.warning(
@@ -242,7 +410,7 @@ class MyQuantBridge:
         if self.dry_run:
             return 1_000_000.0
         try:
-            data = self._retry("get_cash", _sdk_call, "get_cash", self._account_id)
+            data = self._retry("get_cash", self._sdk_or_subprocess, "get_cash", self._account_id)
             return _extract_float(
                 data,
                 ["cash", "available_cash", "available", "total_cash", "balance", "nav"],
@@ -259,8 +427,8 @@ class MyQuantBridge:
         try:
             data = self._retry(
                 "get_positions",
-                _sdk_call_first_available,
-                ["get_positions", "get_position"],
+                self._sdk_or_subprocess,
+                "get_positions",
                 self._account_id,
             )
             return _as_records(data)
@@ -274,7 +442,7 @@ class MyQuantBridge:
         if self.dry_run:
             return []
         try:
-            data = self._retry("get_orders", _sdk_call, "get_orders", self._account_id)
+            data = self._retry("get_orders", self._sdk_or_subprocess, "get_orders", self._account_id)
             return _as_records(data)
         except Exception as e:
             logger.error(f"[MQ] get_orders failed: {e}")
@@ -287,7 +455,7 @@ class MyQuantBridge:
             return []
         try:
             data = self._retry(
-                "get_execution_reports", _sdk_call, "get_execution_reports", self._account_id
+                "get_execution_reports", self._sdk_or_subprocess, "get_execution_reports", self._account_id
             )
             return _as_records(data)
         except Exception as e:
@@ -359,21 +527,7 @@ class MyQuantBridge:
                     self._connect_with_endpoint(endpoint)
                     self._connected = True
 
-                if _is_gmtrade_runtime_api(gmtrade_api):
-                    # gmtrade runtime is stable with direct in-process position query.
-                    data = _sdk_call_first_available(
-                        ["get_positions", "get_position"],
-                        self._account_id,
-                    )
-                else:
-                    # gm.api runtime may block; keep subprocess timeout guard.
-                    data = _query_positions_in_subprocess(
-                        token=self._token,
-                        account_id=self._account_id,
-                        endpoint=endpoint,
-                        max_wait_ms=self._api_max_wait_ms,
-                        timeout_sec=self._position_query_timeout_sec,
-                    )
+                data = self._sdk_or_subprocess("get_positions", self._account_id)
                 positions = _as_records(data)
                 logger.info(
                     f"[MQ] pull_positions success endpoint={self._active_endpoint} rows={len(positions)}"
@@ -407,7 +561,7 @@ class MyQuantBridge:
             return []
         try:
             data = self._retry(
-                "pull_trades", _sdk_call, "get_execution_reports", self._account_id
+                "pull_trades", self._sdk_or_subprocess, "get_execution_reports", self._account_id
             )
             return _as_records(data)
         except Exception as e:
@@ -456,7 +610,7 @@ class MyQuantBridge:
                 raise TypeError("position_side enum unavailable")
             result = self._retry(
                 "order_target_percent",
-                _sdk_call,
+                self._sdk_or_subprocess,
                 "order_target_percent",
                 mq_code,
                 float(percent),
@@ -470,7 +624,7 @@ class MyQuantBridge:
             )
             result = self._retry(
                 "order_target_percent",
-                _sdk_call,
+                self._sdk_or_subprocess,
                 "order_target_percent",
                 mq_code,
                 float(percent),
