@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import akshare as ak
+from core.data_provider import get_provider
 from openai import OpenAI
 
 from concept_db import update_concepts
@@ -31,7 +32,12 @@ MAX_HISTORY_DAYS = int(os.getenv("EMAIL_HISTORY_DAYS", "7"))
 def get_whitelist():
     try:
         print("🛡️ 获取全市场代码白名单...")
-        df = ak.stock_zh_a_spot_em()
+        _dp = get_provider()
+        _r = _dp.get_spot_snapshot()
+        if _r.ok and _r.data is not None:
+            df = _r.data
+        else:
+            df = ak.stock_zh_a_spot_em()  # original fallback
         return set(df["代码"].tolist())
     except Exception:
         return None

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from core.data_provider import get_provider
 
 from core.config_loader import load_runtime_config
 
@@ -275,35 +276,27 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
 
 def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
     """
-    Fetch universe with primary + secondary source fallback.
+    Fetch universe via data_provider unified entry (Sina HQNode primary).
 
     Returns:
       (stocks, source_name, source_attempts)
-    where source_name in {"eastmoney", "sina", ""}.
+    where source_name in {"sina_hqnode", ""}.
     """
     attempts: list[dict[str, Any]] = []
 
     try:
-        stocks = fetch_today_universe()
-        if not stocks:
-            raise RuntimeError("empty_universe")
-        _record_source_attempt(attempts, "eastmoney", True, "")
-        return stocks, "eastmoney", attempts
+        dp = get_provider()
+        result = dp.get_market_snapshot()
+        if result.ok and result.data:
+            _record_source_attempt(attempts, result.provider, True, "")
+            return result.data, result.provider, attempts
+        else:
+            _record_source_attempt(attempts, result.provider or "data_provider", False, result.error_code)
+            log.warning("herd_source_data_provider_failed: error=%s", result.error_code)
     except Exception as exc:
         err = _safe_error_text(exc)
-        _record_source_attempt(attempts, "eastmoney", False, err)
-        log.warning("herd_source_primary_failed: source=eastmoney error=%s", err)
-
-    try:
-        stocks = fetch_today_universe_sina()
-        if not stocks:
-            raise RuntimeError("empty_universe")
-        _record_source_attempt(attempts, "sina", True, "")
-        return stocks, "sina", attempts
-    except Exception as exc:
-        err = _safe_error_text(exc)
-        _record_source_attempt(attempts, "sina", False, err)
-        log.warning("herd_source_secondary_failed: source=sina error=%s", err)
+        _record_source_attempt(attempts, "data_provider", False, err)
+        log.warning("herd_source_data_provider_exception: error=%s", err)
 
     return [], "", attempts
 

@@ -196,7 +196,19 @@ def get_market_summary(fallback_concepts=None):
     total_vol = 0
     try:
         t0 = time.time()
-        df = with_retry(ak.stock_zh_index_spot_sina, max_retries=5)
+        _dp = get_provider()
+        _idx_r = _dp.get_index_data()
+        if not _idx_r.ok:
+            raise RuntimeError("data_provider index failed: %s" % _idx_r.error_message)
+        # Rebuild DataFrame-like access for compatibility
+        import pandas as _pd
+        df = _pd.DataFrame(_idx_r.data)
+        # Map column names to match ak.stock_zh_index_spot_sina format
+        _code_map = {"上证指数": "sh000001", "深证成指": "sz399001", "创业板指": "sz399006"}
+        df["代码"] = df["name"].map(_code_map)
+        df["最新价"] = df["close"]
+        df["涨跌幅"] = df["change_pct"]
+        df["成交额"] = 0  # Not available from index provider
         observe_ms("data.market_summary.ms", (time.time() - t0) * 1000)
         sh = df[df["代码"] == "sh000001"].iloc[0]
         sz = df[df["代码"] == "sz399001"].iloc[0]

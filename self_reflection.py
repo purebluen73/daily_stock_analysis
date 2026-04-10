@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import akshare as ak
+from core.data_provider import get_provider
 import pandas as pd
 
 try:
@@ -310,43 +311,13 @@ def get_daily_close_data(
             break
         try:
             df = None
-            # [策略1] 东方财富源
-            for i in range(3):
-                try:
-                    df = _run_with_timeout(
-                        call_timeout_sec,
-                        lambda: ak.stock_zh_a_hist(
-                            symbol=code,
-                            period="daily",
-                            start_date=start,
-                            end_date=today,
-                            adjust="qfq",
-                        ),
-                    )
-                    break
-                except Exception as e1:
-                    time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
-                    if i == 2:
-                        logger.warning(f"获取 {code} 东方财富源收盘数据失败: {e1} -> 尝试新浪源")
-
-            # [策略2] 新浪备用源
-            if df is None or df.empty:
-                try:
-                    sina_prefix = 'sh' if code.startswith('6') else 'sz'
-                    sina_symbol = f'{sina_prefix}{code}'
-                    for i in range(3):
-                        try:
-                            df = _run_with_timeout(
-                                call_timeout_sec,
-                                lambda: ak.stock_zh_a_daily(symbol=sina_symbol, adjust="qfq"),
-                            )
-                            break
-                        except Exception as e2:
-                            time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
-                            if i == 2:
-                                logger.warning(f"获取 {code} 新浪源也失败: {e2}")
-                except Exception as e:
-                    pass
+            # Unified data_provider (Sina primary → EM fallback)
+            _dp = get_provider()
+            _r = _dp.fetch_hist(code, start, today)
+            if _r.ok and _r.data is not None:
+                df = _r.data
+            else:
+                logger.warning(f"获取 {code} via data_provider 失败: {_r.error_code} {_r.error_message}")
 
             if df is not None and len(df) > 0:
                 # 统一列名应对新浪源

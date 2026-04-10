@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import akshare as ak
+from core.data_provider import get_provider
 import httpx
 from openai import OpenAI
 

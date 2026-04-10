@@ -23,6 +23,7 @@ from collections import defaultdict
 from zoneinfo import ZoneInfo
 
 import akshare as ak
+from core.data_provider import get_provider
 import pandas as pd
 
 from stock_analyzer import StockTrendAnalyzer
@@ -293,68 +294,45 @@ def get_watch_list():
 def fetch_history_batch(codes):
     """
     批量获取历史日线数据 (每只60天)
-    包含重试与新浪备用源兜底，防止单个源失效导致系统挂起。
+    通过 data_provider 统一入口获取，内置 circuit breaker 和 fallback。
     返回 {code: DataFrame} 字典。一天只需调用一次。
     列名统一为: date, open, close, high, low, volume
     """
     history_cache = {}
-    end_date = datetime.now().strftime("%Y%m%d")
-    start_date = (datetime.now() - timedelta(days=90)).strftime("%Y%m%d")
+    dp = get_provider()
+    end_date = datetime.now().strftime("%Y-%m-%d")
+    start_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
 
     for code in codes:
         try:
-            df = None
-            # [策略1] 主源: 东方财富
-            for i in range(3):
-                try:
-                    df = ak.stock_zh_a_hist(
-                        symbol=code, period="daily",
-                        start_date=start_date, end_date=end_date, adjust="qfq"
-                    )
-                    break # 成功则跳出
-                except Exception as e1:
-                    time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
-                    if i == 2:
-                        logger.warning(f"东方财富源失败 ({code}): {e1} -> 尝试切换新浪源")
+            result = dp.fetch_hist(code, start_date, end_date)
+            if not result.ok or result.data is None or result.data.empty:
+                logger.warning(f"data_provider fetch_hist 失败 ({code}): {result.error_code}")
+                twin_dynamic_sleep("interval")
+                continue
 
-            # [策略2] 备用源: 新浪财经
-            if df is None or df.empty:
-                try:
-                    sina_prefix = 'sh' if code.startswith('6') else 'sz'
-                    sina_symbol = f'{sina_prefix}{code}'
-                    for i in range(3):
-                        try:
-                            df = ak.stock_zh_a_daily(symbol=sina_symbol, adjust="qfq")
-                            break
-                        except Exception as e2:
-                            time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
-                            if i == 2:
-                                logger.warning(f"新浪源也失败 ({code}): {e2}")
-                except Exception as e:
-                    pass
+            df = result.data
 
-            # [数据清洗与对齐]
-            if df is not None and len(df) >= 5:
-                # 统一列名 (兼顾 akshare 不同源的返回列名)
-                col_map = {
-                    '日期': 'date', '开盘': 'open', '收盘': 'close',
-                    '最高': 'high', '最低': 'low', '成交量': 'volume',
-                    '涨跌幅': 'pct_chg', '换手率': 'turnover'
-                }
-                df = df.rename(columns=col_map)
+            # 统一列名 (兼顾 akshare 不同源的返回列名)
+            col_map = {
+                '日期': 'date', '开盘': 'open', '收盘': 'close',
+                '最高': 'high', '最低': 'low', '成交量': 'volume',
+                '涨跌幅': 'pct_chg', '换手率': 'turnover'
+            }
+            df = df.rename(columns=col_map)
 
-                # Sina 源可能缺 pct_chg，计算补全
-                if 'pct_chg' not in df.columns and 'close' in df.columns:
-                    df['pct_chg'] = df['close'].pct_change() * 100
+            # 源可能缺 pct_chg，计算补全
+            if 'pct_chg' not in df.columns and 'close' in df.columns:
+                df['pct_chg'] = df['close'].pct_change() * 100
 
-                # 确保必需字段均存在
-                required_cols = ['date', 'open', 'high', 'low', 'close', 'volume', 'pct_chg']
-                if all(col in df.columns for col in required_cols):
-                    df = df.sort_values('date')
-                    history_cache[code] = df
-                    logger.debug(f"历史数据: {code} ({len(df)} 天)")
-                else:
-                    logger.warning(f"数据列不全丢弃 ({code})")
+            # 确保必需字段均存在
+            required_cols = ['date', 'open', 'high', 'low', 'close', 'volume', 'pct_chg']
+            if all(col in df.columns for col in required_cols):
+                df = df.sort_values('date')
+                history_cache[code] = df
+                logger.debug(f"历史数据: {code} ({len(df)} 天)")
+            else:
+                logger.warning(f"数据列不全丢弃 ({code})")
 
             twin_dynamic_sleep("interval")  # 反爬间隔
         except Exception as e:
@@ -1024,41 +1002,30 @@ def run_daemon():
         now_str = datetime.now().strftime('%H:%M:%S')
         logger.info(f"--- 轮询 #{cycle} ({now_str}) ---")
 
-        # 刷新全市场实时数据
+        # 刷新全市场实时数据（通过 data_provider 统一入口）
         realtime_df = None
-        for i in range(3):
-            try:
-                realtime_df = ak.stock_zh_a_spot_em()
-                logger.info(f"实时行情(东方财富源)刷新成功 ({len(realtime_df)} 只)")
-                break
-            except Exception as e:
-                time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
-                if i == 2:
-                    logger.warning(f"实时行情(东方财富源)获取失败: {e} -> 尝试切换新浪源")
-        
-        # 降级兜底：新浪源
-        if realtime_df is None or realtime_df.empty:
-            for i in range(3):
-                try:
-                    realtime_df = ak.stock_zh_a_spot()
-                    logger.info(f"实时行情(新浪源)刷新成功 ({len(realtime_df)} 只)")
-                    # 统一列名以适配后续逻辑
-                    if not realtime_df.empty:
-                        col_map = {
-                            'symbol': '代码', 'name': '名称', 'trade': '最新价',
-                            'pricechange': '涨跌额', 'changepercent': '涨跌幅',
-                            'buy': '买入', 'sell': '卖出', 'settlement': '昨收',
-                            'open': '今开', 'high': '最高', 'low': '最低',
-                            'volume': '成交量', 'amount': '成交额'
-                        }
-                        realtime_df = realtime_df.rename(columns=col_map)
-                        # 新浪的 symbol 是带前缀的，去除前缀以匹配 V7.0 逻辑
-                        realtime_df['代码'] = realtime_df['代码'].str.replace(r'^[a-zA-Z]+', '', regex=True)
-                    break
-                except Exception as e2:
-                    time.sleep(1 * (2 ** i) + random.uniform(0.1, 0.5))
-                    if i == 2:
-                        logger.error(f"实时行情(新浪源)获取失败: {e2}")
+        try:
+            dp = get_provider()
+            spot_result = dp.get_spot_snapshot()
+            if spot_result.ok and spot_result.data is not None and not spot_result.data.empty:
+                realtime_df = spot_result.data
+                # get_spot_snapshot 返回 Sina 格式，统一列名以适配后续逻辑
+                col_map = {
+                    'symbol': '代码', 'name': '名称', 'trade': '最新价',
+                    'pricechange': '涨跌额', 'changepercent': '涨跌幅',
+                    'buy': '买入', 'sell': '卖出', 'settlement': '昨收',
+                    'open': '今开', 'high': '最高', 'low': '最低',
+                    'volume': '成交量', 'amount': '成交额'
+                }
+                realtime_df = realtime_df.rename(columns=col_map)
+                # 新浪的 symbol 是带前缀的，去除前缀以匹配 V7.0 逻辑
+                if '代码' in realtime_df.columns:
+                    realtime_df['代码'] = realtime_df['代码'].astype(str).str.replace(r'^[a-zA-Z]+', '', regex=True)
+                logger.info(f"实时行情(data_provider)刷新成功 ({len(realtime_df)} 只, stale={spot_result.stale})")
+            else:
+                logger.warning(f"实时行情(data_provider)获取失败: {spot_result.error_code}")
+        except Exception as e:
+            logger.error(f"实时行情(data_provider)异常: {e}")
 
         if realtime_df is None or realtime_df.empty:
             logger.error("❌ 实时行情双源均获取失败，跳过本轮轮询")

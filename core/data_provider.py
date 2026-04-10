@@ -1,28 +1,151 @@
+"""
+[V10.0] Unified Data Provider — Single entry point for all stock data access.
+
+All modules MUST use this module for data access. Never call akshare or
+external APIs directly from business modules.
+
+Methods:
+  - get_spot_snapshot()       → full A-share realtime snapshot (Sina)
+  - fetch_hist(symbol,s,e)    → K-line history (Sina primary → EM MCP fallback)
+  - get_index_data()          → major index quotes (Sina spot → Sina daily fallback)
+  - get_stock_t1(codes,date)  → T+1 individual stock data (EM MCP)
+  - get_market_snapshot()     → full A-share quantitative snapshot (Sina HQNode)
+"""
+import logging
+import os
 import random
+import re
 import time
-from dataclasses import dataclass
-from typing import Callable, Dict, Any
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
 
 import akshare as ak
+import httpx
 import pandas as pd
 
+logger = logging.getLogger(__name__)
 
+# ── Constants ──────────────────────────────────────────────────────────────
+SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
+EM_MCP_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
+
+# Validation
+_CODE_RE = re.compile(r"^[036]\d{5}$")
+_DATE_COL_NAMES = {"date", "日期"}
+_SENSITIVE_RE = re.compile(
+    r"(token|key|password|secret|bearer|authorization|/root/|/home/|sk-)[\w=.-]*",
+    re.I,
+)
+
+# Limits
+GLOBAL_TIMEOUT_SEC = 300
+MAX_CODES_PER_REQUEST = 100
+MIN_COVERAGE = 0.5
+SPOT_CACHE_MAX_AGE_SEC = 300
+INDEX_DAILY_MAX_AGE_SEC = 259200  # 3 days
+
+# Major indices
+MAJOR_INDICES = [
+    ("sh000001", "上证指数"),
+    ("sz399001", "深证成指"),
+    ("sz399006", "创业板指"),
+]
+
+
+# ── Error Codes ────────────────────────────────────────────────────────────
 class DataErrorCode:
     DATA_TIMEOUT = "DATA_TIMEOUT"
     DATA_DECODE_ERROR = "DATA_DECODE_ERROR"
     DATA_EMPTY = "DATA_EMPTY"
     DATA_UPSTREAM_BLOCKED = "DATA_UPSTREAM_BLOCKED"
+    INVALID_INPUT = "INVALID_INPUT"
+    ALL_BREAKERS_OPEN = "ALL_BREAKERS_OPEN"
+    LOW_COVERAGE = "LOW_COVERAGE"
+    STALE_EXPIRED = "STALE_EXPIRED"
 
 
+# ── Result Container ──────────────────────────────────────────────────────
 @dataclass
 class ProviderResult:
+    """Unified return type for all data provider methods.
+
+    data types per method:
+      - fetch_hist       → pd.DataFrame
+      - get_spot_snapshot → pd.DataFrame
+      - get_index_data   → list[dict]  ({name, close, change_pct})
+      - get_stock_t1     → dict[str, dict]  ({code: {close, change_pct, volume}})
+      - get_market_snapshot → list[dict]  (per-stock snapshot dicts)
+    """
     ok: bool
     data: Any
     provider: str
     error_code: str = ""
     error_message: str = ""
+    as_of: str = ""
+    stale: bool = False
+    granularity: str = ""  # "realtime" | "daily"
 
 
+# ── Helpers ────────────────────────────────────────────────────────────────
+def _validate_code(code: str) -> bool:
+    return bool(_CODE_RE.match(code))
+
+
+def _validate_date(date_str: str) -> bool:
+    try:
+        pd.Timestamp(date_str)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _sanitize_error(e: Exception) -> str:
+    msg = str(e)
+    msg = "".join(c for c in msg if c.isprintable())
+    msg = _SENSITIVE_RE.sub("[REDACTED]", msg)
+    msg = re.sub(r"https?://\S+", "[URL]", msg)
+    msg = re.sub(r"/[\w/.+-]{10,}", "[PATH]", msg)
+    return msg[:100]
+
+
+def _normalize_error_code(exc: Exception) -> str:
+    txt = str(exc).lower()
+    if "timeout" in txt:
+        return DataErrorCode.DATA_TIMEOUT
+    if "decode" in txt or "json" in txt or "character" in txt:
+        return DataErrorCode.DATA_DECODE_ERROR
+    if "forbidden" in txt or "429" in txt or "blocked" in txt:
+        return DataErrorCode.DATA_UPSTREAM_BLOCKED
+    return DataErrorCode.DATA_EMPTY
+
+
+def _find_date_col(df: pd.DataFrame) -> Optional[str]:
+    for col in df.columns:
+        if str(col).lower() in _DATE_COL_NAMES:
+            return col
+    return None
+
+
+def _to_float(val: Any) -> float:
+    try:
+        return float(val) if val is not None else 0.0
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _call_with_retry(fn: Callable[[], Any], retries: int = 3) -> Any:
+    last = None
+    for i in range(retries):
+        try:
+            time.sleep(random.uniform(0.3, 1.0))
+            return fn()
+        except Exception as e:
+            last = e
+            time.sleep((2 ** i) + random.uniform(0, 0.5))
+    raise last if last else RuntimeError("unknown data error")
+
+
+# ── Circuit Breaker ────────────────────────────────────────────────────────
 class CircuitBreaker:
     def __init__(self, failure_threshold: int = 3, recovery_seconds: int = 60):
         self.failure_threshold = max(1, failure_threshold)
@@ -31,9 +154,7 @@ class CircuitBreaker:
         self.open_until = 0.0
 
     def allow(self) -> bool:
-        if time.time() < self.open_until:
-            return False
-        return True
+        return time.time() >= self.open_until
 
     def on_success(self):
         self.fail_count = 0
@@ -45,60 +166,682 @@ class CircuitBreaker:
             self.open_until = time.time() + self.recovery_seconds
 
 
+# ── Main Provider ──────────────────────────────────────────────────────────
 class DataProviderManager:
-    def __init__(self, primary: str = "eastmoney", fallback: str = "sina", failure_threshold: int = 3, recovery_seconds: int = 60):
+    """Unified data provider with circuit breakers keyed by (method, provider)."""
+
+    def __init__(
+        self,
+        primary: str = "sina",
+        fallback: str = "eastmoney",
+        failure_threshold: int = 3,
+        recovery_seconds: int = 60,
+    ):
         self.primary = primary
         self.fallback = fallback
-        self.breakers: Dict[str, CircuitBreaker] = {
-            primary: CircuitBreaker(failure_threshold, recovery_seconds),
-            fallback: CircuitBreaker(failure_threshold, recovery_seconds),
-        }
+        self._ft = failure_threshold
+        self._rs = recovery_seconds
+        # Breakers keyed by (method, provider)
+        self._breakers: Dict[tuple, CircuitBreaker] = {}
+        # Spot snapshot cache
+        self._spot_cache: Optional[pd.DataFrame] = None
+        self._spot_cache_time: float = 0.0
 
-    def _call_with_retry(self, fn: Callable[[], Any], retries: int = 3) -> Any:
-        last = None
-        for i in range(retries):
-            try:
-                time.sleep(random.uniform(0.5, 1.5))
-                return fn()
-            except Exception as e:
-                last = e
-                time.sleep((2 ** i) + random.uniform(0, 0.6))
-        raise last if last else RuntimeError("unknown data error")
+    def _breaker(self, method: str, provider: str) -> CircuitBreaker:
+        key = (method, provider)
+        if key not in self._breakers:
+            self._breakers[key] = CircuitBreaker(self._ft, self._rs)
+        return self._breakers[key]
 
-    def _normalize_error_code(self, exc: Exception) -> str:
-        txt = str(exc).lower()
-        if "timeout" in txt:
-            return DataErrorCode.DATA_TIMEOUT
-        if "decode" in txt or "json" in txt or "character" in txt:
-            return DataErrorCode.DATA_DECODE_ERROR
-        if "forbidden" in txt or "429" in txt or "blocked" in txt:
-            return DataErrorCode.DATA_UPSTREAM_BLOCKED
-        return DataErrorCode.DATA_EMPTY
-
-    def _fetch_hist_eastmoney(self, symbol: str, start: str, end: str) -> pd.DataFrame:
-        return self._call_with_retry(lambda: ak.stock_zh_a_hist(symbol=symbol, start_date=start, end_date=end, adjust="qfq"), retries=3)
-
+    # ── fetch_hist ─────────────────────────────────────────────────────
     def _fetch_hist_sina(self, symbol: str) -> pd.DataFrame:
         pref = "sh" if symbol.startswith("6") else "sz"
-        return self._call_with_retry(lambda: ak.stock_zh_a_daily(symbol=f"{pref}{symbol}", adjust="qfq"), retries=3)
+        return _call_with_retry(
+            lambda: ak.stock_zh_a_daily(symbol=f"{pref}{symbol}", adjust="qfq"),
+            retries=3,
+        )
+
+    def _fetch_hist_eastmoney(self, symbol: str, start: str, end: str) -> pd.DataFrame:
+        return _call_with_retry(
+            lambda: ak.stock_zh_a_hist(
+                symbol=symbol, start_date=start, end_date=end, adjust="qfq"
+            ),
+            retries=3,
+        )
 
     def fetch_hist(self, symbol: str, start: str, end: str) -> ProviderResult:
+        """Fetch K-line history. Primary: Sina (truncated). Fallback: EM akshare hist.
+
+        Returns ProviderResult with data=pd.DataFrame.
+        """
+        # Input validation
+        if not _validate_code(symbol):
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message=f"invalid symbol: {symbol}",
+            )
+        if not _validate_date(start) or not _validate_date(end):
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message=f"invalid date: {start}/{end}",
+            )
+        ts_start = pd.Timestamp(start)
+        ts_end = pd.Timestamp(end)
+        if ts_start > ts_end:
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message=f"start > end: {start} > {end}",
+            )
+
+        err = ProviderResult(
+            ok=False, data=None, provider="none",
+            error_code=DataErrorCode.ALL_BREAKERS_OPEN,
+            error_message="all providers circuit-broken",
+        )
         chain = [self.primary, self.fallback]
         for provider in chain:
-            br = self.breakers[provider]
+            br = self._breaker("fetch_hist", provider)
             if not br.allow():
                 continue
+            t0 = time.monotonic()
             try:
-                if provider == "eastmoney":
-                    df = self._fetch_hist_eastmoney(symbol, start, end)
-                else:
+                if provider == "sina":
                     df = self._fetch_hist_sina(symbol)
+                    # Truncate Sina full history to [start, end]
+                    if df is not None and not df.empty:
+                        date_col = _find_date_col(df)
+                        if date_col is None:
+                            raise ValueError(f"no date column in {list(df.columns)}")
+                        df[date_col] = pd.to_datetime(df[date_col])
+                        df = df.loc[
+                            (df[date_col] >= ts_start) & (df[date_col] <= ts_end)
+                        ].reset_index(drop=True)
+                else:
+                    df = self._fetch_hist_eastmoney(symbol, start, end)
+
                 if df is None or df.empty:
-                    raise ValueError("empty dataframe")
+                    raise ValueError("empty dataframe after filtering")
+
                 br.on_success()
-                return ProviderResult(ok=True, data=df, provider=provider)
+                # as_of = actual max date in returned data
+                date_col = _find_date_col(df)
+                if date_col and not df.empty:
+                    actual_as_of = str(pd.to_datetime(df[date_col]).max().date())
+                else:
+                    actual_as_of = end
+                elapsed = (time.monotonic() - t0) * 1000
+                logger.info(
+                    "DP|fetch_hist|provider=%s|symbol=%s|rows=%d|elapsed=%.0fms",
+                    provider, symbol, len(df), elapsed,
+                )
+                return ProviderResult(
+                    ok=True, data=df, provider=provider,
+                    as_of=actual_as_of, granularity="daily",
+                )
             except Exception as e:
                 br.on_failure()
-                code = self._normalize_error_code(e)
-                err = ProviderResult(ok=False, data=None, provider=provider, error_code=code, error_message=str(e))
+                code = _normalize_error_code(e)
+                err = ProviderResult(
+                    ok=False, data=None, provider=provider,
+                    error_code=code, error_message=_sanitize_error(e),
+                )
+                elapsed = (time.monotonic() - t0) * 1000
+                logger.warning(
+                    "DP|fetch_hist|provider=%s|symbol=%s|error=%s|elapsed=%.0fms",
+                    provider, symbol, code, elapsed,
+                )
         return err
+
+    # ── get_spot_snapshot ──────────────────────────────────────────────
+    def get_spot_snapshot(self) -> ProviderResult:
+        """Full A-share realtime snapshot. Primary: Sina. Fallback: stale cache.
+
+        Returns ProviderResult with data=pd.DataFrame.
+        """
+        t0 = time.monotonic()
+        br = self._breaker("get_spot_snapshot", "sina")
+        if br.allow():
+            try:
+                df = _call_with_retry(lambda: ak.stock_zh_a_spot(), retries=2)
+                if df is not None and not df.empty:
+                    br.on_success()
+                    self._spot_cache = df
+                    self._spot_cache_time = time.time()
+                    elapsed = (time.monotonic() - t0) * 1000
+                    logger.info(
+                        "DP|get_spot_snapshot|provider=sina|rows=%d|elapsed=%.0fms",
+                        len(df), elapsed,
+                    )
+                    return ProviderResult(
+                        ok=True, data=df, provider="sina",
+                        granularity="realtime",
+                    )
+                else:
+                    raise ValueError("empty spot snapshot")
+            except Exception as e:
+                br.on_failure()
+                logger.warning(
+                    "DP|get_spot_snapshot|provider=sina|error=%s",
+                    _sanitize_error(e),
+                )
+
+        # Fallback: stale cache
+        if self._spot_cache is not None:
+            age = time.time() - self._spot_cache_time
+            if age <= SPOT_CACHE_MAX_AGE_SEC:
+                logger.info(
+                    "DP|get_spot_snapshot|provider=cache|stale=True|age=%.0fs",
+                    age,
+                )
+                return ProviderResult(
+                    ok=True, data=self._spot_cache, provider="cache",
+                    stale=True, granularity="realtime",
+                )
+            else:
+                logger.warning(
+                    "DP|get_spot_snapshot|cache_expired|age=%.0fs|max=%d",
+                    age, SPOT_CACHE_MAX_AGE_SEC,
+                )
+                return ProviderResult(
+                    ok=False, data=None, provider="cache",
+                    error_code=DataErrorCode.STALE_EXPIRED,
+                    error_message=f"cache expired: age={age:.0f}s",
+                    stale=True,
+                )
+
+        return ProviderResult(
+            ok=False, data=None, provider="none",
+            error_code=DataErrorCode.DATA_EMPTY,
+            error_message="no spot data and no cache",
+        )
+
+    # ── get_index_data ─────────────────────────────────────────────────
+    def get_index_data(self) -> ProviderResult:
+        """Major index quotes. Primary: Sina spot. Fallback: Sina index daily latest.
+
+        Returns ProviderResult with data=list[dict] ({name, close, change_pct}).
+        """
+        t0 = time.monotonic()
+        br = self._breaker("get_index_data", "sina_spot")
+        if br.allow():
+            try:
+                df = _call_with_retry(
+                    lambda: ak.stock_zh_index_spot_sina(), retries=2
+                )
+                if df is not None and not df.empty:
+                    br.on_success()
+                    indices = self._parse_index_spot(df)
+                    if indices:
+                        elapsed = (time.monotonic() - t0) * 1000
+                        logger.info(
+                            "DP|get_index_data|provider=sina_spot|count=%d|elapsed=%.0fms",
+                            len(indices), elapsed,
+                        )
+                        return ProviderResult(
+                            ok=True, data=indices, provider="sina_spot",
+                            granularity="realtime",
+                        )
+                raise ValueError("no matching indices in spot data")
+            except Exception as e:
+                br.on_failure()
+                logger.warning(
+                    "DP|get_index_data|provider=sina_spot|error=%s",
+                    _sanitize_error(e),
+                )
+
+        # Fallback: Sina index daily (latest day)
+        br2 = self._breaker("get_index_data", "sina_daily")
+        if br2.allow():
+            try:
+                indices = []
+                for symbol, name in MAJOR_INDICES:
+                    try:
+                        df = _call_with_retry(
+                            lambda s=symbol: ak.stock_zh_index_daily(symbol=s),
+                            retries=2,
+                        )
+                        if df is not None and not df.empty:
+                            row = df.iloc[-1]
+                            open_val = _to_float(row.get("open", 0))
+                            close_val = _to_float(row.get("close", 0))
+                            pct = round((close_val - open_val) / open_val * 100, 2) if open_val else 0
+                            indices.append({
+                                "name": name,
+                                "close": close_val,
+                                "change_pct": pct,
+                            })
+                    except Exception:
+                        pass
+                if indices:
+                    br2.on_success()
+                    elapsed = (time.monotonic() - t0) * 1000
+                    logger.info(
+                        "DP|get_index_data|provider=sina_daily|count=%d|stale=True|elapsed=%.0fms",
+                        len(indices), elapsed,
+                    )
+                    return ProviderResult(
+                        ok=True, data=indices, provider="sina_daily",
+                        stale=True, granularity="daily",
+                    )
+                raise ValueError("no index daily data")
+            except Exception as e:
+                br2.on_failure()
+                logger.warning(
+                    "DP|get_index_data|provider=sina_daily|error=%s",
+                    _sanitize_error(e),
+                )
+
+        return ProviderResult(
+            ok=False, data=None, provider="none",
+            error_code=DataErrorCode.DATA_EMPTY,
+            error_message="all index sources failed",
+        )
+
+    def _parse_index_spot(self, df: pd.DataFrame) -> List[dict]:
+        """Extract major indices from ak.stock_zh_index_spot_sina() DataFrame."""
+        result = []
+        target_codes = {code for code, _ in MAJOR_INDICES}
+        name_map = {code: name for code, name in MAJOR_INDICES}
+
+        for _, row in df.iterrows():
+            code = str(row.get("代码", "")).strip()
+            if code in target_codes:
+                result.append({
+                    "name": name_map[code],
+                    "close": _to_float(row.get("最新价", 0)),
+                    "change_pct": _to_float(row.get("涨跌幅", 0)),
+                })
+        return result
+
+    # ── get_stock_t1 ───────────────────────────────────────────────────
+    def get_stock_t1(
+        self,
+        codes: List[str],
+        date: str,
+        deadline: float = 0,
+        em_api_key: str = "",
+    ) -> ProviderResult:
+        """T+1 individual stock data via EM MCP. For review_boost only.
+
+        Args:
+            codes: list of 6-digit stock codes
+            date: YYYY-MM-DD format
+            deadline: monotonic deadline (<=0 = use GLOBAL_TIMEOUT_SEC)
+            em_api_key: EM MCP API key (falls back to os.environ EM_API_KEY)
+
+        Returns ProviderResult with data=dict[str, dict] ({code: {close, change_pct, volume}}).
+        """
+        # Input validation
+        if not _validate_date(date):
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message=f"invalid date: {date}",
+            )
+        valid_codes = [c for c in codes if _validate_code(c)]
+        if not valid_codes:
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message="no valid stock codes",
+            )
+        if len(valid_codes) > MAX_CODES_PER_REQUEST:
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message=f"too many codes: {len(valid_codes)} > {MAX_CODES_PER_REQUEST}",
+            )
+
+        api_key = em_api_key.strip() if em_api_key else os.environ.get("EM_API_KEY", "").strip()
+        if not api_key:
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.DATA_EMPTY,
+                error_message="EM_API_KEY not set",
+            )
+
+        # Effective deadline
+        now = time.monotonic()
+        effective_deadline = (
+            min(deadline, now + GLOBAL_TIMEOUT_SEC) if deadline > 0
+            else now + GLOBAL_TIMEOUT_SEC
+        )
+
+        t0 = now
+        results: Dict[str, dict] = {}
+        batch_size = 5
+        date_cn = pd.Timestamp(date).strftime("%Y年%m月%d日")
+
+        for i in range(0, len(valid_codes), batch_size):
+            if time.monotonic() > effective_deadline - 30:
+                logger.warning("DP|get_stock_t1|deadline_approaching|fetched=%d/%d", len(results), len(valid_codes))
+                break
+
+            batch = valid_codes[i : i + batch_size]
+            codes_str = "、".join(batch)
+            query = f"{date_cn} {codes_str} 的收盘价和涨跌幅"
+
+            try:
+                import uuid as _uuid
+                payload = {
+                    "query": query,
+                    "selectType": "个股",
+                    "toolContext": {
+                        "callId": str(_uuid.uuid4()),
+                        "userInfo": {"userId": api_key},
+                    },
+                }
+                headers = {
+                    "Content-Type": "application/json",
+                    "em_api_key": api_key,
+                }
+                with httpx.Client(timeout=30.0) as client:
+                    resp = client.post(EM_MCP_URL, headers=headers, json=payload)
+                    resp.raise_for_status()
+                    body = resp.json()
+
+                # Parse structured response first, fallback to markdown
+                data_node = body.get("data") if isinstance(body, dict) else None
+                parsed = {}
+                if isinstance(data_node, dict):
+                    # Try allResults.result.dataList (structured)
+                    all_results = data_node.get("allResults")
+                    if isinstance(all_results, dict):
+                        result_node = all_results.get("result", {})
+                        if isinstance(result_node, dict):
+                            data_list = result_node.get("dataList", [])
+                            if isinstance(data_list, list):
+                                parsed = self._parse_mcp_datalist(data_list, batch)
+                    # Fallback to partialResults markdown
+                    if not parsed:
+                        partial = str(data_node.get("partialResults") or "")
+                        if partial.strip():
+                            parsed = self._parse_mcp_markdown(partial, batch, date)
+                results.update(parsed)
+            except Exception as e:
+                logger.warning(
+                    "DP|get_stock_t1|batch_error|batch=%s|error=%s",
+                    codes_str, _sanitize_error(e),
+                )
+
+            time.sleep(random.uniform(0.5, 1.0))
+
+        # Coverage check
+        coverage = len(results) / len(valid_codes) if valid_codes else 0
+        elapsed = (time.monotonic() - t0) * 1000
+        logger.info(
+            "DP|get_stock_t1|provider=em_mcp|coverage=%d/%d(%.0f%%)|elapsed=%.0fms",
+            len(results), len(valid_codes), coverage * 100, elapsed,
+        )
+
+        if coverage < MIN_COVERAGE:
+            return ProviderResult(
+                ok=False, data=results, provider="em_mcp",
+                error_code=DataErrorCode.LOW_COVERAGE,
+                error_message=f"coverage {coverage:.0%} < {MIN_COVERAGE:.0%}",
+                as_of=date, granularity="daily",
+            )
+
+        return ProviderResult(
+            ok=True, data=results, provider="em_mcp",
+            as_of=date, granularity="daily",
+        )
+
+    def _parse_mcp_datalist(
+        self, data_list: list, expected_codes: List[str]
+    ) -> Dict[str, dict]:
+        """Parse EM MCP allResults.result.dataList (structured format).
+
+        Key fields vary by query. Known patterns:
+          - SECURITY_CODE: stock code
+          - NEWEST_PRICE<140>{date}: close price for specific date
+          - NEWEST_PRICE: latest price (fallback)
+          - CHG: change percentage
+        """
+        results: Dict[str, dict] = {}
+
+        for row in data_list:
+            if not isinstance(row, dict):
+                continue
+
+            # Extract code
+            code = str(row.get("SECURITY_CODE", "")).strip()
+            if not code or not _CODE_RE.match(code) or code not in expected_codes:
+                continue
+
+            # Extract close price — prefer date-specific key
+            close_val = None
+            for k, v in row.items():
+                if k.startswith("NEWEST_PRICE<") and v is not None:
+                    try:
+                        close_val = float(str(v).replace(",", ""))
+                        break
+                    except (ValueError, TypeError):
+                        pass
+            if close_val is None:
+                try:
+                    close_val = float(str(row.get("NEWEST_PRICE", "")).replace(",", ""))
+                except (ValueError, TypeError):
+                    pass
+
+            # Extract change pct
+            pct_val = None
+            chg = row.get("CHG")
+            if chg is not None:
+                try:
+                    pct_val = float(str(chg).replace(",", "").replace("%", ""))
+                except (ValueError, TypeError):
+                    pass
+
+            if close_val is not None and pct_val is not None:
+                results[code] = {
+                    "close": close_val,
+                    "change_pct": pct_val,
+                    "volume": 0.0,
+                }
+        return results
+
+    def _parse_mcp_markdown(
+        self, markdown: str, expected_codes: List[str], expected_date: str
+    ) -> Dict[str, dict]:
+        """Parse EM MCP partialResults markdown table.
+
+        Table has variable columns. We look for:
+          - 代码 column for stock code
+          - 收盘价 column (preferably with date) for close
+          - 涨跌幅 column (preferably with date) for change_pct
+        """
+        results: Dict[str, dict] = {}
+        lines = [l.strip() for l in markdown.strip().split("\n") if l.strip()]
+        if len(lines) < 3:
+            return results
+
+        # Parse header
+        header_cells = [c.strip() for c in lines[0].split("|") if c.strip()]
+
+        # Find column indices
+        code_col = None
+        close_col = None
+        pct_col = None
+        for i, h in enumerate(header_cells):
+            hl = h.lower()
+            if "代码" in h and code_col is None:
+                code_col = i
+            elif "收盘价" in h:
+                close_col = i  # prefer date-specific if multiple
+            elif "涨跌幅" in h and pct_col is None:
+                # Prefer date-specific column (contains the date)
+                date_dot = expected_date.replace("-", ".")
+                if date_dot in h:
+                    pct_col = i
+
+        # Second pass for pct if no date-specific found
+        if pct_col is None:
+            for i, h in enumerate(header_cells):
+                if "涨跌幅" in h:
+                    pct_col = i
+                    break
+
+        if code_col is None:
+            return results
+
+        # Parse data rows (skip separator line)
+        for line in lines[2:]:
+            cells = [c.strip() for c in line.split("|") if c.strip()]
+            if len(cells) <= max(filter(None, [code_col, close_col, pct_col]), default=0):
+                continue
+
+            code = cells[code_col].strip().replace(" ", "")
+            if not _CODE_RE.match(code) or code not in expected_codes:
+                continue
+
+            close_val = None
+            if close_col is not None and close_col < len(cells):
+                try:
+                    close_val = float(cells[close_col].replace(",", "").replace("元", ""))
+                except (ValueError, TypeError):
+                    pass
+
+            pct_val = None
+            if pct_col is not None and pct_col < len(cells):
+                try:
+                    pct_val = float(cells[pct_col].replace(",", "").replace("%", ""))
+                except (ValueError, TypeError):
+                    pass
+
+            if close_val is not None and pct_val is not None:
+                results[code] = {
+                    "close": close_val,
+                    "change_pct": pct_val,
+                    "volume": 0.0,
+                }
+
+        return results
+
+    # ── get_market_snapshot ────────────────────────────────────────────
+    def get_market_snapshot(self) -> ProviderResult:
+        """Full A-share quantitative snapshot from Sina HQNode. For quant_herd.
+
+        Returns ProviderResult with data=list[dict] (per-stock dicts).
+        """
+        t0 = time.monotonic()
+        br = self._breaker("get_market_snapshot", "sina_hqnode")
+        if not br.allow():
+            return ProviderResult(
+                ok=False, data=None, provider="sina_hqnode",
+                error_code=DataErrorCode.ALL_BREAKERS_OPEN,
+                error_message="sina_hqnode circuit-broken",
+            )
+
+        try:
+            stocks = self._fetch_sina_hqnode()
+            if not stocks:
+                raise ValueError("empty market snapshot")
+            br.on_success()
+            elapsed = (time.monotonic() - t0) * 1000
+            logger.info(
+                "DP|get_market_snapshot|provider=sina_hqnode|count=%d|elapsed=%.0fms",
+                len(stocks), elapsed,
+            )
+            return ProviderResult(
+                ok=True, data=stocks, provider="sina_hqnode",
+                granularity="realtime",
+            )
+        except Exception as e:
+            br.on_failure()
+            elapsed = (time.monotonic() - t0) * 1000
+            logger.warning(
+                "DP|get_market_snapshot|provider=sina_hqnode|error=%s|elapsed=%.0fms",
+                _sanitize_error(e), elapsed,
+            )
+            return ProviderResult(
+                ok=False, data=None, provider="sina_hqnode",
+                error_code=_normalize_error_code(e),
+                error_message=_sanitize_error(e),
+            )
+
+    def _fetch_sina_hqnode(self) -> List[dict]:
+        """Fetch from Sina HQNode API. Pagination until empty page."""
+        out: List[dict] = []
+        seen: set = set()
+        page = 1
+
+        with httpx.Client(
+            timeout=30.0,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://finance.sina.com.cn/",
+            },
+        ) as client:
+            while True:
+                params = {
+                    "page": str(page),
+                    "num": "100",
+                    "sort": "symbol",
+                    "asc": "1",
+                    "node": "hs_a",
+                    "symbol": "",
+                    "_s_r_a": "init",
+                }
+                r = client.get(SINA_HQNODE_URL, params=params)
+                r.raise_for_status()
+                body = r.json()
+                if not isinstance(body, list) or not body:
+                    break
+
+                for item in body:
+                    if not isinstance(item, dict):
+                        continue
+                    code = str(item.get("code") or "").strip()
+                    symbol_raw = str(item.get("symbol") or "").strip().lower()
+                    name = str(item.get("name") or "").strip()
+                    if not code or len(code) != 6 or code in seen:
+                        continue
+
+                    if symbol_raw.startswith("sh"):
+                        symbol = f"SH{code}"
+                    elif symbol_raw.startswith("sz"):
+                        symbol = f"SZ{code}"
+                    elif symbol_raw.startswith("bj"):
+                        symbol = f"BJ{code}"
+                    else:
+                        symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
+
+                    seen.add(code)
+                    latest_price = _to_float(item.get("trade"))
+                    change_pct = _to_float(item.get("changepercent"))
+                    turnover_rate = _to_float(item.get("turnoverratio"))
+                    float_cap = _to_float(item.get("nmc")) / 10000.0
+                    turnover_amount = _to_float(item.get("amount")) / 1e8
+
+                    out.append({
+                        "code": code,
+                        "name": name,
+                        "symbol": symbol,
+                        "latest_price": latest_price,
+                        "change_pct": change_pct,
+                        "turnover_rate": turnover_rate,
+                        "float_cap": max(float_cap, 0.0),
+                        "turnover_amount": max(turnover_amount, 0.0),
+                        "volume_ratio": 0.0,
+                    })
+                page += 1
+        return out
+
+
+# ── Module-level singleton ─────────────────────────────────────────────────
+_provider: Optional[DataProviderManager] = None
+
+
+def get_provider() -> DataProviderManager:
+    """Get or create the singleton DataProviderManager instance."""
+    global _provider
+    if _provider is None:
+        _provider = DataProviderManager(
+            primary="sina", fallback="eastmoney",
+            failure_threshold=3, recovery_seconds=60,
+        )
+    return _provider

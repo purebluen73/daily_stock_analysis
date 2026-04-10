@@ -22,6 +22,7 @@ from openai import OpenAI
 
 from core.config_loader import load_runtime_config
 from core.http_client import post_file_with_retry
+from core.data_provider import get_provider
 from evening_review import collect_concepts, collect_index_data, collect_spot_data
 
 # === Constants ===
@@ -300,23 +301,12 @@ def load_next_day_market_data(next_date_str: str, em_api_key: str = "") -> tuple
         target_date = dt.datetime.strptime(next_date_str, "%Y-%m-%d").date()
         date_fmt = target_date.strftime("%Y%m%d")
 
-        # Index data — columns: date, open, close, high, low, volume, amount
-        # No change_pct column — must compute from open/close
-        indices = []
-        for symbol, name in [("sh000001", "上证指数"), ("sz399001", "深证成指"), ("sz399006", "创业板指")]:
-            try:
-                df = ak.stock_zh_index_daily_em(symbol=symbol, start_date=date_fmt, end_date=date_fmt)
-                if df is not None and not df.empty:
-                    row = df.iloc[0]
-                    open_val = float(row.get("open", 0))
-                    close_val = float(row.get("close", 0))
-                    change_pct = round((close_val - open_val) / open_val * 100, 2) if open_val else 0
-                    indices.append({"name": name, "close": close_val, "change_pct": change_pct})
-            except Exception as exc:
-                logger.warning("akshare index %s failed for %s: %s", symbol, next_date_str, exc)
-
+        # Index data — via unified data_provider (Sina spot → Sina daily fallback)
+        dp = get_provider()
+        idx_result = dp.get_index_data()
+        indices = idx_result.data if idx_result.ok and idx_result.data else []
         if not indices:
-            raise RuntimeError("No index data from akshare historical")
+            raise RuntimeError("No index data from data_provider")
 
         # Concept board data (best-effort)
         concepts = _fetch_concept_hist(date_fmt)
@@ -383,29 +373,25 @@ def extract_mentioned_stocks(article: str, concepts: list[dict[str, Any]]) -> se
     return codes
 
 
-def fetch_stock_t1_data(codes: set[str], date_fmt: str, deadline: float) -> dict[str, dict[str, Any]]:
-    """Fetch T+1 individual stock data with fanout cap and deadline awareness.
-    Uses ak.stock_zh_a_hist — columns: 日期, 开盘, 收盘, 涨跌幅, ..."""
-    results = {}
+def fetch_stock_t1_data(codes: set[str], date_fmt: str, deadline: float, em_api_key: str = "") -> dict[str, dict[str, Any]]:
+    """Fetch T+1 individual stock data via unified data_provider.
+    Uses EM MCP selectSecurity for date-specific stock data."""
+    dp = get_provider()
+    # Convert date_fmt (YYYYMMDD) to YYYY-MM-DD
+    if len(date_fmt) == 8 and date_fmt.isdigit():
+        date_iso = f"{date_fmt[:4]}-{date_fmt[4:6]}-{date_fmt[6:8]}"
+    else:
+        date_iso = date_fmt
     capped_codes = sorted(codes)[:MAX_STOCK_FETCH]
     if len(codes) > MAX_STOCK_FETCH:
         logger.info("Stock fanout capped: %d -> %d", len(codes), MAX_STOCK_FETCH)
-    for code in capped_codes:
-        if time.monotonic() > deadline - 120:  # Reserve 2min for LLM
-            logger.warning("Stock fetch stopped early: deadline approaching")
-            break
-        try:
-            df = ak.stock_zh_a_hist(symbol=code, period="daily", start_date=date_fmt, end_date=date_fmt, adjust="qfq")
-            if df is not None and not df.empty:
-                row = df.iloc[0]
-                results[code] = {
-                    "close": float(row.get("收盘", 0)),
-                    "change_pct": float(row.get("涨跌幅", 0)),
-                    "volume": float(row.get("成交量", 0)),
-                }
-        except Exception as exc:
-            logger.debug("stock_zh_a_hist failed for %s: %s", code, exc)
-    return results
+    result = dp.get_stock_t1(capped_codes, date_iso, deadline=deadline, em_api_key=em_api_key)
+    if result.ok and result.data:
+        logger.info("fetch_stock_t1_data via data_provider: %d/%d stocks", len(result.data), len(capped_codes))
+        return result.data
+    logger.warning("fetch_stock_t1_data via data_provider failed: %s %s", result.error_code, result.error_message)
+    # Return partial data if any (even on LOW_COVERAGE)
+    return result.data if result.data else {}
 
 
 # === Comparison Builder ===
@@ -443,7 +429,7 @@ def build_eval_pairs(today: dt.date, em_api_key: str = "", deadline: float = 0) 
         pred_concepts = review.get("market_data", {}).get("concepts", [])
         mentioned_stocks = extract_mentioned_stocks(pred_article, pred_concepts)
         next_date_fmt = next_td.strftime("%Y%m%d")
-        stock_t1 = fetch_stock_t1_data(mentioned_stocks, next_date_fmt, deadline) if mentioned_stocks else {}
+        stock_t1 = fetch_stock_t1_data(mentioned_stocks, next_date_fmt, deadline, em_api_key=em_api_key) if mentioned_stocks else {}
         stock_quality = "high" if len(stock_t1) >= len(mentioned_stocks) * 0.5 else "medium"
         domain_quality["stock"] = stock_quality
 
@@ -464,7 +450,7 @@ def build_eval_pairs(today: dt.date, em_api_key: str = "", deadline: float = 0) 
             # Fetch T+1 data for missed stocks too (capped)
             if missed_stocks:
                 missed_codes = set(list(missed_stocks.keys())[:15])
-                missed_t1 = fetch_stock_t1_data(missed_codes, next_date_fmt, deadline)
+                missed_t1 = fetch_stock_t1_data(missed_codes, next_date_fmt, deadline, em_api_key=em_api_key)
                 for code, t1 in missed_t1.items():
                     missed_stocks[code].update(t1)
         missed_stocks_available = has_top_gainers
