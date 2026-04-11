@@ -36,9 +36,9 @@ SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json
 # include f8 turnover_rate for scoring
 EASTMONEY_FIELDS = "f12,f14,f13,f2,f3,f8,f21,f6,f10"
 
-SCORE_THRESHOLD = 60
+SCORE_THRESHOLD = 50
 UNIQUENESS_RATIO = 1.3
-LAYER1_AMOUNT_THRESHOLD = 100.0  # 亿
+LAYER1_AMOUNT_THRESHOLD = 70.0  # 亿
 CHAOS_MIN_COUNT = 3
 
 log = logging.getLogger("quant_herd_daily")
