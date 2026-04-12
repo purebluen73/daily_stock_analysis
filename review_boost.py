@@ -101,28 +101,19 @@ def cfg_positive_int(cfg: dict, key: str, default: int) -> int:
 
 
 # === Trading Day Utilities ===
-def is_trading_day(d: dt.date) -> bool:
-    """Monday=0 .. Friday=4 are trading days."""
-    return d.weekday() < 5
+# Delegate to shared calendar with CN holiday awareness.
+from core.trading_calendar import is_cn_trading_day as is_trading_day  # noqa: E402
+from core.trading_calendar import prev_cn_trading_days, next_cn_trading_day  # noqa: E402
 
 
 def prev_trading_days(ref_date: dt.date, count: int) -> list[dt.date]:
     """Return the last `count` trading days <= ref_date, newest first."""
-    result = []
-    d = ref_date
-    while len(result) < count:
-        if is_trading_day(d):
-            result.append(d)
-        d -= dt.timedelta(days=1)
-    return result
+    return prev_cn_trading_days(ref_date, count, inclusive=True)
 
 
 def next_trading_day(d: dt.date) -> dt.date:
     """Return the next trading day after d."""
-    nd = d + dt.timedelta(days=1)
-    while not is_trading_day(nd):
-        nd += dt.timedelta(days=1)
-    return nd
+    return next_cn_trading_day(d)
 
 
 # === Data Loading ===
