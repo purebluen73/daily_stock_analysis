@@ -1,186 +1,156 @@
 {
-  "trade_date": "2026-04-06",
-  "generated_at": "2026-04-06 21:03:51",
-  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-04-06.json",
+  "trade_date": "2026-04-15",
+  "generated_at": "2026-04-15 21:03:32",
+  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-04-15.json",
   "meta_schema_version": "evening_review.v2.1",
   "operability_status": "actionable",
   "operability_summary": {
-    "tradable_count": 0,
-    "observe_only_count": 3,
-    "rejected_count": 3
+    "tradable_count": 3,
+    "observe_only_count": 0,
+    "rejected_count": 0
   },
   "pool": [
     {
-      "code": "002792",
-      "name": "通宇通讯",
+      "code": "301408",
+      "name": "华人健康",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-06",
+      "entry_date": "2026-04-15",
       "days_in_pool": 0,
-      "has_signal_today": false,
+      "has_signal_today": true,
       "limit_up_count": 1,
-      "phase": "发酵期",
-      "stop_loss": "跌破今日涨停价3%离场",
-      "target": "次日看8%-12%溢价，强则看连板",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
+      "phase": "D阶段",
+      "stop_loss": null,
+      "target": "先看次日能否继续站在医药流通最强位，并带出至少1个以上同分支补涨涨停",
+      "valid_for_trading": true,
+      "reject_reasons": [],
       "source_branches": [
-        "F5G概念",
-        "6G概念",
-        "WiFi"
+        "医药商业"
       ],
-      "identity": "6G-F5G情绪龙"
+      "identity": "医药流通辨识度情绪龙"
     },
     {
-      "code": "600488",
-      "name": "津药药业",
+      "code": "688166",
+      "name": "博瑞医药",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-06",
+      "entry_date": "2026-04-15",
       "days_in_pool": 0,
-      "has_signal_today": false,
+      "has_signal_today": true,
       "limit_up_count": 1,
-      "phase": "分歧后修复",
-      "stop_loss": "跌破今日涨停价4%离场",
-      "target": "先看次日5%-8%溢价，再看是否有二次加速",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
+      "phase": "D阶段",
+      "stop_loss": null,
+      "target": "先看次日能否继续保持医药高弹性核心地位，并把化学制药分支强度维持在医药内部前列",
+      "valid_for_trading": true,
+      "reject_reasons": [],
       "source_branches": [
-        "昨日打二板以上表现"
+        "化学制药"
       ],
-      "identity": "短线修复情绪龙"
+      "identity": "化学制药弹性情绪龙"
     },
     {
-      "code": "600487",
-      "name": "亨通光电",
+      "code": "002033",
+      "name": "丽江股份",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-06",
+      "entry_date": "2026-04-15",
       "days_in_pool": 0,
-      "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "强势趋势",
-      "stop_loss": "跌破今日收盘价3%离场",
-      "target": "先看前高附近反馈，强则看趋势延续",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "C末向D过渡",
+      "stop_loss": null,
+      "target": "先看次日能否把旅游及酒店从单点脉冲做成板块轮动，并出现至少1只跟风强化",
+      "valid_for_trading": true,
+      "reject_reasons": [],
       "source_branches": [
-        "F5G概念",
-        "量子通信"
+        "旅游及酒店"
       ],
-      "identity": "通信链容量核心"
+      "identity": "旅游及酒店试错情绪龙"
     }
   ],
   "all_candidates": [
     {
-      "code": "002792",
-      "name": "通宇通讯",
+      "code": "301408",
+      "name": "华人健康",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-06",
+      "entry_date": "2026-04-15",
       "days_in_pool": 0,
-      "has_signal_today": false,
+      "has_signal_today": true,
       "limit_up_count": 1,
-      "phase": "发酵期",
-      "stop_loss": "跌破今日涨停价3%离场",
-      "target": "次日看8%-12%溢价，强则看连板",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
+      "phase": "D阶段",
+      "stop_loss": null,
+      "target": "先看次日能否继续站在医药流通最强位，并带出至少1个以上同分支补涨涨停",
+      "valid_for_trading": true,
+      "reject_reasons": [],
       "source_branches": [
-        "F5G概念",
-        "6G概念",
-        "WiFi"
+        "医药商业"
       ],
-      "identity": "6G-F5G情绪龙"
+      "identity": "医药流通辨识度情绪龙"
     },
     {
-      "code": "600488",
-      "name": "津药药业",
+      "code": "688166",
+      "name": "博瑞医药",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-06",
+      "entry_date": "2026-04-15",
       "days_in_pool": 0,
-      "has_signal_today": false,
+      "has_signal_today": true,
       "limit_up_count": 1,
-      "phase": "分歧后修复",
-      "stop_loss": "跌破今日涨停价4%离场",
-      "target": "先看次日5%-8%溢价，再看是否有二次加速",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
+      "phase": "D阶段",
+      "stop_loss": null,
+      "target": "先看次日能否继续保持医药高弹性核心地位，并把化学制药分支强度维持在医药内部前列",
+      "valid_for_trading": true,
+      "reject_reasons": [],
       "source_branches": [
-        "昨日打二板以上表现"
+        "化学制药"
       ],
-      "identity": "短线修复情绪龙"
+      "identity": "化学制药弹性情绪龙"
     },
     {
-      "code": "600487",
-      "name": "亨通光电",
+      "code": "002033",
+      "name": "丽江股份",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-06",
+      "entry_date": "2026-04-15",
       "days_in_pool": 0,
-      "has_signal_today": false,
-      "limit_up_count": 0,
-      "phase": "强势趋势",
-      "stop_loss": "跌破今日收盘价3%离场",
-      "target": "先看前高附近反馈，强则看趋势延续",
-      "valid_for_trading": false,
-      "reject_reasons": [
-        "missing entry price",
-        "missing stop_loss",
-        "missing target"
-      ],
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "C末向D过渡",
+      "stop_loss": null,
+      "target": "先看次日能否把旅游及酒店从单点脉冲做成板块轮动，并出现至少1只跟风强化",
+      "valid_for_trading": true,
+      "reject_reasons": [],
       "source_branches": [
-        "F5G概念",
-        "量子通信"
+        "旅游及酒店"
       ],
-      "identity": "通信链容量核心"
+      "identity": "旅游及酒店试错情绪龙"
     }
   ],
   "allowlist_size": 3,
-  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 1}, 'recent_limit_up': {'executed': True, 'row_count': 2}}"
+  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 3}, 'recent_limit_up': {'executed': True, 'row_count': 8}}"
 }

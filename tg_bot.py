@@ -890,7 +890,9 @@ def cmd_force_review(chat_id):
             )
             if result.returncode == 0:
                 send_message("✅ *复盘完成！V8.0 记忆已更新。*", chat_id)
-                report_path = f"{work_dir}/training_report.md"
+                from datetime import datetime as _dt
+                _today = _dt.now().strftime("%Y-%m-%d")
+                report_path = f"{work_dir}/reports/training_report/training_report_{_today}.md"
                 try:
                     if os.path.exists(report_path):
                         send_document(report_path, chat_id, caption="📄 V8 进化复盘报告")

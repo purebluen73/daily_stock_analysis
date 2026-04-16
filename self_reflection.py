@@ -87,6 +87,116 @@ ALLOWED_MEMORY_TAGS = {
     "low_buy_responsive",
 }
 
+# [V8.2→V9.0] Verdict override: board-aware miss + wrong severity grading
+MISS_VERDICTS = {"MILD_MISS", "CLEAR_MISS", "MAJOR_MISS"}
+WRONG_VERDICTS = {"MILD_WRONG", "CLEAR_WRONG", "MAJOR_WRONG"}
+ALL_SEVERITY_VERDICTS = MISS_VERDICTS | WRONG_VERDICTS
+ALL_VERDICTS = {"CORRECT", "WRONG", "MISSED", "LUCKY"} | ALL_SEVERITY_VERDICTS
+VALID_ACTIONS = {"BUY", "HOLD", "WAIT", "SELL"}
+
+VERDICT_SUCCESS_MAP = {
+    "CORRECT": True, "LUCKY": True,
+    "WRONG": False, "MISSED": False,
+    "MILD_MISS": False, "CLEAR_MISS": False, "MAJOR_MISS": False,
+    "MILD_WRONG": False, "CLEAR_WRONG": False, "MAJOR_WRONG": False,
+}
+VERDICT_EMOJI = {
+    "CORRECT": "✅", "WRONG": "❌", "MISSED": "⚠️", "LUCKY": "🍀",
+    "MILD_MISS": "🟠", "CLEAR_MISS": "🟡", "MAJOR_MISS": "🔴",
+    "MILD_WRONG": "🟠", "CLEAR_WRONG": "🟡", "MAJOR_WRONG": "🔴",
+}
+
+
+def _is_st_name(name: str = "") -> bool:
+    n = str(name or "").upper().replace(" ", "")
+    return "ST" in n  # covers ST/*ST
+
+
+def _get_limit_pct(code: str, name: str = "") -> float:
+    if _is_st_name(name):
+        return 5.0
+    code6 = "".join(ch for ch in str(code or "") if ch.isdigit())[:6]
+    if code6.startswith("30") or code6.startswith("68"):
+        return 20.0
+    if code6.startswith("60") or code6.startswith("00"):
+        return 10.0
+    return 10.0  # fallback
+
+
+def _safe_finite(val, default=0.0):
+    """Return val if finite float, else default. Guards NaN/Inf from LLM/data."""
+    import math
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _classify_miss_severity(decision: str, pct_change: float, limit_pct: float):
+    pct_change = _safe_finite(pct_change)
+    limit_pct = _safe_finite(limit_pct)
+    if decision not in ("WAIT", "SELL") or pct_change <= 0 or limit_pct <= 0:
+        return None, 0.0, 0.0
+    ratio = pct_change / limit_pct
+    effective_ratio = ratio * (1.5 if decision == "SELL" else 1.0)
+
+    if effective_ratio < 0.3:
+        return None, ratio, effective_ratio
+    if effective_ratio < 0.5:
+        return "MILD_MISS", ratio, effective_ratio
+    if effective_ratio < 0.8:
+        return "CLEAR_MISS", ratio, effective_ratio
+    return "MAJOR_MISS", ratio, effective_ratio
+
+
+def _classify_wrong_severity(decision: str, pct_change: float, limit_pct: float):
+    """Grade wrong-direction severity for BUY/HOLD + negative outcome.
+    HOLD gets 0.75x multiplier (less aggressive than BUY).
+    """
+    pct_change = _safe_finite(pct_change)
+    limit_pct = _safe_finite(limit_pct)
+    if decision not in ("BUY", "HOLD") or pct_change >= 0 or limit_pct <= 0:
+        return None, 0.0, 0.0
+    abs_drop = abs(pct_change)
+    ratio = abs_drop / limit_pct
+    effective_ratio = ratio * (1.0 if decision == "BUY" else 0.75)
+
+    if effective_ratio < 0.3:
+        return None, ratio, effective_ratio
+    if effective_ratio < 0.5:
+        return "MILD_WRONG", ratio, effective_ratio
+    if effective_ratio < 0.8:
+        return "CLEAR_WRONG", ratio, effective_ratio
+    return "MAJOR_WRONG", ratio, effective_ratio
+
+
+def _apply_verdict_override(reflection: dict, decision: str, pct_change: float, code: str, name: str = ""):
+    if not isinstance(reflection, dict):
+        return reflection
+
+    llm_verdict = str(reflection.get("verdict", "MISSED")).upper()
+    reflection["llm_verdict"] = llm_verdict
+
+    limit_pct = _get_limit_pct(code, name)
+    pct = _safe_finite(pct_change)
+
+    # Try miss direction (WAIT/SELL + stock went up)
+    severity, ratio, eff_ratio = _classify_miss_severity(decision, pct, limit_pct)
+    # Try wrong direction (BUY/HOLD + stock went down)
+    if severity is None:
+        severity, ratio, eff_ratio = _classify_wrong_severity(decision, pct, limit_pct)
+
+    final_verdict = severity if severity else llm_verdict
+    reflection["verdict"] = final_verdict
+
+    if severity:
+        logger.info(
+            "verdict_override code=%s decision=%s pct=%.2f limit=%.1f ratio=%.3f eff=%.3f llm=%s final=%s",
+            code, decision, pct, limit_pct, ratio, eff_ratio, llm_verdict, final_verdict
+        )
+    return reflection
+
 
 # ==================== 工具函数 ====================
 
@@ -209,7 +319,7 @@ def _normalize_reflection_payload(reflection):
     if not isinstance(reflection, dict):
         return None
 
-    verdict_enum = {"CORRECT", "WRONG", "MISSED", "LUCKY"}
+    verdict_enum = ALL_VERDICTS
     report_verdict_enum = {"ALIGNED", "CONFLICT", "MISSING", "UNKNOWN"}
     execution_alignment_enum = {"ALIGNED", "DEVIATED", "UNKNOWN"}
 
@@ -433,6 +543,13 @@ def llm_reflect_trajectory(
     name = sims[0].get("name", "")
     plan_a = sims[0].get("context_fingerprint", {})
 
+    # [V8.2→V9.0] Board-aware hard constraints for LLM prompt
+    limit_pct = _get_limit_pct(code, name)
+    wait_threshold = round(0.3 * limit_pct, 1)
+    sell_threshold = round(0.2 * limit_pct, 1)
+    buy_wrong_pct = round(0.3 * limit_pct, 1)
+    hold_wrong_pct = round(0.4 * limit_pct, 1)
+
     trajectory_lines = []
     for s in sims:
         snap = s.get("snapshot", {})
@@ -488,6 +605,14 @@ def llm_reflect_trajectory(
 4. 该股的"盘中脾气"规律？(早盘诱多→午后杀, 或低开→尾盘逆转)
 5. 比较 B 与 R：盘中决策是否沿着昨晚报告主剧本执行，还是偏离到副剧本/熔断线？
 
+**硬性判定规则 (MUST follow)**:
+- 该股涨停幅度={limit_pct}%
+- 若 B=WAIT 且 C 涨幅 > {wait_threshold}%，verdict 必须为 MISSED
+- 若 B=SELL 且 C 涨幅 > {sell_threshold}%，verdict 必须为 MISSED
+- 若 B=BUY 且 C 跌幅 > {buy_wrong_pct}%，verdict 必须为 WRONG
+- 若 B=HOLD 且 C 跌幅 > {hold_wrong_pct}%，verdict 必须为 WRONG
+- 程序化覆写为最终裁决
+
 **请严格输出 JSON**:
 {{
     "verdict": "CORRECT / WRONG / MISSED / LUCKY",
@@ -523,14 +648,24 @@ def llm_reflect_trajectory(
 
 
 def _pick_representative_action(sims_group):
-    """从一组决策中选出代表性动作: 有 BUY 就用 BUY, 否则 WAIT"""
-    actions = [s.get("simulated_decision", "WAIT") for s in sims_group]
-    if "BUY" in actions:
-        return "BUY"
-    if "SELL" in actions:
-        return "SELL"
-    if "HOLD" in actions:
-        return "HOLD"
+    """[V9.0] Pick representative action from latest date using majority vote.
+    Normalizes to VALID_ACTIONS. Tie-break: conservative WAIT > HOLD > SELL > BUY.
+    """
+    if not sims_group:
+        return "WAIT"
+    latest_date = max(s.get("timestamp", "")[:10] for s in sims_group)
+    latest_sims = [s for s in sims_group if s.get("timestamp", "")[:10] == latest_date]
+    if not latest_sims:
+        latest_sims = sims_group
+    actions = [str(s.get("simulated_decision", "WAIT")).upper().strip() for s in latest_sims]
+    actions = [a if a in VALID_ACTIONS else "WAIT" for a in actions]
+    from collections import Counter
+    counts = Counter(actions)
+    max_count = counts.most_common(1)[0][1]
+    tie_break_order = ["WAIT", "HOLD", "SELL", "BUY"]
+    for action in tie_break_order:
+        if counts.get(action, 0) == max_count:
+            return action
     return "WAIT"
 
 
@@ -561,13 +696,11 @@ def update_pattern_library(reflection, sim):
     raw_key = str(pattern_update.get("pattern_key", "")).strip().lower()
     verdict = str(reflection.get("verdict", "")).upper()
 
-    # V8.1 Blocker Fix: verdict → success 确定性映射
-    # CORRECT → success=True, WRONG/MISSED → success=False, LUCKY → 不计入样本
-    verdict_map = {"CORRECT": True, "WRONG": False, "MISSED": False}
-    if verdict not in verdict_map:
-        logger.info(f"📚 Pattern skip: verdict={verdict} 不计入样本 (key={raw_key})")
+    # V8.1→V9.0: verdict → success via centralized VERDICT_SUCCESS_MAP
+    if verdict not in VERDICT_SUCCESS_MAP:
+        logger.info(f"📚 Pattern skip: verdict={verdict} not in taxonomy (key={raw_key})")
         return
-    is_success = verdict_map[verdict]
+    is_success = VERDICT_SUCCESS_MAP[verdict]
 
     # Boost-obs patch: reject overlong / non-printable keys (验收标准 #5)
     if len(raw_key) > 80 or (raw_key and not raw_key.isprintable()):
@@ -679,10 +812,17 @@ def update_stock_memory(reflection, sim):
     _daily_c = reflection.get("_daily_data", {})
     _act = sim.get("simulated_decision", "WAIT")
     _pct = round(_safe_float(_daily_c.get("pct_change", 0), 0.0), 2) if _daily_c else 0
-    _right = (
-        (_act in ("BUY", "HOLD") and _pct > 0) or
-        (_act in ("WAIT", "SELL") and _pct <= 0)
-    ) if _daily_c else False
+    # [V9.0] Use centralized VERDICT_SUCCESS_MAP for _right determination
+    _final_verdict = str(reflection.get("verdict", "")).upper()
+    if _final_verdict in VERDICT_SUCCESS_MAP:
+        _right = VERDICT_SUCCESS_MAP[_final_verdict]
+    elif _daily_c:
+        _right = (
+            (_act in ("BUY", "HOLD") and _pct > 0) or
+            (_act in ("WAIT", "SELL") and _pct <= 0)
+        )
+    else:
+        _right = False
     new_call = {
         "date": datetime.now().strftime("%Y-%m-%d"),
         "action": _act,
@@ -701,53 +841,99 @@ def update_stock_memory(reflection, sim):
 # ==================== 报告生成 ====================
 
 def generate_report(reflections, simulations, daily_data):
-    """生成人类可读的进化报告 training_report.md"""
+    """[V9.0] Generate human-readable evolution report — deduped by stock code."""
     today = datetime.now().strftime("%Y-%m-%d")
-    valid_reflections = [r for r in reflections if r is not None]
+
+    # --- F1: Dedup by code — pick latest-timestamp entry per stock ---
+    code_best = {}
+    for sim, ref in zip(simulations, reflections):
+        code = sim.get("code", "unknown")
+        ts = sim.get("timestamp", "")
+        if code not in code_best or ts > code_best[code][2]:
+            code_best[code] = (ref, sim, ts)
+
+    deduped_all = [(ref, sim, code) for code, (ref, sim, _) in code_best.items()]
+    total_stocks = len(deduped_all)
+    failed_reflections = sum(1 for r, _, _ in deduped_all if r is None)
+    valid_refs = [(r, s, c) for r, s, c in deduped_all if r is not None]
+    total = len(valid_refs)
+
+    correct = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "CORRECT")
+    wrong_raw = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "WRONG")
+    missed_raw = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "MISSED")
+    mild_miss = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "MILD_MISS")
+    clear_miss = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "CLEAR_MISS")
+    major_miss = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "MAJOR_MISS")
+    mild_wrong = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "MILD_WRONG")
+    clear_wrong = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "CLEAR_WRONG")
+    major_wrong = sum(1 for r, _, _ in valid_refs if r.get("verdict") == "MAJOR_WRONG")
+
+    # F4: Aggregate counters
+    total_missed = missed_raw + mild_miss + clear_miss + major_miss
+    total_wrong = wrong_raw + mild_wrong + clear_wrong + major_wrong
+
     lines = [
-        f"# 🧬 V8.0 进化复盘报告",
+        f"# 🧬 V9.0 进化复盘报告",
         f"**日期**: {today}",
-        f"**模拟决策数**: {len(simulations)}",
-        f"**成功复盘数**: {len(valid_reflections)}",
+        f"**唯一股票数**: {total_stocks} (复盘成功: {total}, 失败: {failed_reflections})",
+        f"**模拟决策条目**: {len(simulations)}",
         "",
         "---",
-        ""
+        "",
+        "## 📊 总览",
+        "| 指标 | 数值 |",
+        "|------|------|",
+        f"| ✅ 判断正确 | {correct} |",
+        f"| ❌ 判断错误 (总计) | {total_wrong} |",
+        f"| ⚠️ 错过机会 (总计) | {total_missed} |",
     ]
 
-    correct = sum(1 for r in valid_reflections if r.get("verdict") == "CORRECT")
-    wrong = sum(1 for r in valid_reflections if r.get("verdict") == "WRONG")
-    missed = sum(1 for r in valid_reflections if r.get("verdict") == "MISSED")
+    if total_wrong > 0:
+        if wrong_raw > 0:
+            lines.append(f"|   ↳ WRONG (未分级) | {wrong_raw} |")
+        if mild_wrong > 0:
+            lines.append(f"|   ↳ 🟠 轻微错判 (MILD) | {mild_wrong} |")
+        if clear_wrong > 0:
+            lines.append(f"|   ↳ 🟡 明显错判 (CLEAR) | {clear_wrong} |")
+        if major_wrong > 0:
+            lines.append(f"|   ↳ 🔴 严重错判 (MAJOR) | {major_wrong} |")
 
-    lines.append(f"## 📊 总览")
-    lines.append(f"| 指标 | 数值 |")
-    lines.append(f"|------|------|")
-    lines.append(f"| ✅ 判断正确 | {correct} |")
-    lines.append(f"| ❌ 判断错误 | {wrong} |")
-    lines.append(f"| ⚠️ 错过机会 | {missed} |")
-    if valid_reflections:
-        accuracy = round(correct / len(valid_reflections) * 100, 1)
-        lines.append(f"| 📈 准确率 | {accuracy}% |")
+    if total_missed > 0:
+        if missed_raw > 0:
+            lines.append(f"|   ↳ MISSED (未分级) | {missed_raw} |")
+        if mild_miss > 0:
+            lines.append(f"|   ↳ 🟠 轻微错过 (MILD) | {mild_miss} |")
+        if clear_miss > 0:
+            lines.append(f"|   ↳ 🟡 明显错过 (CLEAR) | {clear_miss} |")
+        if major_miss > 0:
+            lines.append(f"|   ↳ 🔴 严重错过 (MAJOR) | {major_miss} |")
+
+    if total > 0:
+        raw_accuracy = round(correct / total * 100, 1)
+        miss_penalty = 0.3 * mild_miss + 0.6 * clear_miss + 1.0 * major_miss
+        wrong_penalty = 0.3 * mild_wrong + 0.6 * clear_wrong + 1.0 * major_wrong
+        weighted_score = correct - miss_penalty - wrong_penalty
+        weighted_accuracy = round(weighted_score / total * 100, 1)
+        lines.append(f"| 📈 原始准确率 | {raw_accuracy}% |")
+        lines.append(f"| 📊 加权准确率 | {weighted_accuracy}% |")
     lines.append("")
 
     lines.append("## 📝 逐笔复盘")
     lines.append("")
 
-    for i, (sim, ref) in enumerate(zip(simulations, reflections)):
-        if ref is None:
-            continue
-        code = sim.get("code", "?")
+    for i, (ref, sim, code) in enumerate(valid_refs):
         name = sim.get("name", "?")
-        verdict_emoji = {
-            "CORRECT": "✅", "WRONG": "❌",
-            "MISSED": "⚠️", "LUCKY": "🍀"
-        }.get(ref.get("verdict", ""), "❓")
+        verdict = ref.get("verdict", "")
+        emoji = VERDICT_EMOJI.get(verdict, "❓")
+        cd = daily_data.get(code, {})
 
-        lines.append(f"### {i+1}. {name} ({code}) {verdict_emoji}")
+        lines.append(f"### {i+1}. {name} ({code}) {emoji}")
         lines.append(f"- **盘中决策 (B)**: {sim.get('simulated_decision', 'N/A')}")
         lines.append(f"- **量比**: {sim.get('snapshot', {}).get('vol_ratio', 'N/A')}")
-        cd = daily_data.get(code, {})
         lines.append(f"- **收盘涨跌 (C)**: {_format_pct(cd.get('pct_change', 'N/A'))}%")
-        lines.append(f"- **判定**: {ref.get('verdict', 'N/A')}")
+        lines.append(f"- **判定**: {verdict}")
+        if ref.get("llm_verdict") and ref.get("llm_verdict") != ref.get("verdict"):
+            lines.append(f"- **覆写**: LLM={ref.get('llm_verdict')} -> FINAL={ref.get('verdict')}")
         lines.append(
             f"- **R 对齐**: report={ref.get('report_verdict', 'UNKNOWN')} | "
             f"execution={ref.get('execution_alignment', 'UNKNOWN')}"
@@ -789,9 +975,14 @@ def generate_report(reflections, simulations, daily_data):
         lines.append(f'\u7edf\u8ba1\u5931\u8d25: {_e}')
     lines.append('')
     lines.append('---')
-    lines.append(f'*V8.0.2 Evolution Engine | Generated at {datetime.now().strftime("%H:%M:%S")}*')
+    lines.append('> **加权惩罚系数**: MISS: MILD=0.3, CLEAR=0.6, MAJOR=1.0 | WRONG: MILD=0.3, CLEAR=0.6, MAJOR=1.0')
+    lines.append('')
+    lines.append(f'*V9.0 Evolution Engine (Bidirectional Override + Dedup) | Generated at {datetime.now().strftime("%H:%M:%S")}*')
 
-    report_path = BASE_DIR / "training_report.md"
+    # [R8] Archive report with date suffix
+    report_dir = BASE_DIR / "reports" / "training_report"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    report_path = report_dir / f"training_report_{today}.md"
     with open(report_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))
 
@@ -814,11 +1005,13 @@ def judge_day():
 
     if not simulations:
         logger.info("📭 今日无盘中模拟数据，无需复盘")
-        # 生成空报告
-        report_path = BASE_DIR / "training_report.md"
+        # 生成空报告 (R8: archive path)
+        today = datetime.now().strftime("%Y-%m-%d")
+        report_dir = BASE_DIR / "reports" / "training_report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report_path = report_dir / f"training_report_{today}.md"
         with open(report_path, 'w', encoding='utf-8') as f:
-            today = datetime.now().strftime("%Y-%m-%d")
-            f.write(f"# 🧬 V8.0 进化复盘报告\n**日期**: {today}\n\n📭 今日无盘中模拟数据。")
+            f.write(f"# 🧬 V8.2 进化复盘报告\n**日期**: {today}\n\n📭 今日无盘中模拟数据。")
         return
 
     # [V8.0.2] 回溯最近 5 个交易日
@@ -926,6 +1119,11 @@ def judge_day():
             max_retries=llm_max_retries,
         )
         reflection = _normalize_reflection_payload(reflection)
+        # [V8.2] Apply verdict override before any downstream update
+        if reflection:
+            rep_action = _pick_representative_action(sims_group)
+            result_c_pct = float(result_c.get("pct_change", 0.0) or 0.0)
+            reflection = _apply_verdict_override(reflection, rep_action, result_c_pct, code, name)
         if reflection:
             reflection["_report_context_fingerprint"] = {
                 "exists": bool(selected_report_ctx),

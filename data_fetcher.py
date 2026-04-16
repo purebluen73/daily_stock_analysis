@@ -196,7 +196,7 @@ def get_market_summary(fallback_concepts=None):
     total_vol = 0
     try:
         t0 = time.time()
-        _dp = get_provider()
+        _dp = _PROVIDER
         _idx_r = _dp.get_index_data()
         if not _idx_r.ok:
             raise RuntimeError("data_provider index failed: %s" % _idx_r.error_message)

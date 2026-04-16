@@ -29,6 +29,33 @@ SGT = ZoneInfo("Asia/Singapore")
 MAX_HISTORY_DAYS = int(os.getenv("EMAIL_HISTORY_DAYS", "7"))
 
 
+
+def _normalize_code(code: str) -> str:
+    """Normalize a pure 6-digit stock code to sh/sz/bj prefixed form for whitelist matching.
+
+    Only processes pure 6-digit strings (non-6-digit input is rejected upstream by _is_valid_6digit).
+    Prefix rules (aligned with Sina data source):
+      920xxx         -> bj  (Beijing Stock Exchange)
+      4xxxxx / 8xxxxx -> bj (Beijing Stock Exchange)
+      6xxxxx / 9xxxxx -> sh (Shanghai)
+      others         -> sz  (Shenzhen)
+    """
+    s = str(code).strip()
+    if len(s) != 6 or not s.isdigit():
+        return s
+    if s[0] in ('4', '8') or s.startswith('920'):
+        return 'bj' + s
+    if s[0] in ('6', '9'):
+        return 'sh' + s
+    return 'sz' + s
+
+
+def _is_valid_6digit(code: str) -> bool:
+    """Return True only if code is a pure 6-digit string."""
+    s = str(code).strip()
+    return len(s) == 6 and s.isdigit()
+
+
 def get_whitelist():
     try:
         print("🛡️ 获取全市场代码白名单...")
@@ -179,10 +206,18 @@ def main():
         final_codes = []
         if whitelist:
             for c in raw_codes:
-                if c in whitelist:
+                if not _is_valid_6digit(c):
+                    print(f"⚠️ 跳过非标准代码: {c!r}")
+                    continue
+                if _normalize_code(c) in whitelist:
                     final_codes.append(c)
+            if raw_codes and not final_codes:
+                sample_raw = list(raw_codes)[:3]
+                sample_wl = list(whitelist)[:3]
+                print(f"⚠️ WARNING: {len(raw_codes)} raw codes all filtered out. "
+                      f"raw_sample={sample_raw}, whitelist_sample={sample_wl}")
         else:
-            final_codes = list(raw_codes)
+            final_codes = [c for c in raw_codes if _is_valid_6digit(c)]
 
         data_to_save = {
             "codes": final_codes,
