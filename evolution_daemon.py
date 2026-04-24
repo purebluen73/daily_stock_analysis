@@ -385,6 +385,61 @@ def _build_pattern_warnings(pattern_library):
     return "\n".join(x[3] for x in selected)
 
 
+# ==================== P4 Breakout Helpers ====================
+
+_BREAKOUT_VETO_KEYWORDS = frozenset({
+    "跌停", "炸板", "系统性", "崩盘", "资金撤", "大幅杀跌", "拉高出货", "出逃",
+    "恐慧", "反转", "崩溃", "止损", "减仓", "避险", "做空", "利空",
+    "limit down", "breakdown", "collapse", "dump", "panic", "reversal",
+})
+
+
+def _safe_float_cfg(cfg, key, default, logger=None):
+    try:
+        return float(cfg.get(key, default))
+    except (TypeError, ValueError) as e:
+        if logger:
+            logger.warning("[CFG_PARSE] %s=%r invalid, using default=%.1f (%s)", key, cfg.get(key), default, e)
+        return default
+
+
+def _safe_int_cfg(cfg, key, default, logger=None):
+    try:
+        return int(cfg.get(key, default))
+    except (TypeError, ValueError) as e:
+        if logger:
+            logger.warning("[CFG_PARSE] %s=%r invalid, using default=%d (%s)", key, cfg.get(key), default, e)
+        return default
+
+
+def _cfg_bool(cfg, key, default):
+    v = cfg.get(key, default)
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in {"true", "1", "yes"}
+
+
+def _compute_breakout_score(vol_ratio, pct_change, minutes_elapsed, cfg, logger=None):
+    """Mechanical breakout confirmation score (0-3). Twitter-evidence parameters."""
+    vr_thresh  = _safe_float_cfg(cfg, "BREAKOUT_CONFIRM_VR", 2.0, logger)
+    min_thresh = _safe_int_cfg(cfg, "BREAKOUT_CONFIRM_MINUTES", 10, logger)
+    threshold  = _safe_int_cfg(cfg, "BREAKOUT_CONFIRM_SCORE_THRESHOLD", 2, logger)
+    score = 0; conds = []
+    if vol_ratio >= vr_thresh:
+        score += 1; conds.append(f"量比✓({vol_ratio:.1f}≥{vr_thresh})")
+    else:
+        conds.append(f"量比✗({vol_ratio:.1f}<{vr_thresh})")
+    if minutes_elapsed >= min_thresh:
+        score += 1; conds.append(f"时段✓({minutes_elapsed}min≥{min_thresh}min)")
+    else:
+        conds.append(f"时段✗({minutes_elapsed}min<{min_thresh}min)")
+    if pct_change > 0:
+        score += 1; conds.append(f"涨幅✓({pct_change:+.1f}%)")
+    else:
+        conds.append(f"涨幅✗({pct_change:+.1f}%)")
+    return {"score": score, "confirmed": score >= threshold, "detail": " | ".join(conds)}
+
+
 # ==================== L3/L4: LLM 盘中推理 ====================
 
 
@@ -568,6 +623,15 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
     if identity_hint == "🔁轮动低吸":
         rotation_hint = "\n  （5日内风口轮动候选，今日不在主线风口属正常，重点看技术位确认和量能，不以主线归属否决）"
 
+    _bscore     = metrics.get("breakout_score", 0)
+    _bconfirmed = metrics.get("breakout_confirmed", False)
+    _bdetail    = metrics.get("breakout_detail", "")
+    _bthresh    = metrics.get("breakout_score_threshold", 2)
+    _bline = (
+        f"- 放量确认评分: {_bscore}/3(≥{_bthresh}=CONFIRMED)"
+        f" [{"CONFIRMED ✓" if _bconfirmed else "UNCONFIRMED"}]"
+        f" ({_bdetail})"
+    ) if _bscore or _bconfirmed else ""
     prompt = f"""**【盘中静默模拟 - V8.1】**
 你是 A 股量化系统盘中观察者。请结合方针、身份和盘口做模拟决策。
 
@@ -585,6 +649,7 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 - 乖离率: {metrics['bias']}% (偏离5日线)
 - 已开盘分钟: {metrics['minutes_elapsed']}
 {herd_label}
+{_bline}
 
 {current_time_line}
 
@@ -604,6 +669,7 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 - "⚠️强烈反对"类模式出现时，BUY confidence 不超过 40
 - WAIT 无明确利空时 confidence 应在 60-85，不给 95+
 - 只有确定性极高(涨停封死/跌停无量)才给 90+
+- 若放量确认评分≥{_bthresh}/3（CONFIRMED）：BUY confidence 下限 55；若输出 WAIT，reason 必须写明具体否决事实，禁止以“可能是假突破”或“等待确认”为由
 
 **乖离率使用规则（严格执行）**:
 - 乖离率仅作参考，禁止作为单一否决条件
@@ -1255,6 +1321,15 @@ def run_daemon():
                 trigger_str = " + ".join(triggers)
                 logger.info(f"🔔 [{code} {name}] 唤醒! {trigger_str}")
 
+                # === P4: breakout score ===
+                _safe_vr  = float(vol_ratio) if isinstance(vol_ratio, (int, float)) and vol_ratio == vol_ratio else 0.0
+                _safe_pct = float(pct_change) if isinstance(pct_change, (int, float)) and pct_change == pct_change else 0.0
+                _safe_min = int(metrics.get("minutes_elapsed") or 0)
+                _bs = _compute_breakout_score(_safe_vr, _safe_pct, _safe_min, config, logger)
+                metrics["breakout_score"]     = _bs["score"]
+                metrics["breakout_confirmed"] = _bs["confirmed"]
+                metrics["breakout_detail"]    = _bs["detail"]
+                metrics["breakout_score_threshold"] = _safe_int_cfg(config, "BREAKOUT_CONFIRM_SCORE_THRESHOLD", 2, logger)
                 # === L3/L4: 推理层 (LLM 介入) ===
                 stock_memory_all = load_json(DATA_DIR / "stock_memory.json")
                 memory = stock_memory_all.get(code, {})
@@ -1310,6 +1385,23 @@ def run_daemon():
                 else:
                     action_norm = "WAIT"
                 simulation_result["action"] = action_norm
+                # P4 post-LLM breakout veto guard
+                if metrics.get("breakout_confirmed") and action_norm == "WAIT":
+                    _veto_reason = str(simulation_result.get("reason", "")).strip()
+                    _veto_norm = _veto_reason.lower()
+                    _has_veto = any(kw in _veto_norm for kw in _BREAKOUT_VETO_KEYWORDS)
+                    _force_up = _cfg_bool(config, "BREAKOUT_FORCE_UPGRADE", False)
+                    if not _has_veto and _force_up:
+                        logger.warning("[BREAKOUT_UPGRADE] %s WAIT->BUY: confirmed, no substantive veto", code)
+                        action_norm = "BUY"
+                        simulation_result["action"] = "BUY"
+                        simulation_result["confidence"] = max(int(_safe_float(simulation_result.get("confidence", 55), 55)), 55)
+                        simulation_result["_breakout_forced_upgrade"] = True
+                    elif _has_veto:
+                        logger.info("[BREAKOUT_VETO_OK] %s WAIT: substantive veto found", code)
+                    else:
+                        logger.warning("[BREAKOUT_VETO_THIN] %s WAIT no substantive veto (len=%d): %r", code, len(_veto_reason), _veto_reason[:60])
+                        simulation_result["_breakout_veto_unsubstantiated"] = True
                 confidence_val = int(_safe_float(simulation_result.get("confidence", 0), 0))
 
                 mq_selected = False

@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -96,11 +97,42 @@ def _sanitize_demon_code(raw: str) -> str:
     return _re_module.sub(r"[^0-9]", "", str(raw))[:6]
 
 
-def _safe_limit_up(raw) -> int:
-    try:
-        return max(0, int(raw or 0))
-    except (ValueError, TypeError):
+def _safe_non_negative_int(raw) -> int:
+    """Convert raw to non-negative int. Returns 0 for None/NaN/Inf/non-numeric strings."""
+    if raw is None:
         return 0
+    try:
+        f = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(f):
+        return 0
+    try:
+        return max(0, int(f))
+    except (ValueError, OverflowError):
+        return 0
+
+def _safe_limit_up(raw) -> int:  # backward-compat alias
+    return _safe_non_negative_int(raw)
+
+# P1 breadth consistency thresholds
+_BREADTH_IS_STRONG_RATIO  = 2 / 3
+_BREADTH_IS_WEAK_RATIO    = 1 / 3
+_BREADTH_LPE_STRONG_COUNT = 80
+_BREADTH_LPE_MID_COUNT    = 40
+_BREADTH_DIVERGENCE_RATIO = 0.40
+
+def _safe_log_preview(obj, max_len: int = 500) -> str:
+    """Safe preview of arbitrary object for logging. Strips control chars."""
+    try:
+        s = str(obj)
+        truncated = len(s) > max_len
+        s = s[:max_len]
+        safe = ''.join(c if (c.isprintable() or c in ' \t') else '?' for c in s)
+        return safe + '...(truncated)' if truncated else safe
+    except Exception:
+        return '<preview_error>'
+
 
 
 def validate_output_discipline(article: str, logger: logging.Logger) -> list[str]:
@@ -771,6 +803,17 @@ def _mx_query_demon(query: str, logger: logging.Logger, api_key: str, timeout: f
         rows = [map_mx_row_fields(row, column_map) for row in data_list if isinstance(row, dict)]
     if not rows:
         rows = parse_markdown_table_rows(str(data_node.get("partialResults") or ""))
+    if not rows:
+        _dl_len = len(data_list) if isinstance(data_list, list) else -1
+        _pr = data_node.get("partialResults") if isinstance(data_node, dict) else None
+        _pr_len = len(_pr) if isinstance(_pr, (list, dict)) else (0 if _pr is None else -1)
+        logger.warning(
+            "_mx_query_demon empty result: query=%r dataList_len=%d partialResults_len=%d raw_body=%s",
+            query[:80],
+            _dl_len,
+            _pr_len,
+            _safe_log_preview(body) if (_dl_len == 0 and _pr_len == 0) else "<skipped>",
+        )
     return rows
 
 
@@ -1625,10 +1668,26 @@ def build_user_prompt(
             f"- 平盘家数：{format_int(spot.get('flat'))}",
             f"- 近似涨停数（涨跌幅>=9.8%）：{format_int(spot.get('limit_up'))}",
             f"- 近似跌停数（涨跌幅<=-9.8%）：{format_int(spot.get('limit_down'))}",
-            "",
-            "【概念板块Top15】",
         ]
     )
+    _adv = _safe_int_spot(spot.get("advancers"))
+    _dec = _safe_int_spot(spot.get("decliners"))
+    _lup = _safe_int_spot(spot.get("limit_up"))
+    _sum = _adv + _dec
+    if _sum > 0:
+        _rr = round(_adv / _sum * 100, 1)
+        _bl = ("宽度强(涨跌比>2:1)" if _adv > _dec * 2
+               else "宽度弱(涨跌比<1:2)" if _dec > _adv * 2
+               else "宽度中(涨跌比均衡)")
+    else:
+        _rr, _bl = None, "宽度未知(数据缺失)"
+    lines.extend([
+        f"- 红盘占比(红/(红+绿))：{f'{_rr}%' if _rr is not None else 'N/A'}",
+        f"- 宽度标签(index_sentiment参考)：{_bl}",
+        f"- 涨停数(local_profit_effect参考：强>80/中40-80/弱<40)：{format_int(_safe_int_spot(_lup))}",
+        "",
+        "【概念板块Top15】",
+    ])
 
     concepts = market_data.get("concepts", [])
     concept_names = [str(item.get("name") or "").strip() for item in concepts if str(item.get("name") or "").strip()]
@@ -1963,6 +2022,14 @@ def save_output(
     for ds in meta.get("demon_stocks", []):
         if isinstance(ds, dict) and "stop_loss" in ds and "stop_loss_price" not in ds:
             ds["stop_loss_price"] = ds["stop_loss"]
+    # Coerce limit_up_count to int — LLM may return strings like "首板"
+    for ds in meta.get("demon_stocks", []):
+        if isinstance(ds, dict):
+            raw_val = ds.get("limit_up_count")
+            coerced = _safe_non_negative_int(raw_val)
+            if raw_val is not None and not isinstance(raw_val, int):
+                logger.debug("demon_stocks limit_up_count coerced: raw=%r -> %d", raw_val, coerced)
+            ds["limit_up_count"] = coerced
     # Run tradeability validation on demon_stocks
     tradable_count = 0
     observe_only_count = 0
@@ -2386,6 +2453,88 @@ def merge_review_meta(
 
 AGGRESSIVE_BIAS_VALUES = ("做多", "条件做多")
 MAX_BIAS_WHEN_WEAK = "观望"
+
+
+
+def _safe_int_spot(v) -> int:
+    """Safe int coercion for spot breadth fields; returns 0 on None/NaN/str."""
+    try:
+        f = float(v)
+        return int(f) if f == f else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _validate_breadth_consistency(meta, spot, logger):
+    """Auto-correct index_sentiment / local_profit_effect vs actual breadth data.
+
+    advancers = change_pct > 0 strictly (verified parse_spot_dataframe ~line 1119).
+    rising_ratio = advancers / (advancers + decliners), excludes flat stocks.
+    Double-pass safe: _breadth_auto_corrected is cumulative OR.
+    """
+    if not isinstance(spot, dict):
+        spot = {}
+    adv = _safe_int_spot(spot.get("advancers"))
+    dec = _safe_int_spot(spot.get("decliners"))
+    lup = _safe_int_spot(spot.get("limit_up"))
+    adv_dec_sum = adv + dec
+
+    reasons = []
+    corrected = bool(meta.get("_breadth_auto_corrected", False))
+
+    if adv_dec_sum > 0:
+        rising_ratio = adv / adv_dec_sum
+        current_is = meta.get("index_sentiment", "弱")
+        if rising_ratio < _BREADTH_IS_WEAK_RATIO and current_is in {"强", "中"}:
+            logger.warning(
+                "[BREADTH_VALIDATE] index_sentiment=%s rising_ratio=%.1f%%(<%d%%) -> 弱",
+                current_is, rising_ratio * 100, int(_BREADTH_IS_WEAK_RATIO * 100),
+            )
+            meta["index_sentiment"] = "弱"
+            reasons.append(f"is:{current_is}->弱(ratio={rising_ratio:.2f})")
+            corrected = True
+        elif rising_ratio > _BREADTH_IS_STRONG_RATIO and current_is == "弱":
+            logger.info(
+                "[BREADTH_VALIDATE] index_sentiment=弱 rising_ratio=%.1f%%(>%d%%) -> 中",
+                rising_ratio * 100, int(_BREADTH_IS_STRONG_RATIO * 100),
+            )
+            meta["index_sentiment"] = "中"
+            reasons.append(f"is:弱->中(ratio={rising_ratio:.2f})")
+            corrected = True
+    else:
+        rising_ratio = None
+
+    current_lpe = meta.get("local_profit_effect", "弱")
+    if lup < _BREADTH_LPE_MID_COUNT and current_lpe in {"强", "中"}:
+        logger.warning(
+            "[BREADTH_VALIDATE] local_profit_effect=%s limit_up=%d(<%d) -> 弱",
+            current_lpe, lup, _BREADTH_LPE_MID_COUNT,
+        )
+        meta["local_profit_effect"] = "弱"
+        reasons.append(f"lpe:{current_lpe}->弱(lup={lup})")
+        corrected = True
+    elif lup <= _BREADTH_LPE_STRONG_COUNT and current_lpe == "强":
+        logger.warning(
+            "[BREADTH_VALIDATE] local_profit_effect=强 limit_up=%d(<=%d) -> 中",
+            lup, _BREADTH_LPE_STRONG_COUNT,
+        )
+        meta["local_profit_effect"] = "中"
+        reasons.append(f"lpe:强->中(lup={lup})")
+        corrected = True
+
+    if rising_ratio is not None:
+        meta["sentiment_divergence"] = (
+            rising_ratio < _BREADTH_DIVERGENCE_RATIO
+            and meta.get("local_profit_effect") in {"强", "中"}
+        )
+    else:
+        meta["sentiment_divergence"] = False
+
+    meta["_breadth_auto_corrected"] = corrected
+    if reasons:
+        meta["_breadth_correction_reasons"] = reasons
+    meta["sentiment_divergence_flag"] = meta["sentiment_divergence"]
+    return meta
 
 
 def enforce_bias_constraint(meta: dict[str, Any], logger: logging.Logger) -> dict[str, Any]:
@@ -2842,6 +2991,7 @@ def main() -> int:
 
         meta, article = extract_response_parts(raw_response)
         meta = normalize_review_meta(meta, logger, "initial-llm-meta")
+        meta = _validate_breadth_consistency(meta, market_data.get("spot_data") or {}, logger)
         meta = enforce_bias_constraint(meta, logger)
         soft_check_rotation_section(article, logger)
         check_rotation_candidates_against_concepts(meta, concept_names, logger)
@@ -2861,6 +3011,7 @@ def main() -> int:
             runtime_budget_sec=evening_max_runtime_sec,
         )
         meta = normalize_review_meta(meta, logger, "post-quality-gate-meta")
+        meta = _validate_breadth_consistency(meta, market_data.get("spot_data") or {}, logger)
         meta = enforce_bias_constraint(meta, logger)
         soft_check_rotation_section(article, logger)
         check_rotation_candidates_against_concepts(meta, concept_names, logger)
