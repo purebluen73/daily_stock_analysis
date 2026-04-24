@@ -18,6 +18,11 @@ import random
 import re
 import logging
 from datetime import datetime, timedelta
+try:
+    from zoneinfo import ZoneInfo
+    _TZ_SH = ZoneInfo("Asia/Shanghai")
+except ImportError:
+    _TZ_SH = None
 from pathlib import Path
 from collections import defaultdict
 from zoneinfo import ZoneInfo
@@ -382,7 +387,35 @@ def _build_pattern_warnings(pattern_library):
 
 # ==================== L3/L4: LLM 盘中推理 ====================
 
-def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None, report_summary="无昨晚有效报告结论", pattern_warnings=""):
+
+def _get_market_time(metrics: dict) -> str:
+    """Extract HH:MM from market data timestamp if available, else use Shanghai wall-clock."""
+    import re as _re
+    from datetime import datetime, timezone as _tz
+    for key in ("last_update_time", "bar_time", "time", "update_time"):
+        raw = metrics.get(key)
+        if raw is None:
+            continue
+        try:
+            epoch = float(raw)
+            if epoch >= 1e12:
+                epoch /= 1000.0
+            if epoch >= 1e9:
+                dt = datetime.fromtimestamp(epoch, tz=(_TZ_SH or _tz.utc))
+                return dt.strftime("%H:%M")
+        except (TypeError, ValueError):
+            pass
+        s = str(raw).strip()
+        m = _re.search(r'\d{4}-\d{2}-\d{2}[T ]\s*(\d{2}:\d{2})', s)
+        if m:
+            return m.group(1)
+        m = _re.match(r'^(\d{2}:\d{2})', s)
+        if m:
+            return m.group(1)
+    _now_sh = datetime.now(tz=_TZ_SH) if _TZ_SH else datetime.now()
+    return _now_sh.strftime("%H:%M")
+
+def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None, report_summary="无昨晚有效报告结论", pattern_warnings="", current_time: str = ""):
     """
     L3/L4 推理层: 给出 BUY/WAIT/SELL 模拟决策
     [Fix V8.0.5] 注入作战方针 + 概念 + 身份提示
@@ -403,6 +436,29 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
                 )
             )
         trajectory_ctx = "\n".join(parts)
+
+    # Current time context (injected by caller using Shanghai timezone)
+    if current_time:
+        try:
+            hh, mm = int(current_time[:2]), int(current_time[3:5])
+            t = hh * 60 + mm
+            if 570 <= t < 600:
+                _trading_session = "（早盘开盘阶段，09:30-09:59）"
+            elif 600 <= t < 690:
+                _trading_session = "（早盘中段，10:00-11:29）"
+            elif 690 <= t < 780:
+                _trading_session = "（午休时段，11:30-12:59，市场暂停交易）"
+            elif 780 <= t < 870:
+                _trading_session = "（午后交易时段，13:00-14:29）"
+            elif 870 <= t < 900:
+                _trading_session = "（尾盘阶段，14:30-14:59）"
+            else:
+                _trading_session = "（盘外时段，非交易时间）"
+        except Exception:
+            _trading_session = ""
+        current_time_line = f"**当前时间（上海）**: {current_time}{_trading_session}"
+    else:
+        current_time_line = "**当前时间**: 未知（首次观察，无时间上下文）"
 
     battle_plan = context.get("battle_plan", "") or "无"
     mail_concepts = context.get("mail_concepts", []) or []
@@ -446,6 +502,11 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
         identity_hint = "🦖概念观察"
     else:
         identity_hint = "🐛跟风杂毛"
+
+    # [R4] Rotation pool identity override: only upgrade from 跟风杂毛
+    report_source = context.get("report_source", "")
+    if report_source == "rotation_pool" and identity_hint == "🐛跟风杂毛":
+        identity_hint = "🔁轮动低吸"
 
     herd_label = ""
     try:
@@ -498,12 +559,24 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
     except Exception:
         herd_label = ""
 
-    prompt = f"""**【盘中静默模拟 - V8.0.5】**
+    # [R2] Surface latest 2 trap_history entries prominently (higher priority than tags)
+    recent_lessons = (memory.get("trap_history") or [])[-2:] if memory else []
+    lesson_block = "\n".join(f"  · {l}" for l in recent_lessons) if recent_lessons else "  无"
+
+    # [R4] Rotation pool context hint
+    rotation_hint = ""
+    if identity_hint == "🔁轮动低吸":
+        rotation_hint = "\n  （5日内风口轮动候选，今日不在主线风口属正常，重点看技术位确认和量能，不以主线归属否决）"
+
+    prompt = f"""**【盘中静默模拟 - V8.1】**
 你是 A 股量化系统盘中观察者。请结合方针、身份和盘口做模拟决策。
+
+**最新个股教训（优先级高于身份标签）**:
+{lesson_block}
 
 **作战方针(A)**: {battle_plan}
 **今日风口**: {'/'.join(mail_concepts) if mail_concepts else '暂无'}
-**个股身份**: {identity_hint}
+**个股身份**: {identity_hint}{rotation_hint}
 **个股概念**: {stock_concept_str}
 
 **实时数据** ({name} {code}):
@@ -512,6 +585,8 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 - 乖离率: {metrics['bias']}% (偏离5日线)
 - 已开盘分钟: {metrics['minutes_elapsed']}
 {herd_label}
+
+{current_time_line}
 
 **今日历史判断**:
 {trajectory_ctx}
@@ -529,6 +604,12 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 - "⚠️强烈反对"类模式出现时，BUY confidence 不超过 40
 - WAIT 无明确利空时 confidence 应在 60-85，不给 95+
 - 只有确定性极高(涨停封死/跌停无量)才给 90+
+
+**乖离率使用规则（严格执行）**:
+- 乖离率仅作参考，禁止作为单一否决条件
+- 昨晚报告已预设确认条件且盘中已满足时，乖离约束自动降权
+- Phase E 强趋势股放量越关键价位后，乖离>10% 不构成否决
+- 非主线股放量越关键价位后，乖离约束同样降权
 
 请严格输出 JSON：
 {{
@@ -1210,10 +1291,13 @@ def run_daemon():
                         ])
 
                 simulation_result = llm_intraday_think(
-                    client, model, market_context, metrics, memory, code, name,
+                    client, model,
+                    {**market_context, "report_source": report_stock_ctx.get("source", "")},
+                    metrics, memory, code, name,
                     today_history=today_sim_cache.get(code, []),
                     report_summary=report_summary,
                     pattern_warnings=pattern_warnings,
+                    current_time=_get_market_time(metrics),
                 )
 
                 action_raw = str(simulation_result.get("action", "WAIT")).upper()

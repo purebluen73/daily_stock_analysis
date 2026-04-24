@@ -35,6 +35,8 @@ class MQSignalHandler:
         self.max_positions = self._validated_max_positions()
         self.single_cap = self._validated_single_cap()
         self.min_confidence = _cfg_int(config, "MQ_MIN_CONFIDENCE", 60)
+        self.probe_upgrade_confidence = _cfg_int(config, "MQ_PROBE_UPGRADE_CONFIDENCE", 70)
+        self.nav_fail_block_upgrade = _cfg_bool(config, "MQ_NAV_FAIL_BLOCK_UPGRADE", True)
         self.stop_loss_pct = _cfg_float(config, "MQ_STOP_LOSS_PCT", 0.05)
         self.take_profit_pct = _cfg_float(
             config, "MQ_TAKE_PROFIT_PCT", 0.15
@@ -62,9 +64,36 @@ class MQSignalHandler:
         logger.info(
             f"[MQ] init: max_positions={self.max_positions}, "
             f"single_cap={self.single_cap}, min_conf={self.min_confidence}, "
+            f"probe_upgrade_conf={self.probe_upgrade_confidence}, "
+            f"nav_fail_block={self.nav_fail_block_upgrade}, "
             f"stop_loss={self.stop_loss_pct}, take_profit={self.take_profit_pct}, "
             f"dry_run={self.dry_run}"
         )
+
+
+    def _read_nav_state(self) -> dict:
+        """Read nav state from .nav_state.json written by mq_sync.py nav."""
+        import json as _json
+        from pathlib import Path as _Path
+        nav_state_path = _Path(__file__).resolve().parent.parent / ".nav_state.json"
+        try:
+            state = _json.loads(nav_state_path.read_text())
+            return state if isinstance(state, dict) else {}
+        except Exception:
+            return {}
+
+    @property
+    def _nav_should_block(self) -> bool:
+        """Block probe->full only when NAV SDK is available but requests fail >=3 times."""
+        if not self.nav_fail_block_upgrade:
+            return False
+        state = self._read_nav_state()
+        status = str(state.get("status", "unknown"))
+        if status == "compat":
+            return False
+        if status == "fail":
+            return int(state.get("consecutive_failures", 0)) >= 3
+        return False
 
     # ==================== Validation ====================
 
@@ -262,7 +291,14 @@ class MQSignalHandler:
             }
             logger.info(f"[MQ] {code} PROBE entry: weight={weight:.4f}, conf={confidence}, rank={rank}")
         elif self.intended_positions[code].get("phase") == "probe":
-            if confidence >= 70:
+            if self._nav_should_block:
+                nav_state = self._read_nav_state()
+                logger.warning(
+                    f"[MQ] {code} probe->full blocked — NAV real failure "
+                    f"(consecutive={nav_state.get('consecutive_failures', '?')})"
+                )
+                return True
+            if confidence >= self.probe_upgrade_confidence:
                 if rank <= 3:
                     weight = base_weight * 1.2
                 elif rank <= 7:

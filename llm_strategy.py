@@ -12,6 +12,49 @@ from core.config_loader import load_runtime_config
 CFG = load_runtime_config()
 
 
+
+def normalize_trade_style(result: dict) -> dict:
+    """Post-LLM: enforce trade_style/final_decision consistency invariant."""
+    VALID_DECISIONS = {"BUY", "HOLD", "WAIT", "SELL"}
+    SELL_STYLES = {"❌核按钮"}
+    BUY_STYLES = {"⚡弱转强博弈", "🦅空中加油", "🎣超跌低吸"}
+    HOLD_STYLES = {"🛡️趋势防守"}
+    WAIT_STYLES = {"👀观望"}
+
+    raw_decision = str(result.get("final_decision", "WAIT") or "WAIT").strip().upper()
+    decision = raw_decision if raw_decision in VALID_DECISIONS else "WAIT"
+    style = result.get("trade_style", "")
+
+    corrected = False
+    corrected_style = style
+    corrected_decision = decision
+
+    if raw_decision not in VALID_DECISIONS:
+        corrected_style = "👀观望"
+        corrected_decision = "WAIT"
+        corrected = True
+    elif decision == "SELL" and style not in SELL_STYLES:
+        corrected_style = "❌核按钮"
+        corrected = True
+    elif decision == "WAIT" and style not in WAIT_STYLES:
+        corrected_style = "👀观望"
+        corrected = True
+    elif decision == "HOLD" and style not in HOLD_STYLES:
+        corrected_style = "🛡️趋势防守"
+        corrected = True
+    elif decision == "BUY" and style not in BUY_STYLES:
+        corrected_style = "👀观望"
+        corrected_decision = "WAIT"
+        corrected = True
+
+    if corrected:
+        result["trade_style"] = corrected_style
+        result["final_decision"] = corrected_decision
+        result["_trade_style_corrected"] = True
+        result["_trade_style_original"] = style
+        result["_decision_original"] = raw_decision
+    return result
+
 class FusionStrategy:
     _CSV_ALIAS = {
         "开盘": "open",
@@ -469,6 +512,14 @@ class FusionStrategy:
             2. **清洗**: 拒绝深跌 (<5%) 或 长下影线
             3. **结果**: 今日缩量新高 (vol < MA5*90%)
             -> **结论**: 满足则为**主力锁仓**，严禁判为背离！
+          - **[trade_style 强制绑定，不可自选]**:
+            * final_decision=BUY + 量价放量站回reclaim_price → trade_style="⚡弱转强博弈"
+            * final_decision=BUY + 价格突破breakout_confirm_price且量能确认 → trade_style="🦅空中加油"
+            * final_decision=BUY + Spring结构/超跌反弹 → trade_style="🎣超跌低吸"
+            * final_decision=HOLD + Phase E/妖股锁仓 → trade_style="🛡️趋势防守"
+            * final_decision=WAIT/无明确信号 → trade_style="👀观望"
+            * final_decision=SELL + BC/高位放量滞涨 → trade_style="❌核按钮"
+            按顺序匹配，第一条命中即止。trade_style必须与final_decision逻辑一致。
 
         **【第四层：实战推演 (Scenario Wargaming) - 预判下一个交易日】**
         **严禁"废话文学"！** 不准写"若高开则A，若低开则B"的平铺式剧本。必须**敢于表态、分清主次**。
@@ -491,7 +542,7 @@ class FusionStrategy:
            - 主剧本必须包含至少一个动态阈值或动态价位。
 
         3. **副剧本 (Secondary, 概率Y%)**：如果主剧本不成立，【明日】会是什么情况？如何应对？
-           - **弱转强逻辑**：若【今日】强势，且【明日】低开不超过弱分歧阈值(-{dynamic_thresholds['weak_open_pct']}%)，观察9:40前能否放量站回**{dynamic_thresholds['reclaim_price']}**，站稳即为弱转强买点。
+           - **弱转强逻辑**：若【今日】强势，且【明日】低开不超过弱分歧阈值(-{dynamic_thresholds['weak_open_pct']}%)，在早盘确认窗口（通常为开盘后20~40分钟内，以实际量价节奏为准，不以钟点为唯一标准）能否放量站回**{dynamic_thresholds['reclaim_price']}**，站稳即为弱转强买点。
            - **炸板反包**：若【今日】摸板未封(炸板)，且【明日】竞价高开，可确认为反包信号。
            - **失控警告**：若【明日】直接低开达到失控阈值(-{dynamic_thresholds['panic_gap_pct']}%)且无法回收**{dynamic_thresholds['reclaim_price']}**，视为量化失控，直接抢跑。
            - **续强确认**：若【明日】放量站稳**{dynamic_thresholds['breakout_confirm_price']}**，可确认延续。
@@ -578,6 +629,7 @@ class FusionStrategy:
                             if d_key not in res["dynamic_thresholds"]:
                                 res["dynamic_thresholds"][d_key] = d_value
 
+                    res = normalize_trade_style(res)
                     return res
             except Exception as e:
                 print(f"⚠️ LLM Error (Attempt {attempt + 1}/3): {e}")

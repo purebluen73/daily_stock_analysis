@@ -135,6 +135,39 @@ def _price_pattern(change_pct: float) -> str:
     return "震荡"
 
 
+def _safe_float_vr(v: Any) -> float:
+    """Safe float conversion for volume_ratio: handles None, empty string, 'N/A', NaN."""
+    try:
+        f = float(v)
+        if f != f:  # NaN check
+            return 0.0
+        return max(0.0, f)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _price_pattern_v2(change_pct: float, volume_ratio: Any) -> str:
+    """量价组合形态识别。volume_ratio=0时退化为纯涨跌幅分档。"""
+    vr = _safe_float_vr(volume_ratio)
+    if change_pct >= 9.5:
+        return "涨停"
+    if change_pct >= 5.0 and vr >= 1.5:
+        return "放量大涨"
+    if change_pct >= 5.0:
+        return "大涨"
+    if 1.0 <= change_pct < 5.0 and vr >= 2.0:
+        return "放量上攻"
+    if change_pct <= -9.5:
+        return "跌停"
+    if change_pct <= -5.0 and vr >= 1.5:
+        return "放量大跌"
+    if change_pct <= -5.0:
+        return "大跌"
+    if abs(change_pct) < 1.0 and vr < 0.8:
+        return "缩量震荡"
+    return "震荡"
+
+
 def fetch_today_universe() -> list[dict[str, Any]]:
     """Fetch market snapshot from Eastmoney clist API."""
     fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
@@ -192,7 +225,7 @@ def fetch_today_universe() -> list[dict[str, Any]]:
                         "float_cap": max(float_cap, 0.0),
                         "turnover_amount": max(turnover_amount, 0.0),
                         "volume_ratio": max(volume_ratio, 0.0),
-                        "price_pattern": _price_pattern(change_pct),
+                        "price_pattern": _price_pattern_v2(change_pct, volume_ratio),
                     }
                 )
             page += 1
@@ -275,20 +308,30 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
 
 
 def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
-    """
-    Fetch universe via data_provider unified entry (Sina HQNode primary).
-
-    Returns:
-      (stocks, source_name, source_attempts)
-    where source_name in {"sina_hqnode", ""}.
-    """
+    """Fetch universe. Primary: Eastmoney clist (has volume_ratio f10). Fallback: data_provider/Sina (volume_ratio=0.0)."""
     attempts: list[dict[str, Any]] = []
 
+    # Primary: Eastmoney clist (provides real volume_ratio via f10)
+    try:
+        stocks = fetch_today_universe()
+        if stocks:
+            _record_source_attempt(attempts, "eastmoney_clist", True, "")
+            log.info("herd_source=eastmoney_clist count=%d", len(stocks))
+            return stocks, "eastmoney_clist", attempts
+        _record_source_attempt(attempts, "eastmoney_clist", False, "empty_response")
+        log.warning("herd_source_eastmoney_empty")
+    except Exception as exc:
+        err = _safe_error_text(exc)
+        _record_source_attempt(attempts, "eastmoney_clist", False, err)
+        log.warning("herd_source_eastmoney_exception: error=%s", err)
+
+    # Fallback: data_provider / Sina HQNode (volume_ratio=0.0, degraded scoring)
     try:
         dp = get_provider()
         result = dp.get_market_snapshot()
         if result.ok and result.data:
             _record_source_attempt(attempts, result.provider, True, "")
+            log.warning("herd_source=%s (degraded fallback, volume_ratio=0.0)", result.provider)
             return result.data, result.provider, attempts
         else:
             _record_source_attempt(attempts, result.provider or "data_provider", False, result.error_code)
@@ -369,12 +412,16 @@ def score_stock(stock: dict[str, Any], recent_l2_counts: dict[str, int]) -> dict
     cap_score = 25 if cap <= 500 else (18 if cap <= 1000 else 10)
     vr_score = 30 if vr >= 3 else (24 if vr >= 2 else (18 if vr >= 1.5 else 8))
     pp_score = {
-        "涨停": 15,
-        "大涨": 10,
-        "震荡": 6,
-        "大跌": 3,
-        "跌停": 2,
-    }.get(pattern, 4)
+        "涨停": 5,
+        "放量大涨": 4,
+        "放量上攻": 4,
+        "大涨": 3,
+        "震荡": 2,
+        "缩量震荡": 1,
+        "大跌": 1,
+        "放量大跌": 1,
+        "跌停": 1,
+    }.get(pattern, 2)
 
     repeat = int(recent_l2_counts.get(code, 0))
     penalty = -15 if repeat >= 4 else (-8 if repeat >= 2 else 0)

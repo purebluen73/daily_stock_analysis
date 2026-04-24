@@ -46,4 +46,23 @@ if [ "${rc}" -eq 124 ]; then
 else
   echo "[${end_human}] END rc=${rc} elapsed_s=${elapsed}" >> "${RUNNER_LOG}"
 fi
-exit ${rc}
+pull_rc=${rc}
+# pull rc saved; nav block runs below
+
+# NAV history record (non-fatal: SDK unavailable is expected in compatibility mode)
+NAV_FAIL_LOG="${BASE_DIR}/.nav_fail_count"
+"${PY_BIN}" "${TARGET_SCRIPT}" nav >> "${MQ_SYNC_LOG}" 2>&1
+nav_rc=$?
+if [ "${nav_rc}" -ne 0 ]; then
+  fail_count=$(cat "${NAV_FAIL_LOG}" 2>/dev/null || echo 0)
+  fail_count=$((fail_count + 1))
+  echo "${fail_count}" > "${NAV_FAIL_LOG}"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] nav: failed rc=${nav_rc} consecutive=${fail_count} (non-fatal)" >> "${RUNNER_LOG}"
+  if [ "${fail_count}" -ge 3 ]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARN: nav has failed ${fail_count} consecutive times -- check .nav_state.json for details" >> "${RUNNER_LOG}"
+  fi
+else
+  echo "0" > "${NAV_FAIL_LOG}"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] nav: ok" >> "${RUNNER_LOG}"
+fi
+exit ${pull_rc}
