@@ -34,6 +34,12 @@ REVIEW_BOOST_REPORTS_DIR = REPORTS_DIR / "review_boost"
 LOG_FILE = BASE_DIR / "evening_review.log"
 CACHE_FILE = DATA_DIR / "evening_review_cache.json"
 
+GEM_ANCHOR_WEIGHTS_PATH = DATA_DIR / "gem_anchor_weights.json"
+GEM_ANCHOR_REFRESH_DAYS = 30    # weight cache TTL in days
+GEM_ANCHOR_TOP_N = 30           # track top N by weight  # UNCALIBRATED
+GEM_ANCHOR_EXPLAIN_THRESHOLD = 0.3  # min contribution pct to display  # DATA-BACKED
+
+
 MARKET_TZ = dt.timezone(dt.timedelta(hours=8))
 TELEGRAM_CHAR_LIMIT = 3500
 LLM_MAX_RETRIES = 3
@@ -1639,8 +1645,145 @@ def validate_prompt_quality(user_prompt: str) -> None:
         raise RuntimeError(f"prompt quality gate failed: placeholder tokens found {hits}")
 
 
+def _refresh_gem_anchor_weights(logger: logging.Logger) -> dict[str, float]:
+    """
+    月更创业板成分权重缓存。
+    返回 {norm_code: weight_pct}，失败返回 {}。
+    同时缓存 names 映射供展示用。
+    """
+    today = dt.date.today().isoformat()
+    if GEM_ANCHOR_WEIGHTS_PATH.exists():
+        try:
+            cached = json.loads(GEM_ANCHOR_WEIGHTS_PATH.read_text(encoding="utf-8"))
+            last_update = cached.get("updated_date", "")
+            if last_update:
+                delta = (dt.date.fromisoformat(today) - dt.date.fromisoformat(last_update)).days
+                if delta < GEM_ANCHOR_REFRESH_DAYS:
+                    return cached.get("weights", {})
+        except Exception:
+            pass
+
+    try:
+        df = ak.index_stock_cons_weight_csindex(symbol="399006")
+        code_col = next((c for c in df.columns if "代码" in c or "code" in c.lower()), df.columns[0])
+        wt_col = next((c for c in df.columns if "权重" in c or "weight" in c.lower()), df.columns[-1])
+        name_col = next((c for c in df.columns if "名称" in c or ("name" in c.lower() and c != code_col)), None)
+        df = df.nlargest(GEM_ANCHOR_TOP_N, wt_col)
+        weights: dict[str, float] = {}
+        names: dict[str, str] = {}
+        for _, row in df.iterrows():
+            code = norm_code(row.get(code_col))
+            if not code:
+                continue
+            try:
+                wt = float(row[wt_col])
+            except (ValueError, TypeError):
+                continue
+            weights[code] = wt
+            if name_col:
+                names[code] = str(row[name_col])
+        payload = {"updated_date": today, "weights": weights, "names": names}
+        tmp = GEM_ANCHOR_WEIGHTS_PATH.with_suffix(".tmp.json")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.rename(GEM_ANCHOR_WEIGHTS_PATH)
+        logger.info("gem_anchor_weights refreshed: %d stocks", len(weights))
+        return weights
+    except Exception as exc:
+        logger.warning("gem_anchor_weights fetch failed: %s", exc)
+        return {}
+
+
+def _gem_sanitize(s: str, maxlen: int = 20) -> str:
+    import re as _re
+    cleaned = _re.sub(r"[^\u4e00-\u9fffA-Za-z0-9\-]", " ", str(s))
+    return " ".join(cleaned.split())[:maxlen].strip()
+
+
+def _identify_gem_anchors(
+    spot_lookup: dict[str, Any],
+    gem_index_change_pct: float | None,
+    logger: logging.Logger,
+) -> str:
+    """
+    计算创业板定海神针贡献度，返回 prompt 注入块。
+    spot_lookup: {norm_code: {code, name, change_pct}} from parse_spot_dataframe.
+    gem_index_change_pct: float|None, already converted via to_float().
+    解释度基于所有匹配权重股总贡献，top3仅用于展示。
+    """
+    weights = _refresh_gem_anchor_weights(logger)
+    if not weights:
+        return ""
+
+    if not spot_lookup:
+        return ""
+
+    stock_map: dict[str, float] = {}
+    for raw_key, entry in spot_lookup.items():
+        if not raw_key:
+            continue
+        raw_pct = (entry or {}).get("change_pct")
+        try:
+            pct = float(raw_pct)
+        except (ValueError, TypeError):
+            continue
+        stock_map[raw_key] = pct
+
+    contributions: list[tuple[str, float, float]] = []
+    for code, wt in weights.items():
+        if code in stock_map:
+            contrib = wt * stock_map[code] / 100.0
+            contributions.append((code, stock_map[code], contrib))
+
+    if not contributions:
+        return ""
+
+    total_all_matched = sum(ct for _, _, ct in contributions)
+
+    contributions.sort(key=lambda x: x[2])
+    drag = [(c, p, ct) for c, p, ct in contributions if ct < -GEM_ANCHOR_EXPLAIN_THRESHOLD][:3]
+    lift = [(c, p, ct) for c, p, ct in contributions[::-1] if ct > GEM_ANCHOR_EXPLAIN_THRESHOLD][:3]
+
+    if not drag and not lift:
+        return ""
+
+    try:
+        cached = json.loads(GEM_ANCHOR_WEIGHTS_PATH.read_text(encoding="utf-8"))
+        name_map = cached.get("names", {})
+    except Exception:
+        name_map = {}
+
+    def fmt(code: str, pct: float, ct: float) -> str:
+        raw_name = name_map.get(code, code)
+        name = _gem_sanitize(raw_name)
+        return f"{name}({pct:+.1f}%，贡献{ct:+.2f}pct)"
+
+    lines = ["【创业板定海神针（今日）】"]
+    if drag:
+        lines.append("- 拖累型：" + "、".join(fmt(*x) for x in drag))
+    else:
+        lines.append("- 拖累型：无显著拖累")
+    if lift:
+        lines.append("- 拉升型：" + "、".join(fmt(*x) for x in lift))
+    else:
+        lines.append("- 拉升型：无显著拉升")
+
+    if gem_index_change_pct is not None and abs(gem_index_change_pct) > 0.01:
+        explain_pct = abs(total_all_matched) / abs(gem_index_change_pct) * 100
+        lines.append(
+            f"→ 定海神针合计：{total_all_matched:+.2f}pct"
+            f"（创业板{gem_index_change_pct:+.2f}%，解释度{explain_pct:.0f}%）"
+        )
+    else:
+        lines.append(f"→ 定海神针合计：{total_all_matched:+.2f}pct")
+
+    return "\n".join(lines)
+
+
+
 def build_user_prompt(
     market_data: dict[str, Any],
+    spot_lookup: dict[str, Any] | None = None,
+    logger: logging.Logger | None = None,
     review_boost_context: str = "",
 ) -> tuple[str, list[str]]:
     lines = [f"日期：{market_data['date']}", "", "【指数表现】"]
@@ -1686,6 +1829,30 @@ def build_user_prompt(
         f"- 宽度标签(index_sentiment参考)：{_bl}",
         f"- 涨停数(local_profit_effect参考：强>80/中40-80/弱<40)：{format_int(_safe_int_spot(_lup))}",
         "",
+        # Inject cross-day theme registry
+        "",
+    ])
+    _log = logger or logging.getLogger(__name__)
+    try:
+        from core import theme_registry as _tr
+        _registry = _tr.load(logger=_log)
+        _theme_block = _tr.to_prompt_block(_registry)
+        if _theme_block:
+            lines.extend(["", _theme_block, ""])
+    except Exception as _tr_exc:
+        _log.warning("theme_registry prompt inject failed (non-fatal): %s", _tr_exc)
+
+    # Inject GEM anchor block
+    try:
+        _gem_sl = spot_lookup or {}
+        _gem_change = to_float((market_data.get("index_data", {}).get("indices", {}) or {}).get("SZ399006", {}).get("change_pct"))
+        _gem_block = _identify_gem_anchors(_gem_sl, _gem_change, _log)
+        if _gem_block:
+            lines.extend(["", _gem_block, ""])
+    except Exception as _gem_exc:
+        _log.warning("gem_anchor prompt inject failed (non-fatal): %s", _gem_exc)
+
+    lines.extend([
         "【概念板块Top15】",
     ])
 
@@ -2983,7 +3150,7 @@ def main() -> int:
         validate_market_data_quality(market_data)
 
         review_boost_context = load_review_boost_context(market_date, logger)
-        user_prompt, concept_names = build_user_prompt(market_data, review_boost_context=review_boost_context)
+        user_prompt, concept_names = build_user_prompt(market_data, review_boost_context=review_boost_context, spot_lookup=spot_lookup, logger=logger)
         validate_prompt_quality(user_prompt)
 
         client = OpenAI(base_url=llm_base_url, api_key=llm_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS)
@@ -3024,6 +3191,16 @@ def main() -> int:
         # Boost-obs: parse once, pass to save_output
         _boost = _parse_boost_context(review_boost_context)
         save_output(market_data, meta, article, raw_response, logger, boost=_boost)
+
+        # Update cross-day theme registry
+        try:
+            from core import theme_registry as _tr2
+            _registry = _tr2.load(logger=logger)
+            _registry = _tr2.update(_registry, market_date, market_data.get('concepts', []), logger)
+            _tr2.save(_registry)
+            logger.info('theme_registry updated: %d themes', len(_registry.get('themes', {})))
+        except Exception as _tr_exc:
+            logger.warning('theme_registry update failed: %s', _tr_exc)
         markdown_path = save_markdown_output(market_data, meta, article, logger)
         run_quality_gate(
             markdown_path=markdown_path,
