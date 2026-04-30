@@ -3,6 +3,7 @@ import datetime
 import io
 import json
 import os
+import math
 import re
 
 from openai import OpenAI
@@ -53,6 +54,55 @@ def normalize_trade_style(result: dict) -> dict:
         result["_trade_style_corrected"] = True
         result["_trade_style_original"] = style
         result["_decision_original"] = raw_decision
+
+    CHECKLIST_SCORES = {
+        "met":          14,
+        "partial":       8,
+        "ambiguous":     5,
+        "unmet":         0,
+        "insufficient":  0,
+    }
+    VALID_CHECKLIST_VALUES = set(CHECKLIST_SCORES.keys())
+    CHECKLIST_KEYS = ("C1", "C2", "C3", "C4")
+
+    trade_style = result.get("trade_style", "")
+    checklist_raw = result.get("checklist")
+    if isinstance(checklist_raw, dict):
+        checklist = checklist_raw
+    else:
+        checklist = {}
+        if checklist_raw is not None:
+            result["_checklist_warning"] = (
+                f"checklist type={type(checklist_raw).__name__} expected dict; treating as empty"
+            )
+
+    if "观望" not in trade_style:
+        missing_keys = [k for k in CHECKLIST_KEYS if k not in checklist]
+        invalid_vals = {k: v for k, v in checklist.items()
+                        if k in CHECKLIST_KEYS and str(v).strip().lower() not in VALID_CHECKLIST_VALUES}
+        if missing_keys:
+            result["_checklist_warning"] = f"missing keys: {missing_keys}; defaulting to insufficient=0"
+        if invalid_vals:
+            result["_checklist_warning"] = result.get("_checklist_warning", "") + f" invalid values: {invalid_vals}"
+
+        score = 40.0
+        for key in CHECKLIST_KEYS:
+            raw_val = str(checklist.get(key, "insufficient")).strip().lower()
+            val = raw_val if raw_val in VALID_CHECKLIST_VALUES else "insufficient"
+            score += CHECKLIST_SCORES[val]
+        result["confidence"] = min(score, 95.0)
+        result["_confidence_source"] = "checklist"
+    else:
+        raw_conf = result.get("confidence")
+        try:
+            conf_val = float(raw_conf) if raw_conf is not None else 40.0
+            if not math.isfinite(conf_val):
+                conf_val = 40.0
+            result["confidence"] = min(max(conf_val, 40.0), 95.0)
+        except (TypeError, ValueError):
+            result["confidence"] = 40.0
+        result["_confidence_source"] = "llm_clamped"
+
     return result
 
 class FusionStrategy:
@@ -560,13 +610,66 @@ class FusionStrategy:
         {history_csv}
         ```
 
+        **【第六层：交易风格入场条件验证 (Mandatory — 影响置信度)】**
+        
+        根据选定的 trade_style，逐条评估以下条件，并在输出 JSON 的 reason 字段中注明每条是否满足。
+        
+        **置信度公式 (所有风格统一)：**
+        - 基准：40%（任何信号的起始分）
+        - checklist 评估结果选项：met（+14）/ partial（+8）/ ambiguous（+5）/ unmet（+0）/ insufficient（+0，数据不足不得加分）
+        - 投资无100%确定性，任何情况下置信度不得超过 95%
+        
+        **重要：你只需在 checklist 字段中如实填写 C1-C4 的评估结果，confidence 字段由系统根据 checklist 重算，你填写的 confidence 数字会被覆盖。**
+        
+        **⚡ 弱转强博弈 入场条件：**
+        C1: identity ≠ 跟风杂毛（必须是🐲钦定真龙 或 🦖野龙）
+        C2: 当前价 ≥ reclaim_price（量价站回确认）
+        C3: 昨日"弱"是有量的真弱 — CSV倒数第2行成交量 ≥ 近10日均量（非缩量假弱）
+        C4: market_sentiment 为分歧/震荡类（非高潮/接力日，否则弱转强溢价空间消失）
+        
+        **🦅 空中加油 入场条件：**
+        C1: identity ≠ 跟风杂毛
+        C2: 调整期 is_huge_vol = False（缩量回调，非放量出货）
+        C3: 当前价 ≥ breakout_confirm_price（站稳突破位）
+        C4: vol_spike_fake_breakout pattern 未触发（未匹配假突破特征）
+        
+        **🎣 超跌低吸 入场条件：**
+        C1: identity ≠ 跟风杂毛（杂毛超跌无反弹能力）
+        C2: gap_down_panic_reversal pattern 未触发（该pattern历史胜率仅16.7%，触发即高危）
+        C3: CSV近5日成交量趋势呈收缩或走平（拒绝继续下跌的量能特征，非加速下跌）
+        C4: market_sentiment 非"暴跌/恐慌/砸盘/风险"类（非大盘暴跌第1-2天，飞刀环境）
+        
+        **🛡️ 趋势防守 入场条件（持仓是否继续持有的评估）：**
+        C1: 当前价未触及 resistance_levels 主要压力位（仍有上行空间）
+        C2: CSV近2日无"天量后骤降"特征（非见顶信号）
+        C3: Wyckoff 判定为 Phase E 延续（非 BC 顶部结构）
+        C4: is_impulse = True 或趋势线未破（仍在上升结构中）
+        
+        **❌ 核按钮 触发条件（出货确认，避免把换手当出货）：**
+        C1: is_huge_vol = True 且当日涨幅 < 2%（量增价滞，出货特征而非换手）
+        C2: 当前价已触及或突破 resistance_levels 主要压力位（高位确认）
+        C3: mail_concepts 与该股题材不再匹配（题材退潮，无利好护航）
+        C4: CSV近2日均呈"量增价不动"（持续性确认，非单日误判）
+        若 C1 + C4 均不满足（单日放量或股价仍在涨），不得使用核按钮。
+        
+        **👀 观望 说明：**
+        观望无入场门槛，但 reason 字段中必须逐条说明其他5种风格为何不满足条件。
+        不得仅写"信号不明确"，需给出具体依据。
+        观望不走 checklist 重算路径，你输出的 confidence 数值会被系统压缩到 [40, 95] 区间后使用。
+        
         **输出 JSON**:
         {{
             "identity": "🐲钦定真龙 / 🦖野龙 / 🐛跟风杂毛",
             "wyckoff_phase": "Phase E...",
             "trade_style": "⚡弱转强博弈 / 🦅空中加油 / 🎣超跌低吸 / 🛡️趋势防守 / 👀观望 / ❌核按钮",
             "final_decision": "BUY / HOLD / SELL / WAIT",
-            "confidence": 90,
+            "confidence": 68,
+            "checklist": {{
+                "C1": "met / partial / ambiguous / unmet / insufficient",
+                "C2": "met / partial / ambiguous / unmet / insufficient",
+                "C3": "met / partial / ambiguous / unmet / insufficient",
+                "C4": "met / partial / ambiguous / unmet / insufficient"
+            }},
             "stop_loss_price": {dynamic_thresholds['stop_loss_price']},
             "reason": "格式: [身份] + [核心逻辑]",
             "main_force_analysis": "主力意图(必须定性：控盘/出货/洗盘/吸筹)",
