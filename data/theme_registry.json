@@ -1,1 +1,863 @@
-{"updated_date": "", "themes": {}}
+{
+  "updated_date": "2026-05-06",
+  "themes": {
+    "2026 季报扭亏": {
+      "state": "emerging",
+      "day_count": 2,
+      "total_day_count": 2,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "鸿仕达",
+        "大普微-UW"
+      ],
+      "anchor_count": {
+        "鸿仕达": 1,
+        "大普微-UW": 1,
+        "石大胜华": 1,
+        "大普微": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        5.96,
+        5.39
+      ]
+    },
+    "PLC概念": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "汇川技术",
+        "睿能科技"
+      ],
+      "anchor_count": {
+        "汇川技术": 1,
+        "睿能科技": 1,
+        "英杰电气": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        5.71
+      ]
+    },
+    "稀土永磁": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "西磁科技",
+        "中国稀土"
+      ],
+      "anchor_count": {
+        "西磁科技": 1,
+        "中国稀土": 1,
+        "华宏科技": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        5.53
+      ]
+    },
+    "抗菌面料": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "佛塑科技",
+        "安奈儿"
+      ],
+      "anchor_count": {
+        "佛塑科技": 1,
+        "安奈儿": 1,
+        "圣泉集团": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.91
+      ]
+    },
+    "锂矿概念": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "德方纳米",
+        "天华新能"
+      ],
+      "anchor_count": {
+        "德方纳米": 1,
+        "天华新能": 1,
+        "融捷股份": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.8
+      ]
+    },
+    "昨日炸板": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "铜冠铜箔",
+        "和顺石油"
+      ],
+      "anchor_count": {
+        "铜冠铜箔": 1,
+        "和顺石油": 1,
+        "如意集团": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.58
+      ]
+    },
+    "刀片电池": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "鹏辉能源",
+        "ST合纵"
+      ],
+      "anchor_count": {
+        "鹏辉能源": 1,
+        "ST合纵": 1,
+        "星源材质": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.37
+      ]
+    },
+    "动力电池回收": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "湖南裕能",
+        "宏工科技"
+      ],
+      "anchor_count": {
+        "湖南裕能": 1,
+        "宏工科技": 1,
+        "龙蟠科技": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.36
+      ]
+    },
+    "昨日触板": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "铜冠铜箔",
+        "和顺石油"
+      ],
+      "anchor_count": {
+        "铜冠铜箔": 1,
+        "和顺石油": 1,
+        "如意集团": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.25
+      ]
+    },
+    "小金属概念": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "天华新能",
+        "金瑞矿业"
+      ],
+      "anchor_count": {
+        "天华新能": 1,
+        "金瑞矿业": 1,
+        "中钨高新": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.18
+      ]
+    },
+    "麒麟电池": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "富临精工",
+        "瑞泰新材"
+      ],
+      "anchor_count": {
+        "富临精工": 1,
+        "瑞泰新材": 1,
+        "宁德时代": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.03
+      ]
+    },
+    "有机硅": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "天赐材料",
+        "华盛锂电"
+      ],
+      "anchor_count": {
+        "天赐材料": 1,
+        "华盛锂电": 1,
+        "东岳硅材": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.01
+      ]
+    },
+    "钠离子电池": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "鹏辉能源"
+      ],
+      "anchor_count": {
+        "鹏辉能源": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        4.0
+      ]
+    },
+    "纳米银": {
+      "state": "emerging",
+      "day_count": 2,
+      "total_day_count": 2,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "行云科技"
+      ],
+      "anchor_count": {
+        "行云科技": 2
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        3.79,
+        6.16
+      ]
+    },
+    "磷化工": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 2,
+      "anchor_stocks": [
+        "湖南裕能"
+      ],
+      "anchor_count": {
+        "湖南裕能": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-29",
+      "first_seen_date": "2026-04-29",
+      "recent_change_pcts": [
+        3.73
+      ]
+    },
+    "Chiplet概念": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "寒武纪",
+        "芯原股份"
+      ],
+      "anchor_count": {
+        "寒武纪": 1,
+        "芯原股份": 1,
+        "气派科技": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        11.55
+      ]
+    },
+    "AI芯片": {
+      "state": "emerging",
+      "day_count": 2,
+      "total_day_count": 2,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "寒武纪",
+        "芯原股份"
+      ],
+      "anchor_count": {
+        "寒武纪": 1,
+        "芯原股份": 1,
+        "国科微": 1,
+        "海光信息": 1,
+        "澜起科技": 1,
+        "恒烁股份": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        7.89,
+        9.18
+      ]
+    },
+    "边缘计算": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "寒武纪",
+        "润建股份"
+      ],
+      "anchor_count": {
+        "寒武纪": 1,
+        "润建股份": 1,
+        "信科移动-U": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        4.69
+      ]
+    },
+    "上海自贸": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "芯原股份",
+        "灿芯股份"
+      ],
+      "anchor_count": {
+        "芯原股份": 1,
+        "灿芯股份": 1,
+        "美邦服饰": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        3.73
+      ]
+    },
+    "高带宽内存": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "中巨芯-U",
+        "百傲化学"
+      ],
+      "anchor_count": {
+        "中巨芯-U": 1,
+        "百傲化学": 1,
+        "精测电子": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        3.39
+      ]
+    },
+    "空间站概念": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "中国卫星",
+        "国机精工"
+      ],
+      "anchor_count": {
+        "中国卫星": 1,
+        "国机精工": 1,
+        "华力创通": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        3.32
+      ]
+    },
+    "MLCC": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "博迁新材"
+      ],
+      "anchor_count": {
+        "博迁新材": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        3.22
+      ]
+    },
+    "阿里概念": {
+      "state": "emerging",
+      "day_count": 2,
+      "total_day_count": 2,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "寒武纪",
+        "佰维存储"
+      ],
+      "anchor_count": {
+        "寒武纪": 1,
+        "佰维存储": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        3.0,
+        5.44
+      ]
+    },
+    "华为海思": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "陕西华达"
+      ],
+      "anchor_count": {
+        "陕西华达": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        2.97
+      ]
+    },
+    "2025年报扭亏": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "寒武纪"
+      ],
+      "anchor_count": {
+        "寒武纪": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        2.96
+      ]
+    },
+    "氮化镓": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "芯朋微"
+      ],
+      "anchor_count": {
+        "芯朋微": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        2.87
+      ]
+    },
+    "数字货币": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "芯原股份"
+      ],
+      "anchor_count": {
+        "芯原股份": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        2.79
+      ]
+    },
+    "半导体概念": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "明微电子"
+      ],
+      "anchor_count": {
+        "明微电子": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        2.77
+      ]
+    },
+    "国产芯片": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "明微电子"
+      ],
+      "anchor_count": {
+        "明微电子": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        2.71
+      ]
+    },
+    "中芯概念": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 1,
+      "anchor_stocks": [
+        "芯源微"
+      ],
+      "anchor_count": {
+        "芯源微": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-04-30",
+      "first_seen_date": "2026-04-30",
+      "recent_change_pcts": [
+        2.7
+      ]
+    },
+    "昨日打二板以上表现": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "宝光股份",
+        "永杉锂业"
+      ],
+      "anchor_count": {
+        "宝光股份": 1,
+        "永杉锂业": 1,
+        "金 螳 螂": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        8.72
+      ]
+    },
+    "抖音概念(字节概念)": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "大普微-UW",
+        "海光信息"
+      ],
+      "anchor_count": {
+        "大普微-UW": 1,
+        "海光信息": 1,
+        "铜牛信息": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        8.1
+      ]
+    },
+    "AIPC": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "江波龙",
+        "卓易信息"
+      ],
+      "anchor_count": {
+        "江波龙": 1,
+        "卓易信息": 1,
+        "佰维存储": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        7.18
+      ]
+    },
+    "信创": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "东方国信",
+        "汇金股份"
+      ],
+      "anchor_count": {
+        "东方国信": 1,
+        "汇金股份": 1,
+        "江波龙": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        6.74
+      ]
+    },
+    "先进封装": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "瑞华泰",
+        "江波龙"
+      ],
+      "anchor_count": {
+        "瑞华泰": 1,
+        "江波龙": 1,
+        "佰维存储": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        6.35
+      ]
+    },
+    "AI手机": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "江波龙"
+      ],
+      "anchor_count": {
+        "江波龙": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        6.22
+      ]
+    },
+    "地热能": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "汉钟精机"
+      ],
+      "anchor_count": {
+        "汉钟精机": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        6.19
+      ]
+    },
+    "百度概念": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "大普微"
+      ],
+      "anchor_count": {
+        "大普微": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        5.61
+      ]
+    },
+    "VPN": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "优刻得"
+      ],
+      "anchor_count": {
+        "优刻得": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        5.61
+      ]
+    },
+    "东数西算": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "东方国信"
+      ],
+      "anchor_count": {
+        "东方国信": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        5.53
+      ]
+    },
+    "存储芯片": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "江波龙"
+      ],
+      "anchor_count": {
+        "江波龙": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-05-06",
+      "first_seen_date": "2026-05-06",
+      "recent_change_pcts": [
+        5.39
+      ]
+    }
+  }
+}

@@ -43,8 +43,28 @@ PY_BIN_MQ310 = BASE_DIR / "venv_mq310" / "bin" / "python"
 #                          Appended after default_args; mirrors ${VAR:-default}.
 # ---------------------------------------------------------------------------
 TASK_REGISTRY: dict[str, dict] = {
+    "daily_fusion": {
+        "requires_trading_day": True,
+        "allow_force": False,
+        "script": "main_fusion.py",
+        "default_args": [],
+        "pre_steps": [
+            {
+                "script": "auto_feed.py",
+                "args": [],
+                "fail_fatal": True,
+            },
+        ],
+    },
+    "evolution_daemon": {
+        "requires_trading_day": True,
+        "allow_force": False,
+        "script": "evolution_daemon.py",
+        "default_args": [],
+    },
     "evening_review": {
         "requires_trading_day": True,
+        "allow_force": False,
         "script": "evening_review.py",
         # --quality-gate-mode mirrors EVENING_QUALITY_GATE_MODE env var (default A).
         # Read from env at runtime so ops can override without touching this file.
@@ -55,13 +75,13 @@ TASK_REGISTRY: dict[str, dict] = {
     },
     "review_boost": {
         "requires_trading_day": True,
+        "allow_force": False,
         "script": "review_boost.py",
         "default_args": [],
     },
-    # Below tasks use the runner for unified flock/timeout/logging,
-    # but trading day guard is NOT enabled until business confirmation.
     "self_reflection": {
-        "requires_trading_day": False,
+        "requires_trading_day": True,
+        "allow_force": False,
         "script": "self_reflection.py",
         "default_args": [],
         # Mirror run_reflection.sh: enrich MQ data first (venv/bin/python3, same as wrapper),
@@ -77,26 +97,28 @@ TASK_REGISTRY: dict[str, dict] = {
         ],
     },
     "quant_herd": {
-        "requires_trading_day": False,
+        "requires_trading_day": True,
+        "allow_force": False,
         "script": "scripts/quant_herd_daily.py",
         "default_args": [],
         "env_overrides": {"PYTHONPATH": "/opt/daily_stock_analysis"},
     },
     "mq_sync": {
-        "requires_trading_day": False,
+        "requires_trading_day": True,
+        "allow_force": False,
         "script": "mq_sync.py",
         "default_args": ["pull"],
         "py_bin": PY_BIN_MQ310,
     },
     "mq_data_push": {
-        "requires_trading_day": False,
+        "requires_trading_day": True,
+        "allow_force": False,
         # Actual script on VPS is mq_data_report.py (not mq_data_push.py).
         "script": "mq_data_report.py",
         "default_args": [],
     },
-    # evolution_daemon is start/stop via nohup+pkill, not managed here.
-    # auto_feed + main_fusion are non-trading-day-aware by design.
 }
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -106,27 +128,28 @@ logging.basicConfig(
 logger = logging.getLogger("task_runner")
 
 
-def trading_day_check(task_name: str, force: bool) -> int | None:
+def trading_day_check(task_name: str, task_cfg: dict, force: bool) -> int | None:
     """Return exit code if should skip, or None to proceed."""
     from core.trading_calendar import is_cn_trading_day, is_supported_year, supported_years, MARKET_TZ
 
     today = dt.datetime.now(MARKET_TZ).date()
 
+    if is_cn_trading_day(today):
+        return None
+
     if force:
         if not sys.stdin.isatty():
             logger.warning("[%s] --force ignored (not a TTY).", task_name)
+        elif not task_cfg.get("allow_force", False):
+            logger.error("[%s] --force rejected by policy on non-trading day (%s).", task_name, today)
+            return 1
         else:
             logger.info("[%s] --force active (TTY). Proceeding on %s.", task_name, today)
             return None
 
-    if is_cn_trading_day(today):
-        return None
-
-    # Non-trading day — determine reason.
     if today.weekday() < 5 and not is_supported_year(today.year):
         logger.error(
-            "[%s] Calendar year %d unsupported (known: %s). "
-            "Update core/trading_calendar.py.",
+            "[%s] Calendar year %d unsupported (known: %s). Update core/trading_calendar.py.",
             task_name, today.year, supported_years(),
         )
         return 2
@@ -221,7 +244,7 @@ def main() -> int:
 
     # --- Centralized trading day guard ---
     if task_cfg.get("requires_trading_day", False):
-        skip_rc = trading_day_check(args.task_name, force=args.force)
+        skip_rc = trading_day_check(args.task_name, task_cfg, force=args.force)
         if skip_rc is not None:
             return skip_rc
 

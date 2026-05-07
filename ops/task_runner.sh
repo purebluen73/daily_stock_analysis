@@ -35,6 +35,7 @@ case "${TASK_NAME}" in
   mq_data_push)     LEGACY_TIMEOUT="${MQ_DATA_PUSH_TIMEOUT_SEC:-}" ;;
   # quant_herd wrapper hardcodes 1800s; preserve that default here.
   quant_herd)       LEGACY_TIMEOUT="${QUANT_HERD_MAX_RUNTIME_SEC:-1800}" ;;
+  evolution_daemon) LEGACY_TIMEOUT="${EVOLUTION_MAX_RUNTIME_SEC:-20400}" ;;
   *)                LEGACY_TIMEOUT="" ;;
 esac
 

@@ -1,7 +1,7 @@
 {
-  "trade_date": "2026-04-15",
-  "generated_at": "2026-04-15 21:03:32",
-  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-04-15.json",
+  "trade_date": "2026-05-06",
+  "generated_at": "2026-05-06 21:06:22",
+  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-05-06.json",
   "meta_schema_version": "evening_review.v2.1",
   "operability_status": "actionable",
   "operability_summary": {
@@ -11,146 +11,150 @@
   },
   "pool": [
     {
-      "code": "301408",
-      "name": "华人健康",
+      "code": "002290",
+      "name": "禾盛新材",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-15",
+      "entry_date": "2026-05-06",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 1,
-      "phase": "D阶段",
+      "limit_up_count": 0,
+      "phase": "A阶段启动",
       "stop_loss": null,
-      "target": "先看次日能否继续站在医药流通最强位，并带出至少1个以上同分支补涨涨停",
+      "target": "次日看能否带出AI芯片首板到二板的接力扩散，并继续稳住海光信息、澜起科技这类容量核心上行节奏",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "医药商业"
+        "AI芯片",
+        "AIPC"
       ],
-      "identity": "医药流通辨识度情绪龙"
+      "identity": "科技硬件发酵段情绪龙"
     },
     {
-      "code": "688166",
-      "name": "博瑞医药",
+      "code": "300368",
+      "name": "汇金股份",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-15",
+      "entry_date": "2026-05-06",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 1,
-      "phase": "D阶段",
+      "limit_up_count": 0,
+      "phase": "A阶段启动",
       "stop_loss": null,
-      "target": "先看次日能否继续保持医药高弹性核心地位，并把化学制药分支强度维持在医药内部前列",
+      "target": "次日看信创能否从单日爆发转成板块持续，尤其要带动东方国信、铜牛信息一类继续向上扩散",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "化学制药"
+        "信创",
+        "东数西算"
       ],
-      "identity": "化学制药弹性情绪龙"
+      "identity": "信创扩散段情绪龙"
     },
     {
-      "code": "002033",
-      "name": "丽江股份",
+      "code": "600379",
+      "name": "宝光股份",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-15",
+      "entry_date": "2026-05-06",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 1,
-      "phase": "C末向D过渡",
+      "limit_up_count": 0,
+      "phase": "C阶段强势抱团",
       "stop_loss": null,
-      "target": "先看次日能否把旅游及酒店从单点脉冲做成板块轮动，并出现至少1只跟风强化",
+      "target": "次日看高位抱团能否继续给市场维持接力温度，并为低位首板二板提供溢价示范",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "旅游及酒店"
+        "昨日打二板以上表现"
       ],
-      "identity": "旅游及酒店试错情绪龙"
+      "identity": "高位接力情绪龙"
     }
   ],
   "all_candidates": [
     {
-      "code": "301408",
-      "name": "华人健康",
+      "code": "002290",
+      "name": "禾盛新材",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-15",
+      "entry_date": "2026-05-06",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 1,
-      "phase": "D阶段",
+      "limit_up_count": 0,
+      "phase": "A阶段启动",
       "stop_loss": null,
-      "target": "先看次日能否继续站在医药流通最强位，并带出至少1个以上同分支补涨涨停",
+      "target": "次日看能否带出AI芯片首板到二板的接力扩散，并继续稳住海光信息、澜起科技这类容量核心上行节奏",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "医药商业"
+        "AI芯片",
+        "AIPC"
       ],
-      "identity": "医药流通辨识度情绪龙"
+      "identity": "科技硬件发酵段情绪龙"
     },
     {
-      "code": "688166",
-      "name": "博瑞医药",
+      "code": "300368",
+      "name": "汇金股份",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-15",
+      "entry_date": "2026-05-06",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 1,
-      "phase": "D阶段",
+      "limit_up_count": 0,
+      "phase": "A阶段启动",
       "stop_loss": null,
-      "target": "先看次日能否继续保持医药高弹性核心地位，并把化学制药分支强度维持在医药内部前列",
+      "target": "次日看信创能否从单日爆发转成板块持续，尤其要带动东方国信、铜牛信息一类继续向上扩散",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "化学制药"
+        "信创",
+        "东数西算"
       ],
-      "identity": "化学制药弹性情绪龙"
+      "identity": "信创扩散段情绪龙"
     },
     {
-      "code": "002033",
-      "name": "丽江股份",
+      "code": "600379",
+      "name": "宝光股份",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-04-15",
+      "entry_date": "2026-05-06",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 1,
-      "phase": "C末向D过渡",
+      "limit_up_count": 0,
+      "phase": "C阶段强势抱团",
       "stop_loss": null,
-      "target": "先看次日能否把旅游及酒店从单点脉冲做成板块轮动，并出现至少1只跟风强化",
+      "target": "次日看高位抱团能否继续给市场维持接力温度，并为低位首板二板提供溢价示范",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "旅游及酒店"
+        "昨日打二板以上表现"
       ],
-      "identity": "旅游及酒店试错情绪龙"
+      "identity": "高位接力情绪龙"
     }
   ],
   "allowlist_size": 3,
-  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 3}, 'recent_limit_up': {'executed': True, 'row_count': 8}}"
+  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 1}, 'recent_limit_up': {'executed': True, 'row_count': 3}}"
 }
