@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""
-Quant herd daily signal generator.
-
-Runs after market close and writes:
-- data/quant_herd_signal.json  (single snapshot, includes _state)
-- data/quant_herd_state.json   (compat mirror)
-"""
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import math
 import os
+import re
 import tempfile
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,16 +25,22 @@ SIGNAL_PATH = DATA_DIR / "quant_herd_signal.json"
 STATE_PATH = DATA_DIR / "quant_herd_state.json"
 LOCK_PATH = DATA_DIR / ".quant_herd.lock"
 HS300_CACHE_PATH = DATA_DIR / "quant_herd" / "hs300_cache.json"
+MEMORY_PATH = DATA_DIR / "stock_memory.json"
 
-EASTMONEY_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+EASTMONEY_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Referer": "https://quote.eastmoney.com/center/gridlist.html",
+    "Accept": "application/json, text/plain, */*",
+}
+EASTMONEY_URL_PUSH2_DELAY = "https://push2delay.eastmoney.com/api/qt/clist/get"
+EASTMONEY_URL_PUSH2 = "https://push2.eastmoney.com/api/qt/clist/get"
 SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
-# include f8 turnover_rate for scoring
 EASTMONEY_FIELDS = "f12,f14,f13,f2,f3,f8,f21,f6,f10"
 
 SCORE_THRESHOLD = 50
 UNIQUENESS_RATIO = 1.3
-LAYER1_AMOUNT_THRESHOLD = 70.0  # 亿
 CHAOS_MIN_COUNT = 3
+SCHEMA_VERSION = 2
 
 log = logging.getLogger("quant_herd_daily")
 
@@ -48,21 +49,6 @@ def _safe_error_text(exc: Exception, limit: int = 200) -> str:
     txt = str(exc).strip() or exc.__class__.__name__
     txt = " ".join(txt.split())
     return txt[:limit]
-
-
-def _record_source_attempt(
-    attempts: list[dict[str, Any]],
-    source: str,
-    ok: bool,
-    error: str = "",
-) -> None:
-    attempts.append(
-        {
-            "source": str(source),
-            "ok": bool(ok),
-            "error": str(error or ""),
-        }
-    )
 
 
 def to_float(v: Any) -> float:
@@ -106,6 +92,71 @@ def _safe_read_json(path: Path, default: Any) -> Any:
         return default
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, str(path))
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _next_available_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    stem = path.stem
+    suffix = path.suffix
+    for i in range(1, 1000):
+        candidate = path.with_name(f"{stem}_{i}{suffix}")
+        if not candidate.exists():
+            return candidate
+    return path.with_name(f"{stem}_{uuid.uuid4().hex[:8]}{suffix}")
+
+
+def _exclusive_write_json(path: Path, data: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    final_path = _next_available_path(path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    fd = os.open(str(final_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    dir_fd = os.open(str(final_path.parent), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return final_path
+
+
+def _exclusive_write_text(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    final_path = _next_available_path(path)
+    fd = os.open(str(final_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    dir_fd = os.open(str(final_path.parent), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return final_path
+
+
 def load_state_from_snapshot() -> dict[str, Any]:
     raw = _safe_read_json(SIGNAL_PATH, {})
     if isinstance(raw, dict):
@@ -123,6 +174,16 @@ def load_hs300_codes() -> set[str]:
     return set()
 
 
+def _safe_float_vr(v: Any) -> float:
+    try:
+        f = float(v)
+        if f != f:
+            return 0.0
+        return max(0.0, f)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _price_pattern(change_pct: float) -> str:
     if change_pct >= 9.5:
         return "涨停"
@@ -135,19 +196,7 @@ def _price_pattern(change_pct: float) -> str:
     return "震荡"
 
 
-def _safe_float_vr(v: Any) -> float:
-    """Safe float conversion for volume_ratio: handles None, empty string, 'N/A', NaN."""
-    try:
-        f = float(v)
-        if f != f:  # NaN check
-            return 0.0
-        return max(0.0, f)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def _price_pattern_v2(change_pct: float, volume_ratio: Any) -> str:
-    """量价组合形态识别。volume_ratio=0时退化为纯涨跌幅分档。"""
     vr = _safe_float_vr(volume_ratio)
     if change_pct >= 9.5:
         return "涨停"
@@ -168,81 +217,139 @@ def _price_pattern_v2(change_pct: float, volume_ratio: Any) -> str:
     return "震荡"
 
 
-def fetch_today_universe() -> list[dict[str, Any]]:
-    """Fetch market snapshot from Eastmoney clist API."""
+def _safe_market_from_f13(raw_f13: Any) -> str:
+    s = "" if raw_f13 is None else str(raw_f13).strip()
+    if s in {"0", "1"}:
+        return s
+    return ""
+
+
+def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str, Any]] | None, gate_type: str) -> dict[str, Any]:
+    row_count = len(rows or [])
+    missing_code_or_name = 0
+    positive_turnover_count = 0
+    total_turnover_yi = 0.0
+    shenzhen_rows = 0
+    for s in rows or []:
+        code = str(s.get("code") or "").strip()
+        name = str(s.get("name") or "").strip()
+        if not code or not name:
+            missing_code_or_name += 1
+        ta = float(s.get("turnover_amount", 0.0) or 0.0)
+        if ta > 0:
+            positive_turnover_count += 1
+        total_turnover_yi += max(0.0, ta)
+        symbol = str(s.get("symbol") or "")
+        if symbol.startswith("SZ"):
+            shenzhen_rows += 1
+
+    missing_rate = (missing_code_or_name / row_count) if row_count else 1.0
+    coverage = (positive_turnover_count / row_count) if row_count else 0.0
+
+    gate_pass = False
+    if gate_type == "eastmoney":
+        gate_pass = (
+            row_count >= 3000
+            and missing_rate == 0.0
+            and coverage >= 0.90
+            and 3000.0 <= total_turnover_yi <= 80000.0
+            and shenzhen_rows > 0
+        )
+    elif gate_type == "degraded":
+        gate_pass = (
+            row_count >= 2500
+            and missing_rate == 0.0
+            and coverage >= 0.80
+            and 3000.0 <= total_turnover_yi <= 80000.0
+        )
+
+    return {
+        "source": str(source),
+        "ok": bool(ok),
+        "error": str(error or ""),
+        "row_count": row_count,
+        "total_turnover_yi": round(total_turnover_yi, 2),
+        "critical_missing": {
+            "code_or_name_missing_count": missing_code_or_name,
+            "code_or_name_missing_rate": round(missing_rate, 6),
+        },
+        "positive_turnover_coverage": round(coverage, 6),
+        "shenzhen_rows": shenzhen_rows,
+        "quality_gate_passed": bool(gate_pass),
+        "gate_profile": gate_type,
+    }
+
+
+def _fetch_eastmoney_from_url(client: httpx.Client, url: str, source_name: str, follow_redirects: bool) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    partial_map: dict[str, dict[str, Any]] = {}
+    page = 1
+    while True:
+        params = {
+            "pn": str(page),
+            "pz": "5000",
+            "po": "1",
+            "np": "1",
+            "fltt": "2",
+            "invt": "2",
+            "fid": "f12",
+            "fs": fs,
+            "fields": EASTMONEY_FIELDS,
+        }
+        r = client.get(url, params=params, follow_redirects=follow_redirects)
+        r.raise_for_status()
+        body = r.json()
+        data = body.get("data", {}) if isinstance(body, dict) else {}
+        diff = data.get("diff", []) if isinstance(data, dict) else []
+        if not diff:
+            break
+        for item in diff:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("f12") or "").strip()
+            name = str(item.get("f14") or "").strip()
+            market = _safe_market_from_f13(item.get("f13"))
+            if not code or market not in {"0", "1"}:
+                continue
+            latest_price = to_float(item.get("f2"))
+            change_pct = to_float(item.get("f3"))
+            turnover_rate = to_float(item.get("f8"))
+            float_cap = to_float(item.get("f21")) / 1e8
+            turnover_amount = to_float(item.get("f6")) / 1e8
+            volume_ratio = to_float(item.get("f10"))
+            symbol = ("SH" if market == "1" else "SZ") + code
 
-    with httpx.Client(timeout=30.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
-        page = 1
-        while True:
-            params = {
-                "pn": str(page),
-                "pz": "5000",
-                "po": "1",
-                "np": "1",
-                "fltt": "2",
-                "invt": "2",
-                "fid": "f12",
-                "fs": fs,
-                "fields": EASTMONEY_FIELDS,
+            base = {
+                "code": code,
+                "name": name,
+                "symbol": symbol,
+                "latest_price": latest_price,
+                "change_pct": change_pct,
+                "turnover_rate": turnover_rate,
+                "float_cap": max(float_cap, 0.0),
+                "turnover_amount": max(turnover_amount, 0.0),
+                "volume_ratio": max(volume_ratio, 0.0),
+                "price_pattern": _price_pattern_v2(change_pct, volume_ratio),
             }
-            r = client.get(EASTMONEY_CLIST_URL, params=params)
-            r.raise_for_status()
-            body = r.json()
-            data = body.get("data", {}) if isinstance(body, dict) else {}
-            diff = data.get("diff", []) if isinstance(data, dict) else []
-            if not diff:
-                break
+            partial_map[code] = base
 
-            for item in diff:
-                if not isinstance(item, dict):
-                    continue
-                code = str(item.get("f12") or "").strip()
-                name = str(item.get("f14") or "").strip()
-                market = str(item.get("f13") or "").strip()
-                if not code or market not in {"0", "1"} or code in seen:
-                    continue
-                seen.add(code)
-
-                latest_price = to_float(item.get("f2"))
-                change_pct = to_float(item.get("f3"))
-                turnover_rate = to_float(item.get("f8"))
-                float_cap = to_float(item.get("f21")) / 1e8
-                turnover_amount = to_float(item.get("f6")) / 1e8
-                volume_ratio = to_float(item.get("f10"))
-                symbol = ("SH" if market == "1" else "SZ") + code
-
-                out.append(
-                    {
-                        "code": code,
-                        "name": name,
-                        "symbol": symbol,
-                        "latest_price": latest_price,
-                        "change_pct": change_pct,
-                        "turnover_rate": turnover_rate,
-                        "float_cap": max(float_cap, 0.0),
-                        "turnover_amount": max(turnover_amount, 0.0),
-                        "volume_ratio": max(volume_ratio, 0.0),
-                        "price_pattern": _price_pattern_v2(change_pct, volume_ratio),
-                    }
-                )
-            page += 1
-    return out
+            if code in seen:
+                continue
+            seen.add(code)
+            out.append(base)
+        page += 1
+    return out, {"source": source_name, "map": partial_map}
 
 
 def fetch_today_universe_sina() -> list[dict[str, Any]]:
-    """Fetch market snapshot from Sina HQNode API."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     page = 1
     with httpx.Client(
         timeout=30.0,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "https://finance.sina.com.cn/",
-        },
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
     ) as client:
         while True:
             params = {
@@ -259,17 +366,14 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
             body = r.json()
             if not isinstance(body, list) or not body:
                 break
-
             for item in body:
                 if not isinstance(item, dict):
                     continue
-
                 code = str(item.get("code") or "").strip()
                 symbol_raw = str(item.get("symbol") or "").strip().lower()
                 name = str(item.get("name") or "").strip()
                 if not code or len(code) != 6 or code in seen:
                     continue
-
                 if symbol_raw.startswith("sh"):
                     symbol = f"SH{code}"
                 elif symbol_raw.startswith("sz"):
@@ -277,17 +381,13 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
                 elif symbol_raw.startswith("bj"):
                     symbol = f"BJ{code}"
                 else:
-                    # Fallback by code prefix when symbol field is malformed.
                     symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
-
                 seen.add(code)
                 latest_price = to_float(item.get("trade"))
                 change_pct = to_float(item.get("changepercent"))
                 turnover_rate = to_float(item.get("turnoverratio"))
-                # Sina nmc/mktcap are in 10k CNY; convert to 100M CNY.
                 float_cap = to_float(item.get("nmc")) / 10000.0
                 turnover_amount = to_float(item.get("amount")) / 1e8
-
                 out.append(
                     {
                         "code": code,
@@ -298,7 +398,6 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
                         "turnover_rate": turnover_rate,
                         "float_cap": max(float_cap, 0.0),
                         "turnover_amount": max(turnover_amount, 0.0),
-                        # Sina endpoint has no stable per-stock volume_ratio field.
                         "volume_ratio": 0.0,
                         "price_pattern": _price_pattern(change_pct),
                     }
@@ -307,49 +406,195 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
     return out
 
 
-def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
-    """Fetch universe. Primary: Eastmoney clist (has volume_ratio f10). Fallback: data_provider/Sina (volume_ratio=0.0)."""
+def _is_valid_field_value(field: str, value: Any) -> bool:
+    if field in {"name", "market"}:
+        return isinstance(value, str) and bool(value.strip())
+    if field == "volume_ratio":
+        return float(value or 0.0) > 0.0
+    if field in {"turnover_amount", "turnover_rate", "float_cap", "latest_price", "change_pct"}:
+        return float(value or 0.0) != 0.0
+    return value is not None
+
+
+def _repair_fallback_with_partial(
+    fallback_rows: list[dict[str, Any]],
+    eastmoney_partial_map: dict[str, dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    if not eastmoney_partial_map:
+        return fallback_rows, {}
+
+    repair_fields = [
+        "volume_ratio",
+        "market",
+        "turnover_amount",
+        "turnover_rate",
+        "float_cap",
+        "latest_price",
+        "change_pct",
+        "name",
+    ]
+    counts: dict[str, int] = {k: 0 for k in repair_fields}
+    out: list[dict[str, Any]] = []
+    for row in fallback_rows:
+        item = dict(row)
+        code = str(item.get("code") or "").strip()
+        partial = eastmoney_partial_map.get(code) if code else None
+        field_sources = dict(item.get("_field_sources", {}))
+        if not field_sources:
+            for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"]:
+                if k in item:
+                    field_sources[k] = "fallback"
+
+        if partial:
+            partial_market = "SH" if str(partial.get("symbol", "")).startswith("SH") else ("SZ" if str(partial.get("symbol", "")).startswith("SZ") else "")
+            partial_aug = dict(partial)
+            partial_aug["market"] = partial_market
+            for field in repair_fields:
+                cur = item.get(field)
+                if _is_valid_field_value(field, cur):
+                    continue
+                pv = partial_aug.get(field)
+                if not _is_valid_field_value(field, pv):
+                    continue
+                item[field] = pv
+                field_sources[field] = "eastmoney_partial_repair"
+                counts[field] = counts.get(field, 0) + 1
+
+        cp = float(item.get("change_pct", 0.0) or 0.0)
+        vr = float(item.get("volume_ratio", 0.0) or 0.0)
+        item["price_pattern"] = _price_pattern_v2(cp, vr)
+        field_sources["price_pattern"] = field_sources.get("price_pattern", "derived")
+        item["_field_sources"] = field_sources
+        out.append(item)
+    return out, {k: v for k, v in counts.items() if v > 0}
+
+
+def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], dict[str, Any] | None, dict[str, int]]:
     attempts: list[dict[str, Any]] = []
+    eastmoney_partial: dict[str, Any] | None = None
 
-    # Primary: Eastmoney clist (provides real volume_ratio via f10)
-    try:
-        stocks = fetch_today_universe()
-        if stocks:
-            _record_source_attempt(attempts, "eastmoney_clist", True, "")
-            log.info("herd_source=eastmoney_clist count=%d", len(stocks))
-            return stocks, "eastmoney_clist", attempts
-        _record_source_attempt(attempts, "eastmoney_clist", False, "empty_response")
-        log.warning("herd_source_eastmoney_empty")
-    except Exception as exc:
-        err = _safe_error_text(exc)
-        _record_source_attempt(attempts, "eastmoney_clist", False, err)
-        log.warning("herd_source_eastmoney_exception: error=%s", err)
+    with httpx.Client(timeout=30.0, headers=EASTMONEY_HEADERS) as client:
+        ordered = [
+            ("eastmoney_push2delay", EASTMONEY_URL_PUSH2_DELAY, False),
+            ("eastmoney_push2_follow_redirects", EASTMONEY_URL_PUSH2, True),
+        ]
+        for source_name, url, follow_redirects in ordered:
+            try:
+                stocks, partial = _fetch_eastmoney_from_url(client, url, source_name, follow_redirects)
+                if partial:
+                    eastmoney_partial = partial
+                attempt = _build_source_attempt(source_name, True, "", stocks, "eastmoney")
+                attempts.append(attempt)
+                if attempt["quality_gate_passed"]:
+                    for s in stocks:
+                        s["market"] = "SH" if str(s.get("symbol", "")).startswith("SH") else "SZ"
+                        s["_field_sources"] = {k: source_name for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"]}
+                    log.info("herd_source=%s count=%d", source_name, len(stocks))
+                    return stocks, source_name, attempts, eastmoney_partial, {}
+                log.warning("herd_source_gate_failed: source=%s row_count=%s", source_name, attempt.get("row_count"))
+            except Exception as exc:
+                err = _safe_error_text(exc)
+                attempts.append(_build_source_attempt(source_name, False, err, [], "eastmoney"))
+                log.warning("herd_source_exception: source=%s error=%s", source_name, err)
 
-    # Fallback: data_provider / Sina HQNode (volume_ratio=0.0, degraded scoring)
     try:
         dp = get_provider()
         result = dp.get_market_snapshot()
+        provider_name = str(result.provider or "data_provider")
         if result.ok and result.data:
-            _record_source_attempt(attempts, result.provider, True, "")
-            log.warning("herd_source=%s (degraded fallback, volume_ratio=0.0)", result.provider)
-            return result.data, result.provider, attempts
+            rows = [dict(x) for x in result.data if isinstance(x, dict)]
+            for s in rows:
+                code = str(s.get("code") or "")
+                symbol = str(s.get("symbol") or "")
+                if "market" not in s or not str(s.get("market") or "").strip():
+                    if symbol.startswith("SH"):
+                        s["market"] = "SH"
+                    elif symbol.startswith("SZ"):
+                        s["market"] = "SZ"
+                    elif code.startswith(("6", "9")):
+                        s["market"] = "SH"
+                    elif code:
+                        s["market"] = "SZ"
+                s.setdefault("_field_sources", {k: "fallback" for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"] if k in s})
+            attempt = _build_source_attempt(provider_name, True, "", rows, "degraded")
+            attempts.append(attempt)
+            if attempt["quality_gate_passed"]:
+                repaired, repair_counts = _repair_fallback_with_partial(rows, (eastmoney_partial or {}).get("map") if eastmoney_partial else None)
+                log.warning("herd_source=%s degraded_fallback count=%d", provider_name, len(repaired))
+                return repaired, provider_name, attempts, eastmoney_partial, repair_counts
+            log.warning("herd_fallback_gate_failed: source=%s row_count=%s", provider_name, attempt.get("row_count"))
         else:
-            _record_source_attempt(attempts, result.provider or "data_provider", False, result.error_code)
-            log.warning("herd_source_data_provider_failed: error=%s", result.error_code)
+            attempts.append(_build_source_attempt(provider_name, False, str(result.error_code or "provider_error"), [], "degraded"))
     except Exception as exc:
         err = _safe_error_text(exc)
-        _record_source_attempt(attempts, "data_provider", False, err)
-        log.warning("herd_source_data_provider_exception: error=%s", err)
+        attempts.append(_build_source_attempt("data_provider", False, err, [], "degraded"))
 
-    return [], "", attempts
+    try:
+        sina_rows = fetch_today_universe_sina()
+        for s in sina_rows:
+            symbol = str(s.get("symbol") or "")
+            s["market"] = "SH" if symbol.startswith("SH") else ("SZ" if symbol.startswith("SZ") else "")
+            s["_field_sources"] = {k: "fallback" for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"]}
+        attempt = _build_source_attempt("sina_hqnode", True, "", sina_rows, "degraded")
+        attempts.append(attempt)
+        if attempt["quality_gate_passed"]:
+            repaired, repair_counts = _repair_fallback_with_partial(sina_rows, (eastmoney_partial or {}).get("map") if eastmoney_partial else None)
+            log.warning("herd_source=sina_hqnode degraded_fallback count=%d", len(repaired))
+            return repaired, "sina_hqnode", attempts, eastmoney_partial, repair_counts
+        log.warning("herd_fallback_gate_failed: source=sina_hqnode row_count=%s", attempt.get("row_count"))
+    except Exception as exc:
+        err = _safe_error_text(exc)
+        attempts.append(_build_source_attempt("sina_hqnode", False, err, [], "degraded"))
+
+    return [], "", attempts, eastmoney_partial, {}
+
+
+def _percentile(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    x = sorted(float(v) for v in values if math.isfinite(float(v)))
+    if not x:
+        return 0.0
+    q = min(100.0, max(0.0, q))
+    if len(x) == 1:
+        return x[0]
+    pos = (len(x) - 1) * (q / 100.0)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return x[lo]
+    return x[lo] * (hi - pos) + x[hi] * (pos - lo)
+
+
+def compute_market_context(all_stocks: list[dict[str, Any]], hs300_codes: set[str]) -> dict[str, Any]:
+    turnover_all = [float(s.get("turnover_amount", 0.0) or 0.0) for s in all_stocks]
+    total_turnover_yi = sum(max(0.0, x) for x in turnover_all)
+
+    non_hs = [float(s.get("turnover_amount", 0.0) or 0.0) for s in all_stocks if str(s.get("code") or "") not in hs300_codes]
+    base = non_hs if non_hs else turnover_all
+
+    p99 = _percentile(base, 99.0)
+    p995 = _percentile(base, 99.5)
+    p998 = _percentile(base, 99.8)
+
+    layer1_threshold = max(60.0, min(180.0, max(total_turnover_yi * 0.003, p995)))
+
+    return {
+        "total_turnover_yi": round(total_turnover_yi, 2),
+        "p99_turnover_yi": round(p99, 2),
+        "p995_turnover_yi": round(p995, 2),
+        "p998_turnover_yi": round(p998, 2),
+        "layer1_threshold_yi": round(layer1_threshold, 2),
+        "distribution_base": "non_hs300" if non_hs else "all_stock_fallback",
+    }
 
 
 def build_dual_failure_fallback(
     today: str,
     state_out: dict[str, Any],
     source_attempts: list[dict[str, Any]],
+    data_quality: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build stale fallback payload when both data sources fail."""
     stale_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     prev = _safe_read_json(SIGNAL_PATH, {})
 
@@ -364,11 +609,19 @@ def build_dual_failure_fallback(
         fallback["date"] = str(fallback.get("date", today) or today)
         fallback["trading_day"] = str(fallback.get("trading_day", today) or today)
         fallback["_state"] = state_out
-        log.warning("herd_snapshot_fallback_used: mode=previous_snapshot")
+        fallback["data_quality"] = data_quality
+        fallback.setdefault("market_context", {
+            "total_turnover_yi": 0.0,
+            "p99_turnover_yi": 0.0,
+            "p995_turnover_yi": 0.0,
+            "p998_turnover_yi": 0.0,
+            "layer1_threshold_yi": 60.0,
+            "distribution_base": "all_stock_fallback",
+        })
         return fallback
 
-    # No prior snapshot: emit safe empty signal, no crash.
-    fallback = {
+    return {
+        "schema_version": SCHEMA_VERSION,
         "date": today,
         "trading_day": today,
         "signal_id": str(uuid.uuid4())[:8],
@@ -396,9 +649,16 @@ def build_dual_failure_fallback(
         "_source": "snapshot_fallback",
         "_source_attempts": source_attempts,
         "_state": state_out,
+        "market_context": {
+            "total_turnover_yi": 0.0,
+            "p99_turnover_yi": 0.0,
+            "p995_turnover_yi": 0.0,
+            "p998_turnover_yi": 0.0,
+            "layer1_threshold_yi": 60.0,
+            "distribution_base": "all_stock_fallback",
+        },
+        "data_quality": data_quality,
     }
-    log.error("herd_snapshot_fallback_used: mode=safe_empty_no_snapshot")
-    return fallback
 
 
 def score_stock(stock: dict[str, Any], recent_l2_counts: dict[str, int]) -> dict[str, Any]:
@@ -497,13 +757,11 @@ def determine_signal(
     status = uni.get("status", "no_candidates")
     ratio = uni.get("ratio")
 
-    # No valid candidates
     if not top1:
         if holding:
             return "EXIT_ALL", []
         return "WAIT", []
 
-    # Chaos market, avoid fresh entries
     if status == "chaos" and int(uni.get("passed_count", 0) or 0) >= CHAOS_MIN_COUNT:
         if holding:
             return "EXIT_WARNING", holding
@@ -520,60 +778,273 @@ def determine_signal(
             return "HOLD", holding
         return "EXIT_WARNING", holding
 
-    # Switch candidate with cooldown guard
     if day_index - int(last_exit.get(top1, -9999)) <= cooldown_days:
         return "HOLD", holding
     return "SWITCH", [top1]
 
 
-def _send_tg_auto_push(signal_data: dict[str, Any], cfg: dict[str, Any]) -> None:
+def _sanitize_token_for_filename(token: str) -> str:
+    t = re.sub(r"[^A-Za-z0-9._-]", "_", str(token or "").strip())
+    t = re.sub(r"_+", "_", t).strip("._-")
+    if t:
+        return t
+    return hashlib.sha1(str(uuid.uuid4()).encode("utf-8")).hexdigest()[:8]
+
+
+def _escape_md_cell(s: Any, max_len: int = 120) -> str:
+    text = str(s if s is not None else "")
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    text = text.replace("\n", " ").replace("\r", " ")
+    text = text.replace("|", "\\|")
+    text = " ".join(text.split())
+    if len(text) > max_len:
+        return text[: max_len - 3] + "..."
+    return text
+
+
+def _build_md_table(headers: list[str], rows: list[list[Any]]) -> str:
+    out = []
+    out.append("| " + " | ".join(_escape_md_cell(h) for h in headers) + " |")
+    out.append("| " + " | ".join(["---"] * len(headers)) + " |")
+    for row in rows:
+        out.append("| " + " | ".join(_escape_md_cell(v) for v in row) + " |")
+    return "\n".join(out)
+
+
+def _load_memory_cautions(codes: list[str]) -> list[dict[str, Any]]:
+    raw = _safe_read_json(MEMORY_PATH, {})
+    if not isinstance(raw, dict):
+        return []
+    wanted = {str(c).strip() for c in codes if str(c).strip()}
+    out: list[dict[str, Any]] = []
+    for code in wanted:
+        item = raw.get(code)
+        if not isinstance(item, dict):
+            continue
+        tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+        traps = item.get("trap_history") if isinstance(item.get("trap_history"), list) else []
+        note_parts = []
+        if tags:
+            note_parts.append("tags=" + ",".join(str(x) for x in tags[:6]))
+        if traps:
+            note_parts.append(f"trap_history_count={len(traps)}")
+        if note_parts:
+            out.append({"code": code, "name": str(item.get("name") or ""), "note": "; ".join(note_parts)})
+    cautions = raw.get("cautions")
+    if isinstance(cautions, list):
+        for x in cautions:
+            if isinstance(x, dict) and str(x.get("code") or "") in wanted:
+                out.append({"code": str(x.get("code") or ""), "name": str(x.get("name") or ""), "note": str(x.get("note") or "")})
+    return out[:20]
+
+
+def build_markdown_report(signal_data: dict[str, Any]) -> str:
+    top20 = list(signal_data.get("layer2_candidates", []))[:20]
+    attempts = list(signal_data.get("_source_attempts", []))
+    mc = dict(signal_data.get("market_context", {}))
+    dq = dict(signal_data.get("data_quality", {}))
+    selected_codes = [str(signal_data.get("uniqueness", {}).get("top1") or "")]
+    selected_codes.extend(str(x.get("code") or "") for x in top20[:5] if isinstance(x, dict))
+    cautions = _load_memory_cautions(selected_codes)
+
+    stale = bool(signal_data.get("_stale"))
+    degraded = bool(dq.get("degraded_mode"))
+    run_state = "STALE" if stale else ("DEGRADED" if degraded else "NORMAL")
+
+    lines: list[str] = []
+    lines.append(f"# Quant Herd Daily Report - {signal_data.get('date', '')}")
+    lines.append("")
+    lines.append("## Summary")
+    lines.append(f"- Run state: {run_state}")
+    lines.append(f"- Signal: {signal_data.get('signal', 'WAIT')}")
+    lines.append(f"- Holding: {', '.join(signal_data.get('holding', []) or []) or 'N/A'}")
+    lines.append(f"- Source: {signal_data.get('_source', '')}")
+    lines.append("")
+
+    lines.append("## Market Context")
+    lines.append(_build_md_table(
+        ["total_turnover_yi", "p99", "p99.5", "p99.8", "layer1_threshold_yi", "base"],
+        [[
+            mc.get("total_turnover_yi", 0.0),
+            mc.get("p99_turnover_yi", 0.0),
+            mc.get("p995_turnover_yi", 0.0),
+            mc.get("p998_turnover_yi", 0.0),
+            mc.get("layer1_threshold_yi", 60.0),
+            mc.get("distribution_base", ""),
+        ]],
+    ))
+    lines.append("")
+
+    lines.append("## Source Attempts")
+    rows = []
+    for a in attempts:
+        rows.append([
+            a.get("source", ""),
+            a.get("ok", False),
+            a.get("quality_gate_passed", False),
+            a.get("row_count", 0),
+            a.get("total_turnover_yi", 0.0),
+            (a.get("critical_missing") or {}).get("code_or_name_missing_rate", 1.0),
+            a.get("positive_turnover_coverage", 0.0),
+            a.get("error", ""),
+        ])
+    lines.append(_build_md_table(
+        ["source", "ok", "gate", "rows", "turnover_yi", "missing_rate", "positive_cov", "error"],
+        rows,
+    ))
+    lines.append("")
+
+    lines.append("## Top 20 Candidates")
+    cand_rows = []
+    for s in top20:
+        cand_rows.append([
+            s.get("code", ""),
+            s.get("name", ""),
+            s.get("turnover_amount", 0.0),
+            s.get("turnover_rate", 0.0),
+            s.get("volume_ratio", 0.0),
+            s.get("change_pct", 0.0),
+            s.get("score", 0),
+            s.get("price_pattern", ""),
+        ])
+    lines.append(_build_md_table(
+        ["code", "name", "turnover_yi", "turnover_rate", "volume_ratio", "change_pct", "score", "pattern"],
+        cand_rows,
+    ))
+    lines.append("")
+
+    lines.append("## Selection Notes")
+    uni = dict(signal_data.get("uniqueness", {}))
+    lines.append(f"- Uniqueness status: {uni.get('status', '')}")
+    lines.append(f"- Top1: {uni.get('top1_name', '')}({uni.get('top1', '')}) amount={uni.get('top1_amount', 0.0)}")
+    lines.append(f"- Ratio: {uni.get('ratio', 'N/A')}")
+    lines.append("")
+
+    lines.append("## Memory Cautions")
+    if cautions:
+        lines.append(_build_md_table(
+            ["code", "name", "note"],
+            [[x.get("code", ""), x.get("name", ""), x.get("note", "")] for x in cautions],
+        ))
+    else:
+        lines.append("- No memory cautions available.")
+    lines.append("")
+
+    lines.append("## Operational Metadata")
+    lines.append(f"- schema_version: {signal_data.get('schema_version', SCHEMA_VERSION)}")
+    lines.append(f"- generated_at: {signal_data.get('generated_at', '')}")
+    lines.append(f"- signal_id: {signal_data.get('signal_id', '')}")
+    lines.append(f"- archive_path: {signal_data.get('archive_path', '')}")
+    lines.append(f"- report_path: {signal_data.get('report_path', '')}")
+    lines.append(f"- latest_json_path: {signal_data.get('latest_json_path', '')}")
+    lines.append(f"- latest_report_path: {signal_data.get('latest_report_path', '')}")
+    lines.append(f"- notify_ok: {(signal_data.get('notify_status') or {}).get('ok', False)}")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def _build_telegram_caption(signal_data: dict[str, Any]) -> str:
+    sig = str(signal_data.get("signal", "WAIT"))
+    run_flags = []
     if signal_data.get("_stale"):
-        log.warning(
-            "herd_signal_stale: skip_tg_auto_push reason=%s",
-            signal_data.get("_stale_reason", ""),
-        )
-        return
+        run_flags.append("STALE")
+    if (signal_data.get("data_quality") or {}).get("degraded_mode"):
+        run_flags.append("DEGRADED")
+    flag_text = f" [{' '.join(run_flags)}]" if run_flags else ""
+    uni = signal_data.get("uniqueness", {}) or {}
+    ratio = uni.get("ratio")
+    ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
+    return (
+        f"[Quant Herd]{flag_text} {sig} | {signal_data.get('date', '')}\n"
+        f"Top1: {uni.get('top1_name', '')}({uni.get('top1', '')})\n"
+        f"Amount: {float(uni.get('top1_amount', 0.0) or 0.0):.1f}亿 | Ratio: {ratio_text}"
+    )
+
+
+def send_tg_document(signal_data: dict[str, Any], cfg: dict[str, Any], report_path: Path) -> dict[str, Any]:
+    no_notify = str(os.environ.get("NO_NOTIFY", "")).strip() == "1" or str(os.environ.get("HERD_NO_NOTIFY", "")).strip() == "1"
+    if no_notify:
+        return {"ok": True, "skipped": True, "reason": "env_no_notify", "attempts": 0}
 
     auto_push = str(cfg.get("HERD_TG_AUTO_PUSH", "true")).strip().lower() in {"1", "true", "yes", "on"}
     if not auto_push:
-        return
-
-    sig = signal_data.get("signal", "WAIT")
-    if sig not in {"ENTRY", "SWITCH"}:
-        return
+        return {"ok": True, "skipped": True, "reason": "auto_push_disabled", "attempts": 0}
 
     token = str(cfg.get("TG_BOT_TOKEN", "")).strip()
     chat_id = str(cfg.get("TG_CHAT_ID", "")).strip()
     if not token or not chat_id:
-        return
+        return {"ok": True, "skipped": True, "reason": "missing_token_or_chat", "attempts": 0}
 
-    uni = signal_data.get("uniqueness", {}) or {}
-    top1_code = uni.get("top1", "")
-    top1_name = uni.get("top1_name", "")
-    top1_amount = float(uni.get("top1_amount", 0.0) or 0.0)
-    ratio = uni.get("ratio")
+    url = f"https://api.telegram.org/bot{token}/sendDocument"
+    caption = _build_telegram_caption(signal_data)
+    last_status: dict[str, Any] = {"reason": "not_attempted"}
+    for attempt in range(1, 4):
+        try:
+            with report_path.open("rb") as fp:
+                with httpx.Client(timeout=20.0) as client:
+                    resp = client.post(
+                        url,
+                        data={"chat_id": chat_id, "caption": caption},
+                        files={"document": (report_path.name, fp, "text/markdown")},
+                    )
+            if resp.status_code != 200:
+                last_status = {
+                    "reason": "http_status_non_200",
+                    "http_status": resp.status_code,
+                    "response_excerpt": resp.text[:200],
+                }
+            else:
+                body = resp.json()
+                if isinstance(body, dict) and body.get("ok", False):
+                    result = body.get("result") if isinstance(body.get("result"), dict) else {}
+                    return {
+                        "ok": True,
+                        "skipped": False,
+                        "reason": "sent_document",
+                        "attempts": attempt,
+                        "message_id": result.get("message_id"),
+                    }
+                last_status = {"reason": "telegram_api_not_ok", "response_excerpt": str(body)[:200]}
+        except Exception as exc:
+            last_status = {"reason": type(exc).__name__, "error": _safe_error_text(exc)}
+        log.warning("herd_tg_send_document_failed attempt=%d reason=%s", attempt, last_status.get("reason"))
+    out = {"ok": False, "skipped": False, "attempts": 3}
+    out.update(last_status)
+    return out
 
-    score = 0
-    for item in signal_data.get("layer2_candidates", []):
-        if isinstance(item, dict) and str(item.get("code", "")) == str(top1_code):
-            score = int(item.get("score", 0) or 0)
-            break
 
-    ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
-    msg = (
-        f"[Quant Herd] {sig} | {signal_data.get('date', '')}\n"
-        f"Target: {top1_name}({top1_code})\n"
-        f"Amount: {top1_amount:.1f}亿 | Ratio: {ratio_text} | Score: {score}"
-    )
+def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    now = datetime.now()
+    day = now.strftime("%Y-%m-%d")
+    hhmmss = now.strftime("%H%M%S")
+    safe_id = _sanitize_token_for_filename(str(signal_data.get("signal_id") or ""))
 
-    try:
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(url, data={"chat_id": chat_id, "text": msg})
-        if resp.status_code != 200:
-            log.warning("TG auto-push failed: status=%d", resp.status_code)
-    except Exception as exc:
-        log.warning("TG auto-push failed: %s", type(exc).__name__)
+    signal_archive_dir = DATA_DIR / "quant_herd" / "signals" / day
+    report_archive_dir = DATA_DIR / "quant_herd" / "reports" / day
+    signal_archive_path = _next_available_path(signal_archive_dir / f"{hhmmss}_{safe_id}.json")
+    report_archive_path = _next_available_path(report_archive_dir / f"{hhmmss}_{safe_id}.md")
+
+    signal_data["archive_path"] = str(signal_archive_path)
+    signal_data["latest_json_path"] = str(signal_archive_dir / "latest.json")
+    signal_data["latest_report_path"] = str(report_archive_dir / "latest.md")
+
+    signal_data["report_path"] = str(report_archive_path)
+    report_md = build_markdown_report(signal_data)
+    final_report_path = _exclusive_write_text(report_archive_path, report_md)
+    signal_data["report_path"] = str(final_report_path)
+
+    notify_status = send_tg_document(signal_data, cfg, final_report_path)
+    signal_data["notify_status"] = notify_status
+
+    signal_data["archive_path"] = str(signal_archive_path)
+    final_signal_path = _exclusive_write_json(signal_archive_path, signal_data)
+    signal_data["archive_path"] = str(final_signal_path)
+
+    _atomic_write_json(SIGNAL_PATH, signal_data)
+    _atomic_write_json(STATE_PATH, signal_data.get("_state", {}))
+    _atomic_write_json(Path(signal_data["latest_json_path"]), signal_data)
+    _atomic_write_text(Path(signal_data["latest_report_path"]), report_md)
+    return signal_data
 
 
 def run_daily() -> dict[str, Any]:
@@ -595,36 +1066,46 @@ def run_daily() -> dict[str, Any]:
             recent_l2_history = []
         day_index_raw = int(state.get("day_index", 0) or 0)
 
-        all_stocks, source_name, source_attempts = fetch_market_snapshot_with_fallback()
+        all_stocks, source_name, source_attempts, eastmoney_partial, repair_counts = fetch_market_snapshot_with_fallback()
+
+        accepted_attempt = next(
+            (a for a in source_attempts if a.get("source") == source_name and a.get("quality_gate_passed")),
+            {},
+        )
+        data_quality = {
+            "accepted_source": source_name or "snapshot_fallback",
+            "quality_gate_passed": bool(accepted_attempt),
+            "row_count": int(accepted_attempt.get("row_count", 0) or 0),
+            "total_turnover_yi": float(accepted_attempt.get("total_turnover_yi", 0.0) or 0.0),
+            "positive_turnover_coverage": float(accepted_attempt.get("positive_turnover_coverage", 0.0) or 0.0),
+            "source_attempts": source_attempts,
+            "field_repair_counts": repair_counts,
+            "degraded_mode": source_name not in {"eastmoney_push2delay", "eastmoney_push2_follow_redirects"},
+            "eastmoney_partial_available": bool(eastmoney_partial and eastmoney_partial.get("map")),
+        }
+
+        stale_state = {
+            "last_updated": today,
+            "holding": holding,
+            "prev_signal": prev_signal,
+            "last_exit": last_exit,
+            "recent_l2_history": recent_l2_history,
+            "day_index": day_index_raw,
+        }
+
         if not all_stocks:
-            stale_state = {
-                "last_updated": today,
-                "holding": holding,
-                "prev_signal": prev_signal,
-                "last_exit": last_exit,
-                "recent_l2_history": recent_l2_history,
-                "day_index": day_index_raw,
-            }
-            signal_data = build_dual_failure_fallback(
-                today=today,
-                state_out=stale_state,
-                source_attempts=source_attempts,
-            )
-            _atomic_write_json(SIGNAL_PATH, signal_data)
-            _atomic_write_json(STATE_PATH, stale_state)
-            log.warning(
-                "herd_signal_stale: signal=%s reason=%s source=%s",
-                signal_data.get("signal", "WAIT"),
-                signal_data.get("_stale_reason", ""),
-                signal_data.get("_source", ""),
-            )
-            return signal_data
+            signal_data = build_dual_failure_fallback(today=today, state_out=stale_state, source_attempts=source_attempts, data_quality=data_quality)
+            signal_data["schema_version"] = SCHEMA_VERSION
+            signal_data["notify_status"] = {"ok": False, "skipped": False, "reason": "not_sent_yet"}
+            return _finalize_signal_outputs(signal_data, cfg)
 
         hs300_codes = load_hs300_codes()
+        market_context = compute_market_context(all_stocks, hs300_codes)
+        layer1_threshold = float(market_context.get("layer1_threshold_yi", 60.0) or 60.0)
 
         layer1 = [
             s for s in all_stocks
-            if s.get("turnover_amount", 0.0) >= LAYER1_AMOUNT_THRESHOLD and s.get("code") not in hs300_codes
+            if float(s.get("turnover_amount", 0.0) or 0.0) >= layer1_threshold and s.get("code") not in hs300_codes
         ]
 
         recent_l2_counts: dict[str, int] = {}
@@ -645,13 +1126,10 @@ def run_daily() -> dict[str, Any]:
         uni = apply_uniqueness(scored)
 
         day_index = day_index_raw + 1
-
         old_holding = list(holding)
         signal, holding = determine_signal(uni, holding, prev_signal, last_exit, day_index, cooldown_days=3)
 
-        # R3 continuation: SWITCH must have non-empty holding, otherwise degrade to EXIT_ALL
         if signal == "SWITCH" and not holding:
-            log.warning("herd_signal_degraded: switch_empty_holding")
             signal = "EXIT_ALL"
             holding = []
 
@@ -676,6 +1154,7 @@ def run_daily() -> dict[str, Any]:
 
         layer2_for_signal = sorted(scored, key=lambda x: x.get("turnover_amount", 0.0), reverse=True)
         signal_data = {
+            "schema_version": SCHEMA_VERSION,
             "date": today,
             "trading_day": today,
             "signal_id": str(uuid.uuid4())[:8],
@@ -694,8 +1173,10 @@ def run_daily() -> dict[str, Any]:
                     "volume_ratio": round(float(s.get("volume_ratio", 0.0) or 0.0), 2),
                     "change_pct": round(float(s.get("change_pct", 0.0) or 0.0), 2),
                     "price_pattern": s.get("price_pattern", ""),
+                    "market": s.get("market", ""),
                     "score": int(s.get("score", 0) or 0),
                     "breakdown": s.get("breakdown", {}),
+                    "_field_sources": s.get("_field_sources", {}),
                 }
                 for s in layer2_for_signal
             ],
@@ -706,31 +1187,19 @@ def run_daily() -> dict[str, Any]:
             "_source_attempts": source_attempts,
             "_stale": False,
             "_state": state_out,
+            "market_context": market_context,
+            "data_quality": data_quality,
+            "notify_status": {"ok": False, "skipped": False, "reason": "not_sent_yet"},
         }
 
-        _atomic_write_json(SIGNAL_PATH, signal_data)
-        _atomic_write_json(STATE_PATH, state_out)
-
-    # out of lock
-    _send_tg_auto_push(signal_data, cfg)
-
-    log.info(
-        "quant_herd_daily done: signal=%s holding=%s l2=%d",
-        signal_data.get("signal"),
-        signal_data.get("holding"),
-        len(signal_data.get("layer2_candidates", [])),
-    )
-    return signal_data
+        return _finalize_signal_outputs(signal_data, cfg)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     try:
         result = run_daily()
-        print(
-            "Signal: %s | Holding: %s | L2: %d"
-            % (result.get("signal", "WAIT"), result.get("holding", []), len(result.get("layer2_candidates", [])))
-        )
+        print("Signal: %s | Holding: %s | L2: %d" % (result.get("signal", "WAIT"), result.get("holding", []), len(result.get("layer2_candidates", []))))
         raise SystemExit(0)
     except Exception as exc:
         log.exception("quant_herd_daily failed: %s", exc)
