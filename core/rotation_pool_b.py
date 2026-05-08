@@ -12,6 +12,7 @@ Rules:
 from __future__ import annotations
 
 import json
+import math
 import logging
 import os
 from datetime import datetime
@@ -89,7 +90,12 @@ def _build_pool_entries(report: dict[str, Any], allowed_codes: set[str]) -> list
             continue
 
         # Determine pool type
-        limit_up_count = int(ds.get("limit_up_count", 0))
+        _raw_count = ds.get("limit_up_count", 0)
+        try:
+            _f = float(_raw_count) if _raw_count is not None else 0.0
+            limit_up_count = max(0, int(_f)) if math.isfinite(_f) else 0
+        except (TypeError, ValueError, OverflowError):
+            limit_up_count = 0
         is_demon = limit_up_count >= 4
 
         stock_data = {

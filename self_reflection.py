@@ -792,6 +792,10 @@ def update_stock_memory(reflection, sim):
 
     entry = memories[code]
 
+    # [R3] Initialize tag_weights (backward compatible)
+    if "tag_weights" not in entry:
+        entry["tag_weights"] = {t: 1.0 for t in entry.get("tags", [])}
+
     # 添加标签 (去重 + 枚举校验)
     tag = str(memory_update.get("tag", "")).strip()
     if tag and tag not in ALLOWED_MEMORY_TAGS:
@@ -799,6 +803,17 @@ def update_stock_memory(reflection, sim):
         tag = ""
     if tag and tag not in entry["tags"]:
         entry["tags"].append(tag)
+        entry["tag_weights"][tag] = 1.0
+
+    # [R3] When independent_alpha confirmed, reduce trap_prone weight
+    if tag == "independent_alpha":
+        if "trap_prone" in entry["tag_weights"]:
+            old_weight = entry["tag_weights"].get("trap_prone", 1.0)
+            entry["tag_weights"]["trap_prone"] = max(0.0, old_weight - 0.3)
+
+    # [R3] Prune low-weight tags
+    WEIGHT_PRUNE_THRESHOLD = 0.3
+    entry["tags"] = [t for t in entry["tags"] if entry["tag_weights"].get(t, 1.0) >= WEIGHT_PRUNE_THRESHOLD]
 
     # 添加记录
     note = memory_update.get("note", "")

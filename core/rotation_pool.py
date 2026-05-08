@@ -25,6 +25,38 @@ EMAIL_HISTORY_PATH = DATA_DIR / "email_history.json"
 STOCK_MEMORY_PATH = DATA_DIR / "stock_memory.json"
 ROTATION_POOL_PATH = DATA_DIR / "rotation_pool.json"
 CONCEPT_DB_PATH = BASE_DIR / "concept_db.json"
+REPORT_CONTEXT_PATH = DATA_DIR / "report_strategy_context.json"
+
+# Wyckoff phase whitelist: C/D=low-buy, E=demon high-level pullback (R5.1)
+VALID_PHASES = {"C", "D", "E"}
+
+# Tag-based score multipliers (R5.2)
+TAG_BOOSTS: Dict[str, float] = {
+    "independent_alpha": 1.5,
+    "low_buy_responsive": 1.3,
+    "oversold_repair_only": 1.2,
+    "early_panic_reversal": 1.1,
+    "trap_prone": 0.7,
+    "high_open_pulse_fade": 0.85,
+    "pressure_rejection_no_chase": 0.9,
+}
+
+
+def _load_wyckoff_phases() -> Dict[str, str]:
+    """Load {code: wyckoff_phase} from latest report_strategy_context.json (R5.1)."""
+    try:
+        ctx = json.loads(REPORT_CONTEXT_PATH.read_text(encoding="utf-8"))
+        latest = ctx.get("latest", {})
+        phases: Dict[str, str] = {}
+        for report_type in ("email", "watchlist"):
+            stocks = ((latest.get(report_type) or {}).get("stocks")) or {}
+            for code, data in stocks.items():
+                phase = str(data.get("wyckoff_phase", "")).upper().strip()
+                if phase:
+                    phases[str(code).strip()] = phase
+        return phases
+    except Exception:
+        return {}
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -102,10 +134,30 @@ def build_rotation_pool(
             if code not in first_seen_days or days_ago < first_seen_days[code]:
                 first_seen_days[code] = days_ago
 
+    # [R5.2] Tag-based memory boost (replaces simple memory_boost)
     if isinstance(stock_memory, dict):
         for code in list(scores.keys()):
-            if code in stock_memory:
-                scores[code] *= memory_boost
+            mem = stock_memory.get(code)
+            if not mem:
+                continue
+            tags = mem.get("tags", [])
+            tag_weights = mem.get("tag_weights", {})
+            multiplier = 1.0
+            for tag in tags:
+                effective_weight = tag_weights.get(tag, 1.0)
+                boost = TAG_BOOSTS.get(tag, 1.0)
+                # Apply boost proportionally to tag weight (weight=1.0 full, weight=0.5 half)
+                multiplier *= (1.0 + (boost - 1.0) * effective_weight)
+            scores[code] *= multiplier
+
+    # [R5.1] Wyckoff phase filter: only keep C/D/E or no-phase-record stocks
+    wyckoff_phases = _load_wyckoff_phases()
+    filtered_scores: Dict[str, float] = {}
+    for code, score in scores.items():
+        phase = wyckoff_phases.get(code, "")
+        if not phase or phase in VALID_PHASES:
+            filtered_scores[code] = score
+    scores = filtered_scores
 
     sorted_codes = sorted(scores.items(), key=lambda x: x[1], reverse=True)
     selected = [code for code, _ in sorted_codes[:max_pool_size]]

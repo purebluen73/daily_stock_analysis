@@ -1026,7 +1026,7 @@ def run_daemon():
 
     # LLM 客户端
     client = create_llm_client(config)
-    model = config.get("LLM_MODEL", "gpt-4o-mini")
+    model = config.get("EVOLUTION_LLM_MODEL", "gpt-5.4-mini")
     if not client:
         logger.error("❌ 无法初始化 LLM 客户端，退出")
         return

@@ -839,6 +839,46 @@ def _load_memory_cautions(codes: list[str]) -> list[dict[str, Any]]:
 
 
 def build_markdown_report(signal_data: dict[str, Any]) -> str:
+    def _zh_bool(value: Any) -> str:
+        return "是" if bool(value) else "否"
+
+    def _zh_signal(value: Any) -> str:
+        raw = str(value or "WAIT")
+        return {
+            "BUY": "买入",
+            "HOLD": "持有",
+            "WAIT": "等待",
+            "SELL": "卖出",
+            "EXIT_WARNING": "退出预警",
+            "ENTER_WARNING": "进入预警",
+        }.get(raw, raw)
+
+    def _zh_uniqueness(value: Any) -> str:
+        raw = str(value or "")
+        return {
+            "chaos": "分散/混沌",
+            "unique": "单一龙头突出",
+            "normal": "正常",
+            "none": "无",
+        }.get(raw, raw)
+
+    def _zh_note(value: Any) -> str:
+        return str(value or "").replace("tags=", "标签=").replace("trap_history_count=", "陷阱历史次数=")
+
+    def _zh_notify_status(value: Any) -> str:
+        status = value if isinstance(value, dict) else {}
+        if status.get("skipped"):
+            reason = str(status.get("reason") or "skipped")
+            if reason == "env_no_notify":
+                return "未发送（NO_NOTIFY）"
+            return f"未发送（{reason}）"
+        if status.get("ok") is True:
+            return "成功"
+        reason = str(status.get("reason") or "")
+        if reason in {"", "not_attempted", "not_sent_yet"}:
+            return "待发送"
+        return f"失败（{reason}）"
+
     top20 = list(signal_data.get("layer2_candidates", []))[:20]
     attempts = list(signal_data.get("_source_attempts", []))
     mc = dict(signal_data.get("market_context", {}))
@@ -850,20 +890,22 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     stale = bool(signal_data.get("_stale"))
     degraded = bool(dq.get("degraded_mode"))
     run_state = "STALE" if stale else ("DEGRADED" if degraded else "NORMAL")
+    run_state_cn = {"NORMAL": "正常", "DEGRADED": "降级", "STALE": "过期"}.get(run_state, run_state)
+    signal_raw = str(signal_data.get("signal", "WAIT"))
 
     lines: list[str] = []
-    lines.append(f"# Quant Herd Daily Report - {signal_data.get('date', '')}")
+    lines.append(f"# 抱团信号每日报告 - {signal_data.get('date', '')}")
     lines.append("")
-    lines.append("## Summary")
-    lines.append(f"- Run state: {run_state}")
-    lines.append(f"- Signal: {signal_data.get('signal', 'WAIT')}")
-    lines.append(f"- Holding: {', '.join(signal_data.get('holding', []) or []) or 'N/A'}")
-    lines.append(f"- Source: {signal_data.get('_source', '')}")
+    lines.append("## 摘要")
+    lines.append(f"- 运行状态: {run_state_cn} ({run_state})")
+    lines.append(f"- 信号: {_zh_signal(signal_raw)} ({signal_raw})")
+    lines.append(f"- 当前持仓: {', '.join(signal_data.get('holding', []) or []) or '无'}")
+    lines.append(f"- 数据源: {signal_data.get('_source', '')}")
     lines.append("")
 
-    lines.append("## Market Context")
+    lines.append("## 市场环境")
     lines.append(_build_md_table(
-        ["total_turnover_yi", "p99", "p99.5", "p99.8", "layer1_threshold_yi", "base"],
+        ["总成交额(亿)", "P99", "P99.5", "P99.8", "一层阈值(亿)", "分布基准"],
         [[
             mc.get("total_turnover_yi", 0.0),
             mc.get("p99_turnover_yi", 0.0),
@@ -875,13 +917,13 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     ))
     lines.append("")
 
-    lines.append("## Source Attempts")
+    lines.append("## 数据源尝试")
     rows = []
     for a in attempts:
         rows.append([
             a.get("source", ""),
-            a.get("ok", False),
-            a.get("quality_gate_passed", False),
+            _zh_bool(a.get("ok", False)),
+            _zh_bool(a.get("quality_gate_passed", False)),
             a.get("row_count", 0),
             a.get("total_turnover_yi", 0.0),
             (a.get("critical_missing") or {}).get("code_or_name_missing_rate", 1.0),
@@ -889,12 +931,12 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
             a.get("error", ""),
         ])
     lines.append(_build_md_table(
-        ["source", "ok", "gate", "rows", "turnover_yi", "missing_rate", "positive_cov", "error"],
+        ["数据源", "成功", "质量门", "行数", "成交额(亿)", "代码/名称缺失率", "正成交额覆盖率", "错误"],
         rows,
     ))
     lines.append("")
 
-    lines.append("## Top 20 Candidates")
+    lines.append("## Top 20 候选股")
     cand_rows = []
     for s in top20:
         cand_rows.append([
@@ -908,37 +950,37 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
             s.get("price_pattern", ""),
         ])
     lines.append(_build_md_table(
-        ["code", "name", "turnover_yi", "turnover_rate", "volume_ratio", "change_pct", "score", "pattern"],
+        ["代码", "名称", "成交额(亿)", "换手率", "量比", "涨跌幅", "分数", "价格形态"],
         cand_rows,
     ))
     lines.append("")
 
-    lines.append("## Selection Notes")
+    lines.append("## 选择说明")
     uni = dict(signal_data.get("uniqueness", {}))
-    lines.append(f"- Uniqueness status: {uni.get('status', '')}")
-    lines.append(f"- Top1: {uni.get('top1_name', '')}({uni.get('top1', '')}) amount={uni.get('top1_amount', 0.0)}")
-    lines.append(f"- Ratio: {uni.get('ratio', 'N/A')}")
+    lines.append(f"- 唯一性状态: {_zh_uniqueness(uni.get('status', ''))}")
+    lines.append(f"- 第一候选: {uni.get('top1_name', '')}({uni.get('top1', '')}) 成交额={uni.get('top1_amount', 0.0)}亿")
+    lines.append(f"- 集中度比例: {uni.get('ratio', 'N/A')}")
     lines.append("")
 
-    lines.append("## Memory Cautions")
+    lines.append("## 记忆风险提示")
     if cautions:
         lines.append(_build_md_table(
-            ["code", "name", "note"],
-            [[x.get("code", ""), x.get("name", ""), x.get("note", "")] for x in cautions],
+            ["代码", "名称", "提示"],
+            [[x.get("code", ""), x.get("name", ""), _zh_note(x.get("note", ""))] for x in cautions],
         ))
     else:
-        lines.append("- No memory cautions available.")
+        lines.append("- 暂无记忆风险提示。")
     lines.append("")
 
-    lines.append("## Operational Metadata")
-    lines.append(f"- schema_version: {signal_data.get('schema_version', SCHEMA_VERSION)}")
-    lines.append(f"- generated_at: {signal_data.get('generated_at', '')}")
-    lines.append(f"- signal_id: {signal_data.get('signal_id', '')}")
-    lines.append(f"- archive_path: {signal_data.get('archive_path', '')}")
-    lines.append(f"- report_path: {signal_data.get('report_path', '')}")
-    lines.append(f"- latest_json_path: {signal_data.get('latest_json_path', '')}")
-    lines.append(f"- latest_report_path: {signal_data.get('latest_report_path', '')}")
-    lines.append(f"- notify_ok: {(signal_data.get('notify_status') or {}).get('ok', False)}")
+    lines.append("## 运维元数据")
+    lines.append(f"- 数据结构版本: {signal_data.get('schema_version', SCHEMA_VERSION)}")
+    lines.append(f"- 生成时间: {signal_data.get('generated_at', '')}")
+    lines.append(f"- 信号ID: {signal_data.get('signal_id', '')}")
+    lines.append(f"- JSON归档路径: {signal_data.get('archive_path', '')}")
+    lines.append(f"- 报告归档路径: {signal_data.get('report_path', '')}")
+    lines.append(f"- latest JSON路径: {signal_data.get('latest_json_path', '')}")
+    lines.append(f"- latest 报告路径: {signal_data.get('latest_report_path', '')}")
+    lines.append(f"- Telegram发送状态: {_zh_notify_status(signal_data.get('notify_status'))}")
 
     return "\n".join(lines).strip() + "\n"
 

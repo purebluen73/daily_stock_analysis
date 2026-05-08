@@ -1,160 +1,210 @@
 {
-  "trade_date": "2026-05-06",
-  "generated_at": "2026-05-06 21:06:22",
-  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-05-06.json",
+  "trade_date": "2026-05-07",
+  "generated_at": "2026-05-07 21:04:58",
+  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-05-07.json",
   "meta_schema_version": "evening_review.v2.1",
   "operability_status": "actionable",
   "operability_summary": {
-    "tradable_count": 3,
+    "tradable_count": 4,
     "observe_only_count": 0,
     "rejected_count": 0
   },
   "pool": [
     {
-      "code": "002290",
-      "name": "禾盛新材",
+      "code": "600522",
+      "name": "中天科技",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-05-06",
+      "entry_date": "2026-05-07",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 0,
-      "phase": "A阶段启动",
+      "limit_up_count": 1,
+      "phase": "Phase C",
       "stop_loss": null,
-      "target": "次日看能否带出AI芯片首板到二板的接力扩散，并继续稳住海光信息、澜起科技这类容量核心上行节奏",
+      "target": "带动超导概念继续维持前排，次日能否形成2只以上前排接力是目标验证",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "AI芯片",
-        "AIPC"
+        "recent_limit_up",
+        "concept_top15"
       ],
-      "identity": "科技硬件发酵段情绪龙"
+      "identity": "超导容量情绪锚"
     },
     {
-      "code": "300368",
-      "name": "汇金股份",
+      "code": "688167",
+      "name": "炬光科技",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-05-06",
+      "entry_date": "2026-05-07",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 0,
-      "phase": "A阶段启动",
+      "limit_up_count": 1,
+      "phase": "Phase C",
       "stop_loss": null,
-      "target": "次日看信创能否从单日爆发转成板块持续，尤其要带动东方国信、铜牛信息一类继续向上扩散",
+      "target": "维持20CM方向辨识度，带动光学器件分支继续扩散到光纤、光模块材料端",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "信创",
-        "东数西算"
+        "recent_limit_up",
+        "concept_top15"
       ],
-      "identity": "信创扩散段情绪龙"
+      "identity": "光学器件20CM弹性龙"
     },
     {
-      "code": "600379",
-      "name": "宝光股份",
+      "code": "301171",
+      "name": "易点天下",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-05-06",
+      "entry_date": "2026-05-07",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 0,
-      "phase": "C阶段强势抱团",
+      "limit_up_count": 1,
+      "phase": "Phase C",
       "stop_loss": null,
-      "target": "次日看高位抱团能否继续给市场维持接力温度，并为低位首板二板提供溢价示范",
+      "target": "确认快手概念能否从单日弹性切到应用端补涨扩散",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "昨日打二板以上表现"
+        "recent_limit_up",
+        "concept_top15"
       ],
-      "identity": "高位接力情绪龙"
+      "identity": "传媒应用弹性龙"
+    },
+    {
+      "code": "002591",
+      "name": "恒大高新",
+      "pool_type": "concept_momentum",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-05-07",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Phase B-C",
+      "stop_loss": null,
+      "target": "确认3D打印能否从单票脉冲走成板块接力，至少需要容量票继续跟随",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "recent_limit_up",
+        "concept_top15"
+      ],
+      "identity": "3D打印连板观察锚"
     }
   ],
   "all_candidates": [
     {
-      "code": "002290",
-      "name": "禾盛新材",
+      "code": "600522",
+      "name": "中天科技",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-05-06",
+      "entry_date": "2026-05-07",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 0,
-      "phase": "A阶段启动",
+      "limit_up_count": 1,
+      "phase": "Phase C",
       "stop_loss": null,
-      "target": "次日看能否带出AI芯片首板到二板的接力扩散，并继续稳住海光信息、澜起科技这类容量核心上行节奏",
+      "target": "带动超导概念继续维持前排，次日能否形成2只以上前排接力是目标验证",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "AI芯片",
-        "AIPC"
+        "recent_limit_up",
+        "concept_top15"
       ],
-      "identity": "科技硬件发酵段情绪龙"
+      "identity": "超导容量情绪锚"
     },
     {
-      "code": "300368",
-      "name": "汇金股份",
+      "code": "688167",
+      "name": "炬光科技",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-05-06",
+      "entry_date": "2026-05-07",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 0,
-      "phase": "A阶段启动",
+      "limit_up_count": 1,
+      "phase": "Phase C",
       "stop_loss": null,
-      "target": "次日看信创能否从单日爆发转成板块持续，尤其要带动东方国信、铜牛信息一类继续向上扩散",
+      "target": "维持20CM方向辨识度，带动光学器件分支继续扩散到光纤、光模块材料端",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "信创",
-        "东数西算"
+        "recent_limit_up",
+        "concept_top15"
       ],
-      "identity": "信创扩散段情绪龙"
+      "identity": "光学器件20CM弹性龙"
     },
     {
-      "code": "600379",
-      "name": "宝光股份",
+      "code": "301171",
+      "name": "易点天下",
       "pool_type": "concept_momentum",
       "score": 0.98,
       "valid_for_pool": true,
       "reject_reason": null,
       "should_exit": false,
       "concept_status": "ENTER",
-      "entry_date": "2026-05-06",
+      "entry_date": "2026-05-07",
       "days_in_pool": 0,
       "has_signal_today": true,
-      "limit_up_count": 0,
-      "phase": "C阶段强势抱团",
+      "limit_up_count": 1,
+      "phase": "Phase C",
       "stop_loss": null,
-      "target": "次日看高位抱团能否继续给市场维持接力温度，并为低位首板二板提供溢价示范",
+      "target": "确认快手概念能否从单日弹性切到应用端补涨扩散",
       "valid_for_trading": true,
       "reject_reasons": [],
       "source_branches": [
-        "昨日打二板以上表现"
+        "recent_limit_up",
+        "concept_top15"
       ],
-      "identity": "高位接力情绪龙"
+      "identity": "传媒应用弹性龙"
+    },
+    {
+      "code": "002591",
+      "name": "恒大高新",
+      "pool_type": "concept_momentum",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-05-07",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Phase B-C",
+      "stop_loss": null,
+      "target": "确认3D打印能否从单票脉冲走成板块接力，至少需要容量票继续跟随",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "recent_limit_up",
+        "concept_top15"
+      ],
+      "identity": "3D打印连板观察锚"
     }
   ],
-  "allowlist_size": 3,
-  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 1}, 'recent_limit_up': {'executed': True, 'row_count': 3}}"
+  "allowlist_size": 4,
+  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 0}, 'recent_limit_up': {'executed': True, 'row_count': 160}}"
 }
