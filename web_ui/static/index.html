@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stock Analyzer Ops</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">***REMOVED*** · Tailnet-only</div>
+      <h1>股票分析驾驶舱</h1>
+    </div>
+    <div class="status-pill" id="freshness">加载中</div>
+  </header>
+
+  <main class="grid">
+    <section class="card wide" id="decision">
+      <div class="card-head"><h2>交易决策</h2><span id="decisionMeta">—</span></div>
+      <div id="decisionBody" class="stack"></div>
+    </section>
+
+    <section class="card" id="mq">
+      <div class="card-head"><h2>MQ 模拟盘</h2><span id="mqMeta">—</span></div>
+      <div id="mqBody" class="stack"></div>
+    </section>
+
+    <section class="card" id="herd">
+      <div class="card-head"><h2>抱团信号</h2><span id="herdMeta">—</span></div>
+      <div id="herdBody" class="stack"></div>
+    </section>
+
+    <section class="card wide" id="watchlist">
+      <div class="card-head"><h2>自选股编辑</h2><span id="watchlistMeta">codes-only</span></div>
+      <textarea id="watchlistInput" spellcheck="false" placeholder="每行一个 6 位股票代码"></textarea>
+      <div class="actions">
+        <button id="saveWatchlist">保存自选股</button>
+        <span id="watchlistResult"></span>
+      </div>
+    </section>
+
+    <section class="card" id="tasks">
+      <div class="card-head"><h2>任务操作台</h2><span>白名单</span></div>
+      <div class="task-buttons">
+        <button data-task="mq_sync">mq_sync</button>
+        <button data-task="quant_herd">quant_herd</button>
+        <button data-task="evening_review">evening_review</button>
+        <button data-task="review_boost">review_boost</button>
+        <button data-task="mq_data_push">mq_data_push</button>
+      </div>
+      <pre id="taskResult">未触发</pre>
+    </section>
+
+    <section class="card wide" id="reports">
+      <div class="card-head"><h2>报告中心</h2><span id="reportsMeta">—</span></div>
+      <div id="reportsBody" class="stack"></div>
+    </section>
+
+    <section class="card wide" id="intraday">
+      <div class="card-head"><h2>盘中模拟</h2><span id="intradayMeta">—</span></div>
+      <div class="table-wrap"><table id="intradayTable"></table></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
