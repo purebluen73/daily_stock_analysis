@@ -16,24 +16,24 @@
   </header>
 
   <main class="grid">
-    <section class="card wide" id="decision">
-      <div class="card-head"><h2>交易决策</h2><span id="decisionMeta">—</span></div>
-      <div id="decisionBody" class="stack"></div>
+    <section class="card wide" id="decision" data-detail="mq_rank">
+      <div class="card-head"><h2>交易决策</h2><span id="decisionMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="mq_rank">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
+      <div id="decisionBody" class="stack card-body"></div>
     </section>
 
-    <section class="card" id="mq">
-      <div class="card-head"><h2>MQ 模拟盘</h2><span id="mqMeta">—</span></div>
-      <div id="mqBody" class="stack"></div>
+    <section class="card" id="mq" data-detail="mq_portfolio">
+      <div class="card-head"><h2>MQ 模拟盘</h2><span id="mqMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="mq_portfolio">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
+      <div id="mqBody" class="stack card-body"></div>
     </section>
 
-    <section class="card" id="herd">
-      <div class="card-head"><h2>抱团信号</h2><span id="herdMeta">—</span></div>
-      <div id="herdBody" class="stack"></div>
+    <section class="card" id="herd" data-detail="quant_herd">
+      <div class="card-head"><h2>抱团信号</h2><span id="herdMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="quant_herd">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
+      <div id="herdBody" class="stack card-body"></div>
     </section>
 
     <section class="card wide" id="watchlist">
-      <div class="card-head"><h2>自选股编辑</h2><span id="watchlistMeta">codes-only</span></div>
-      <textarea id="watchlistInput" spellcheck="false" placeholder="每行一个 6 位股票代码"></textarea>
+      <div class="card-head"><h2>自选股编辑</h2><span id="watchlistMeta">codes-only</span><div class="card-tools"><button class="ghost" data-expand>展开</button></div></div>
+      <textarea id="watchlistInput" spellcheck="false" placeholder="每行一个 6 位股票代码，可跟股票名称"></textarea>
       <div class="actions">
         <button id="saveWatchlist">保存自选股</button>
         <span id="watchlistResult"></span>
@@ -41,7 +41,7 @@
     </section>
 
     <section class="card" id="tasks">
-      <div class="card-head"><h2>任务操作台</h2><span>白名单</span></div>
+      <div class="card-head"><h2>任务操作台</h2><span>白名单</span><div class="card-tools"><button class="ghost" data-expand>展开</button></div></div>
       <div class="task-buttons">
         <button data-task="mq_sync">mq_sync</button>
         <button data-task="quant_herd">quant_herd</button>
@@ -52,14 +52,32 @@
       <pre id="taskResult">未触发</pre>
     </section>
 
-    <section class="card wide" id="reports">
-      <div class="card-head"><h2>报告中心</h2><span id="reportsMeta">—</span></div>
-      <div id="reportsBody" class="stack"></div>
+    <section class="card wide" id="reports" data-detail="report_context">
+      <div class="card-head"><h2>报告中心</h2><span id="reportsMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="report_context">Report Context</button><button class="ghost" data-detail-button="evening_review">Evening Raw</button><button class="ghost" data-expand>展开</button></div></div>
+      <div id="reportsBody" class="stack card-body"></div>
     </section>
 
-    <section class="card wide" id="intraday">
-      <div class="card-head"><h2>盘中模拟</h2><span id="intradayMeta">—</span></div>
-      <div class="table-wrap"><table id="intradayTable"></table></div>
+    <section class="card wide" id="intraday" data-detail="intraday">
+      <div class="card-head"><h2>盘中模拟</h2><span id="intradayMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="intraday">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
+      <div class="table-wrap card-body"><table id="intradayTable"></table></div>
+    </section>
+
+    <section class="card wide detail-card" id="details">
+      <div class="card-head"><h2>完整记录查看器</h2><span id="detailMeta">点击任一模块的完整记录</span><div class="card-tools"><button class="ghost" id="clearDetail">清空</button><button class="ghost" data-expand>展开</button></div></div>
+      <pre id="detailViewer" class="viewer">未加载</pre>
+    </section>
+
+    <section class="card wide detail-card" id="logs">
+      <div class="card-head"><h2>日志中心</h2><span id="logMeta">audit / task runs / service</span><div class="card-tools"><button class="ghost" id="refreshLogs">刷新列表</button><button class="ghost" data-expand>展开</button></div></div>
+      <div class="log-controls">
+        <select id="logSource"><option value="audit">audit.log</option><option value="task_run">task run</option><option value="service">stock-web-ui.service</option></select>
+        <select id="taskLogSelect" disabled><option value="">无 task log</option></select>
+        <label>行数 <input id="logLines" type="number" min="1" max="1000" value="300"></label>
+        <button id="loadLog">加载日志</button>
+        <button id="toggleWrap" class="ghost">切换换行</button>
+        <button id="copyLog" class="ghost">复制可见日志</button>
+      </div>
+      <pre id="logViewer" class="viewer">未加载</pre>
     </section>
   </main>
 

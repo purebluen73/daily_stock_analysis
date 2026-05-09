@@ -1,6 +1,9 @@
 import os
 import pathlib
-HEARTBEAT_FILE = pathlib.Path(__file__).parent / ".heartbeat"
+BASE_DIR = pathlib.Path(__file__).parent
+HEARTBEAT_FILE = BASE_DIR / ".heartbeat"
+OFFSET_FILE = BASE_DIR / "bot_offset.json"
+OFFSET_TMP_FILE = BASE_DIR / "bot_offset.json.tmp"
 def update_heartbeat(): HEARTBEAT_FILE.touch()
 import time
 import datetime
@@ -73,11 +76,15 @@ is_running = False
 last_run_time = None
 last_run_count = 0
 MAX_JOB_QUEUE_SIZE = 5
+HEARTBEAT_INTERVAL_SEC = 15
 cancel_event = threading.Event()
 state_lock = threading.Lock()
 job_queue = Queue(maxsize=MAX_JOB_QUEUE_SIZE)
 active_job = None
 worker_thread = None
+heartbeat_thread = None
+last_poll_success_time = None
+last_update_processed_time = None
 
 
 class TaskCancelledException(Exception):
@@ -225,8 +232,48 @@ def load_stocks():
 def save_stocks(data):
     with open("target_stocks.json", "w") as f: json.dump(data, f)
 
+
+def save_offset(offset: int) -> None:
+    with OFFSET_TMP_FILE.open("w") as f:
+        f.write(str(int(offset)))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(OFFSET_TMP_FILE, OFFSET_FILE)
+    dir_fd = os.open(str(BASE_DIR), os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
 def _worker_alive() -> bool:
     return worker_thread is not None and worker_thread.is_alive()
+
+
+def _heartbeat_alive() -> bool:
+    return heartbeat_thread is not None and heartbeat_thread.is_alive()
+
+
+def _heartbeat_loop():
+    while True:
+        try:
+            update_heartbeat()
+        except Exception as e:
+            print(f"[heartbeat] update failed: {e}", flush=True)
+        time.sleep(HEARTBEAT_INTERVAL_SEC)
+
+
+def start_heartbeat():
+    global heartbeat_thread
+    if _heartbeat_alive():
+        return True
+    heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True, name="tg-heartbeat")
+    heartbeat_thread.start()
+    time.sleep(0.2)
+    if not heartbeat_thread.is_alive():
+        print("❌ 心跳线程启动失败", flush=True)
+        return False
+    print("✅ 心跳线程已启动", flush=True)
+    return True
 
 
 def _queue_depth() -> int:
@@ -434,7 +481,7 @@ def get_daily_sentiment():
     except: pass
     return "无"
 
-def cmd_analyze(chat_id, code):
+def _analyze_impl(chat_id, code):
     """[Ver 7.2] 完整版个股分析 - 与批量报告质量一致"""
     if not code or len(code) != 6 or not code.isdigit():
         return send_message("❌ 请提供有效的6位股票代码\n用法: `/analyze 600519`", chat_id)
@@ -546,13 +593,24 @@ def cmd_analyze(chat_id, code):
         send_message(f"❌ 分析失败[{cat}]: {e}", chat_id)
 
 
-def cmd_market(chat_id):
+def cmd_analyze(chat_id, code):
+    if not code or len(code) != 6 or not code.isdigit():
+        return send_message("❌ 请提供有效的6位股票代码\n用法: `/analyze 600519`", chat_id)
+    return _enqueue_job(chat_id, "analyze", {"code": code, "total": 1})
+
+
+def _market_impl(chat_id):
     send_message("📊 正在获取市场数据...", chat_id)
     try:
         market = get_market_summary()
         send_message(market, chat_id)
     except Exception as e:
         send_message(f"❌ 获取失败: {e}", chat_id)
+
+
+def cmd_market(chat_id):
+    return _enqueue_job(chat_id, "market", {"total": 1})
+
 
 def _run_analysis_impl(chat_id):
     global last_run_time, last_run_count
@@ -636,6 +694,12 @@ def _run_job(job):
         return
     if job_type == "watchlist":
         _watchlist_analysis_impl(chat_id)
+        return
+    if job_type == "analyze":
+        _analyze_impl(chat_id, str(payload.get("code", "")))
+        return
+    if job_type == "market":
+        _market_impl(chat_id)
         return
     if job_type == "add_batch":
         _add_codes_impl(chat_id, payload.get("codes", []), allow_cancel=True)
@@ -758,8 +822,7 @@ def cmd_restart(chat_id):
     # [Ver 6.9 Fix] Force save offset BEFORE exit to prevent restart loop
     global current_offset
     if current_offset > 0:
-        with open("bot_offset.json", "w") as f:
-            f.write(str(current_offset))
+        save_offset(current_offset)
         print(f"[Restart] Saved offset: {current_offset}")
     time.sleep(1)
     sys.exit(0)
@@ -835,6 +898,8 @@ def cmd_status(chat_id):
     queue_len = _queue_depth()
     worker_ok = _worker_alive()
     cancel_flag = cancel_event.is_set()
+    poll_text = last_poll_success_time.isoformat(sep=" ", timespec="seconds") if last_poll_success_time else "N/A"
+    update_text = last_update_processed_time.isoformat(sep=" ", timespec="seconds") if last_update_processed_time else "N/A"
 
     job_text = "(idle)"
     if active:
@@ -858,6 +923,8 @@ def cmd_status(chat_id):
 - active_job: {job_text}
 - queue_length: {queue_len}
 - cancel_requested: {cancel_flag}
+- last_poll_success: {poll_text}
+- last_update_processed: {update_text}
 
 📌 *最近成功任务*
 - run: {last.get('bot.run', 'N/A')}
@@ -1130,11 +1197,12 @@ def handle_message(update):
 
 # === 消息轮询 ===
 def poll():
+    global current_offset, last_poll_success_time, last_update_processed_time
     offset = 0
     # [Fix] Load offset from file to prevent restart loop
-    if os.path.exists("bot_offset.json"):
+    if OFFSET_FILE.exists():
         try:
-            with open("bot_offset.json") as f:
+            with OFFSET_FILE.open() as f:
                 offset = int(f.read().strip())
         except:
             pass
@@ -1173,23 +1241,25 @@ def poll():
             resp = result.response_json if isinstance(result.response_json, dict) else {}
             if resp.get("ok"):
                 consecutive_errors = 0
+                last_poll_success_time = datetime.datetime.now()
                 updates = resp.get("result", [])
                 if updates:
                     for u in updates:
-                        # [Ver 6.9 Fix] Update offset BEFORE processing so cmd_restart can save it
                         offset = u["update_id"] + 1
-                        global current_offset
                         current_offset = offset
+                        try:
+                            save_offset(offset)
+                        except Exception as e:
+                            print(f"[offset] save failed, exiting before handling update: {e}", flush=True)
+                            sys.exit(1)
 
-                        # Process message (may call sys.exit in cmd_restart)
                         handle_message(u)
+                        last_update_processed_time = datetime.datetime.now()
 
-                    # [Fix] Save offset immediately to persist state across restarts
                     try:
-                        with open("bot_offset.json", "w") as f:
-                            f.write(str(offset))
-                    except:
-                        pass
+                        save_offset(offset)
+                    except Exception as e:
+                        print(f"[offset] final save failed: {e}", flush=True)
             else:
                 consecutive_errors += 1
                 sleep_s = min(60, 2 ** min(consecutive_errors, 5))
@@ -1213,6 +1283,9 @@ if __name__ == "__main__":
         print("❌ 请在 config.toml/.env 中配置 TG_BOT_TOKEN")
     else:
         register_commands()  # 启动时注册菜单
+        if not start_heartbeat():
+            print("❌ heartbeat 初始化失败，拒绝启动 polling")
+            sys.exit(1)
         if not start_worker():
             print("❌ worker 初始化失败，拒绝启动 polling")
             sys.exit(1)
