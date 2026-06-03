@@ -1,0 +1,15 @@
+[Unit]
+Description=Stock Analyzer Web UI
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/daily_stock_analysis
+EnvironmentFile=/etc/stock-web-ui.env
+ExecStart=/opt/daily_stock_analysis/venv/bin/python3 -m uvicorn web_ui.app:app --host ***REMOVED*** --port 18081
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

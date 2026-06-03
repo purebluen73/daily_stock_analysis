@@ -1,0 +1,13 @@
+# Stock analysis project crontab entries
+# Source: root crontab on 2026-06-04_02:13:55_+0800
+# This file intentionally includes only /opt/daily_stock_analysis jobs.
+30 23 * * * /opt/daily_stock_analysis/ops/task_runner.sh daily_fusion >> /opt/daily_stock_analysis/cron.log 2>&1
+25 9 * * 1-5 /opt/daily_stock_analysis/ops/task_runner.sh evolution_daemon >> /opt/daily_stock_analysis/evolution.log 2>&1
+00 23 * * * /opt/daily_stock_analysis/ops/task_runner.sh self_reflection
+00 21 * * 1-5 /opt/daily_stock_analysis/ops/task_runner.sh evening_review
+00 19 * * 1-5 /opt/daily_stock_analysis/ops/task_runner.sh review_boost
+10 15 * * 1-5 /opt/daily_stock_analysis/ops/task_runner.sh mq_sync
+50 14 * * 1-5 /opt/daily_stock_analysis/ops/task_runner.sh quant_herd --snapshot-type preview
+30 15 * * 1-5 /opt/daily_stock_analysis/ops/task_runner.sh quant_herd --snapshot-type final
+00 16 * * 1-5 /opt/daily_stock_analysis/ops/task_runner.sh mq_data_push --source auto-1600
+0 4 * * * /opt/daily_stock_analysis/ops/daily_health_check.sh
