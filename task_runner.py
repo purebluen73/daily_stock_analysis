@@ -56,6 +56,31 @@ TASK_REGISTRY: dict[str, dict] = {
             },
         ],
     },
+    "daily_fusion_manual": {
+        "requires_trading_day": False,
+        "allow_force": False,
+        "script": "main_fusion.py",
+        "default_args": [],
+        "pre_steps": [
+            {
+                "script": "auto_feed.py",
+                "args": [],
+                "fail_fatal": True,
+            },
+        ],
+    },
+    "watchlist_fusion_manual": {
+        "requires_trading_day": False,
+        "allow_force": False,
+        "script": "main_fusion.py",
+        "default_args": ["--mode", "watchlist"],
+    },
+    "single_stock_analysis_manual": {
+        "requires_trading_day": False,
+        "allow_force": False,
+        "script": "single_stock_analysis.py",
+        "default_args": [],
+    },
     "evolution_daemon": {
         "requires_trading_day": True,
         "allow_force": False,

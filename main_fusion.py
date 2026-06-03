@@ -1,3 +1,5 @@
+import argparse
+import logging
 import pathlib
 import json
 import os
@@ -434,7 +436,10 @@ def run(file_path="email_stocks.json", report_type="email"):
 
     with open(report_name, "w", encoding="utf-8") as f:
         f.write(report)
+    report_path = pathlib.Path(report_name).resolve()
     print(f"📄 报告已保存: {report_name}")
+    print(f"TASK_RESULT_REPORT={report_path}", flush=True)
+    print(f"TASK_RESULT_ELAPSED={duration:.0f}", flush=True)
 
     quality_passed = not any(has_quality_issue(r) for r in results)
     try:
@@ -469,5 +474,16 @@ def run_watchlist():
     return run("target_stocks.json", report_type="watchlist")
 
 
+def main():
+    parser = argparse.ArgumentParser(description="Daily stock analysis report runner.")
+    parser.add_argument("--mode", choices=("email", "watchlist"), default="email")
+    args, unknown = parser.parse_known_args()
+    if unknown:
+        logging.getLogger(__name__).debug("Ignored %d unknown arg(s).", len(unknown))
+    if args.mode == "watchlist":
+        return run_watchlist()
+    return run()
+
+
 if __name__ == "__main__":
-    run()
+    main()

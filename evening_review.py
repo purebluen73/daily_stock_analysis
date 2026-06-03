@@ -1661,52 +1661,40 @@ def validate_prompt_quality(user_prompt: str) -> None:
         raise RuntimeError(f"prompt quality gate failed: placeholder tokens found {hits}")
 
 
-def _refresh_gem_anchor_weights(logger: logging.Logger) -> dict[str, float]:
+def _refresh_gem_anchor_weights(logger: logging.Logger) -> dict[str, Any]:
     """
-    月更创业板成分权重缓存。
-    返回 {norm_code: weight_pct}，失败返回 {}。
-    同时缓存 names 映射供展示用。
-    """
-    today = dt.date.today().isoformat()
-    if GEM_ANCHOR_WEIGHTS_PATH.exists():
-        try:
-            cached = json.loads(GEM_ANCHOR_WEIGHTS_PATH.read_text(encoding="utf-8"))
-            last_update = cached.get("updated_date", "")
-            if last_update:
-                delta = (dt.date.fromisoformat(today) - dt.date.fromisoformat(last_update)).days
-                if delta < GEM_ANCHOR_REFRESH_DAYS:
-                    return cached.get("weights", {})
-        except Exception:
-            pass
+    Load validated GEM anchor weight payload through the shared provider.
 
-    try:
-        df = ak.index_stock_cons_weight_csindex(symbol="399006")
-        code_col = next((c for c in df.columns if "代码" in c or "code" in c.lower()), df.columns[0])
-        wt_col = next((c for c in df.columns if "权重" in c or "weight" in c.lower()), df.columns[-1])
-        name_col = next((c for c in df.columns if "名称" in c or ("name" in c.lower() and c != code_col)), None)
-        df = df.nlargest(GEM_ANCHOR_TOP_N, wt_col)
-        weights: dict[str, float] = {}
-        names: dict[str, str] = {}
-        for _, row in df.iterrows():
-            code = norm_code(row.get(code_col))
-            if not code:
-                continue
-            try:
-                wt = float(row[wt_col])
-            except (ValueError, TypeError):
-                continue
-            weights[code] = wt
-            if name_col:
-                names[code] = str(row[name_col])
-        payload = {"updated_date": today, "weights": weights, "names": names}
-        tmp = GEM_ANCHOR_WEIGHTS_PATH.with_suffix(".tmp.json")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.rename(GEM_ANCHOR_WEIGHTS_PATH)
-        logger.info("gem_anchor_weights refreshed: %d stocks", len(weights))
-        return weights
-    except Exception as exc:
-        logger.warning("gem_anchor_weights fetch failed: %s", exc)
-        return {}
+    Fail closed when no authoritative live source and no valid cache exists.
+    Empty weights are never treated as a normal fallback here.
+    """
+    result = get_provider().get_gem_anchor_weights(
+        index_code="399006",
+        cache_path=GEM_ANCHOR_WEIGHTS_PATH,
+        ttl_days=GEM_ANCHOR_REFRESH_DAYS,
+        top_n=GEM_ANCHOR_TOP_N,
+        logger=logger,
+    )
+    if not result.ok:
+        raise RuntimeError(
+            f"gem_anchor_weights unavailable: {result.error_code} {result.error_message}"
+        )
+
+    payload = result.data or {}
+    weights = payload.get("weights") or {}
+    if not isinstance(weights, dict) or not weights:
+        raise RuntimeError("gem_anchor_weights unavailable: provider returned no weights")
+
+    proof = payload.get("source_proof") or {}
+    logger.info(
+        "gem_anchor_weights loaded: source=%s stale=%s sample_date=%s weights=%d full_rows=%s",
+        proof.get("selected_source") or result.provider,
+        result.stale,
+        proof.get("sample_date") or result.as_of,
+        len(weights),
+        proof.get("row_count"),
+    )
+    return payload
 
 
 def _gem_sanitize(s: str, maxlen: int = 20) -> str:
@@ -1726,11 +1714,12 @@ def _identify_gem_anchors(
     gem_index_change_pct: float|None, already converted via to_float().
     解释度基于所有匹配权重股总贡献，top3仅用于展示。
     """
-    weights = _refresh_gem_anchor_weights(logger)
-    if not weights:
-        return ""
+    payload = _refresh_gem_anchor_weights(logger)
+    weights = payload.get("weights") or {}
+    name_map = payload.get("names") or {}
 
     if not spot_lookup:
+        logger.info("gem_anchor_weights available but spot lookup is empty")
         return ""
 
     stock_map: dict[str, float] = {}
@@ -1751,6 +1740,7 @@ def _identify_gem_anchors(
             contributions.append((code, stock_map[code], contrib))
 
     if not contributions:
+        logger.info("gem_anchor_weights available but no GEM anchors matched spot snapshot")
         return ""
 
     total_all_matched = sum(ct for _, _, ct in contributions)
@@ -1760,13 +1750,12 @@ def _identify_gem_anchors(
     lift = [(c, p, ct) for c, p, ct in contributions[::-1] if ct > GEM_ANCHOR_EXPLAIN_THRESHOLD][:3]
 
     if not drag and not lift:
+        logger.info(
+            "gem_anchor_weights available but no significant contribution threshold=%.2f matched=%d",
+            GEM_ANCHOR_EXPLAIN_THRESHOLD,
+            len(contributions),
+        )
         return ""
-
-    try:
-        cached = json.loads(GEM_ANCHOR_WEIGHTS_PATH.read_text(encoding="utf-8"))
-        name_map = cached.get("names", {})
-    except Exception:
-        name_map = {}
 
     def fmt(code: str, pct: float, ct: float) -> str:
         raw_name = name_map.get(code, code)

@@ -72,15 +72,55 @@ def with_retry(func, max_retries=5, base_delay=1):
                 raise e
 
 
+def _is_missing_stock_name(symbol, name):
+    text = str(name or "").strip()
+    code = str(symbol or "").strip()
+    return (
+        not text
+        or text.upper() in {"N/A", "NA", "NONE"}
+        or text == code
+        or (text.isdigit() and len(text) == 6)
+    )
+
+
+def _get_stock_name_from_sina(symbol):
+    code = str(symbol).strip()
+    prefix = "sh" if code.startswith("6") else ("bj" if code.startswith(("4", "8")) else "sz")
+    resp = requests.get(
+        f"https://hq.sinajs.cn/list={prefix}{code}",
+        headers={
+            "User-Agent": get_random_ua(),
+            "Referer": "https://finance.sina.com.cn/",
+        },
+        timeout=(3, 8),
+    )
+    resp.raise_for_status()
+    resp.encoding = "gb18030"
+    _, sep, tail = resp.text.partition('="')
+    if not sep:
+        return ""
+    payload = tail.split('";', 1)[0]
+    return payload.split(",", 1)[0].strip()
+
+
+def _get_stock_name_from_individual_info(symbol):
+    df = with_retry(lambda: ak.stock_individual_info_em(symbol=symbol))
+    row = df[df["item"] == "股票简称"]
+    if not row.empty:
+        return row.iloc[0]["value"]
+    return ""
+
+
 @lru_cache(maxsize=128)
 def _get_stock_name_cache(symbol, time_bucket):
-    try:
-        df = with_retry(lambda: ak.stock_individual_info_em(symbol=symbol))
-        row = df[df["item"] == "股票简称"]
-        if not row.empty:
-            return row.iloc[0]["value"]
-    except Exception:
-        pass
+    symbol = str(symbol).strip()
+    for lookup in (_get_stock_name_from_sina, _get_stock_name_from_individual_info):
+        try:
+            name = lookup(symbol)
+            if not _is_missing_stock_name(symbol, name):
+                return str(name).strip()
+        except Exception:
+            pass
     return symbol
 
 

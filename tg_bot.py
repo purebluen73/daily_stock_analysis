@@ -11,6 +11,7 @@ import json
 import threading
 import sys # Added for restart
 import subprocess  # [V8.0] for force_review
+import tempfile
 from queue import Empty, Full, Queue
 from data_fetcher import get_500day_csv, get_stock_name, get_stock_news, get_market_summary
 from stock_analyzer import StockTrendAnalyzer
@@ -69,6 +70,11 @@ REFLECTION_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REFLECTION_MAX_RUNTI
 EVENING_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("EVENING_MAX_RUNTIME_SEC", "5400"), 5400) + 60
 REVIEW_BOOST_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REVIEW_BOOST_MAX_RUNTIME_SEC", "3600"), 3600) + 60
 MQ_DATA_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("MQ_DATA_PUSH_TIMEOUT_SEC", "1200"), 1200) + 60
+ALLOWED_TG_RUNNER_TASKS = frozenset({
+    "daily_fusion_manual",
+    "watchlist_fusion_manual",
+    "single_stock_analysis_manual",
+})
 
 start_time = datetime.datetime.now()
 current_offset = 0  # [Ver 6.9 Fix] Global offset for cmd_restart
@@ -131,6 +137,104 @@ def send_message(text, chat_id):
         print(f"发送消息失败: {e}")
 
 
+def _extract_task_result(output: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for line in output.splitlines():
+        if line.startswith("TASK_RESULT_") or line.startswith("TASK_ERROR="):
+            key, _, value = line.partition("=")
+            if key:
+                result[key] = value.strip()
+    return result
+
+
+def _validate_task_report_path(raw_path: str):
+    if not raw_path:
+        return None, None
+    try:
+        raw = pathlib.Path(raw_path)
+        candidate_raw = raw if raw.is_absolute() else BASE_DIR / raw
+        base = BASE_DIR.resolve(strict=True)
+        candidate = candidate_raw.resolve(strict=True)
+    except OSError:
+        return None, None
+
+    if candidate == base or base not in candidate.parents:
+        return None, None
+    try:
+        if candidate_raw.exists() and candidate_raw.is_symlink():
+            return None, None
+        if candidate.suffix != ".md":
+            return None, None
+        st = candidate.stat()
+        if not candidate.is_file() or st.st_size <= 0:
+            return None, None
+    except OSError:
+        return None, None
+    return candidate, st
+
+
+def _format_task_error(task_name: str, returncode: int, markers=None) -> str:
+    markers = markers if isinstance(markers, dict) else {}
+    task_error = str(markers.get("TASK_ERROR", "") or "")
+    safe_error = task_error.split(":", 1)[0].strip()[:80]
+    detail = f"\n错误类型: `{safe_error}`" if safe_error else ""
+    return (
+        "❌ *任务执行失败*\n"
+        f"任务: `{task_name}`\n"
+        f"退出码: `{returncode}`"
+        f"{detail}\n"
+        "请查看服务器 `task_runner.log`。"
+    )
+
+
+def _run_registered_task(task_name: str, extra_args=None):
+    if task_name not in ALLOWED_TG_RUNNER_TASKS:
+        print(f"TG runner rejected task={task_name}", flush=True)
+        return {"ok": False, "returncode": 1, "markers": {"TASK_ERROR": "TASK_NOT_ALLOWED"}}
+
+    cmd = ["/usr/bin/env", "bash", str(BASE_DIR / "ops/task_runner.sh"), task_name]
+    if extra_args:
+        cmd.extend(str(x) for x in extra_args)
+
+    with tempfile.NamedTemporaryFile(
+        mode="w+", encoding="utf-8", errors="replace", prefix="tg-task-", suffix=".log"
+    ) as output_file:
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=str(BASE_DIR),
+                stdout=output_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            rc = int(result.returncode)
+        except OSError as e:
+            print(f"TG runner launch failed task={task_name} err={e}", flush=True)
+            return {"ok": False, "returncode": 1, "markers": {"TASK_ERROR": "TASK_LAUNCH_FAILED"}}
+
+        output_file.flush()
+        output_file.seek(0)
+        output_text = output_file.read()
+
+    markers = _extract_task_result(output_text)
+    if rc != 0:
+        print(f"TG runner failed task={task_name} rc={rc}", flush=True)
+        return {"ok": False, "returncode": rc, "markers": markers}
+
+    report_path, report_stat = _validate_task_report_path(markers.get("TASK_RESULT_REPORT", ""))
+    if report_path is None or report_stat is None:
+        print(f"TG runner missing or invalid report marker task={task_name}", flush=True)
+        return {"ok": False, "returncode": 1, "markers": {**markers, "TASK_ERROR": "INVALID_TASK_REPORT"}}
+
+    return {
+        "ok": True,
+        "returncode": 0,
+        "markers": markers,
+        "report_path": report_path,
+        "report_stat": report_stat,
+    }
+
+
 def send_message_plain(text, chat_id):
     """Send plain text message without Markdown parse mode."""
     try:
@@ -153,10 +257,18 @@ def send_message_plain(text, chat_id):
 
 
 
-def send_document(file_path, chat_id, caption=None):
+def send_document(file_path, chat_id, caption=None, expected_stat=None):
     try:
-        if not os.path.exists(file_path):
+        path = pathlib.Path(file_path)
+        if not path.exists():
             raise FileNotFoundError(file_path)
+        if expected_stat is not None:
+            current_stat = path.stat()
+            expected_ino = getattr(expected_stat, "st_ino", None)
+            if expected_ino is not None and current_stat.st_ino != expected_ino:
+                raise RuntimeError("report file changed before upload")
+            if current_stat.st_size != expected_stat.st_size:
+                raise RuntimeError("report file changed before upload")
 
         data = {"chat_id": str(chat_id)}
         if caption:
@@ -166,7 +278,7 @@ def send_document(file_path, chat_id, caption=None):
             f"{API_BASE}/sendDocument",
             data=data,
             file_field="document",
-            file_path=file_path,
+            file_path=str(path),
             timeout=(10, 60),
             max_retries=2,
             backoff_base_sec=0.6,
@@ -482,115 +594,40 @@ def get_daily_sentiment():
     return "无"
 
 def _analyze_impl(chat_id, code):
-    """[Ver 7.2] 完整版个股分析 - 与批量报告质量一致"""
+    """Run single-stock analysis through the unified task runner."""
     if not code or len(code) != 6 or not code.isdigit():
         return send_message("❌ 请提供有效的6位股票代码\n用法: `/analyze 600519`", chat_id)
-    
+
     t0 = time.time()
     inc("bot.analyze.total")
-    task_notice(chat_id, "已接收", f"analyze:{code}", eta="~30-90s")
+    task_notice(chat_id, "已接收", f"analyze:{code}", eta="~30-90s", detail="通过统一 runner 执行单股分析")
     send_message(f"🔍 正在分析 `{code}`，请稍候...", chat_id)
-    try:
-        df, csv, name = get_500day_csv(code)
-        if df is None:
-            return send_message(f"❌ 无法获取 `{code}` 的数据，可能已退市", chat_id)
-        news = get_stock_news(code)
-        
-        # [Ver 6.3] 注入情报共享
-        sentiment = get_daily_sentiment()
-        
-        # [Ver 7.2] 获取市场概览 (大盘 + 四大风口) - 注入邮件概念兜底
-        try:
-            _concepts = []
-            try:
-                with open("email_stocks.json") as _ef:
-                    _edata = __import__("json").load(_ef)
-                    _concepts = _edata.get("mail_concepts", [])
-            except: pass
-            market_summary = get_market_summary(fallback_concepts=_concepts)
-        except:
-            market_summary = "### 📊 市场数据获取中..."
-        
-        quant = StockTrendAnalyzer().analyze(df, code)
-        q = quant.to_dict()
-        wyckoff = FusionStrategy().analyze(code, name, q, csv, news, _concepts, sentiment)
-        wyckoff = apply_risk_policy(wyckoff, q, config)
-        
-        dec = wyckoff.get("final_decision", "N/A")
-        scenarios = wyckoff.get("scenarios", {})
-        icon = "🟢" if "BUY" in dec else ("🔥" if "HOLD" in dec else ("⚫" if "SELL" in dec else "⚪"))
-        
-        # [Ver 7.2] 完整报告结构 - 与批量报告一致
-        ma5_val = q.get("ma5", q["current_price"]) or q["current_price"]
-        bias = (q["current_price"] - ma5_val) / ma5_val * 100 if ma5_val else 0
-        supp = q.get("support", ["N/A"])[0] if q.get("support") else "N/A"
-        resi = q.get("resistance", ["N/A"])[0] if q.get("resistance") else "N/A"
-        
-        demon_tag = "👹 **妖股认证 (6天4板)**" if q.get("is_demon") else ""
-        report_content = f"""# 📅 {name} ({code}) 威科夫深度分析报告
-日期: {datetime.date.today()}
+    _update_active_job(total=1, progress=0, detail=f"执行 single_stock_analysis_manual {code}")
+    _check_cancel()
 
-{market_summary}
-
-### ⚔️ 今日作战方针
-> **{sentiment}**
-
-### 📖 威科夫阶段速查表
-* **Phase A**: 停止行为 (PS, SC, AR)
-* **Phase B**: 因果构建 (震荡吸筹)
-* **Phase C**: 测试确认 (Spring/LPS)
-* **Phase D**: 趋势形成 (SOS/JAC)
-* **Phase E**: 主升/主跌 (Markup)
-
----
-
-## {icon} {name} ({code}) {get_concept_tag(code)} {demon_tag}
-
-**🎯 交易风格**: **{wyckoff.get("trade_style", "N/A")}**
-**💡 决策**: `{dec}` (置信度: {wyckoff.get("confidence", 0)}% | 乖离: {bias:.2f}%)
-
-**1. 🔮 未来3日实战剧本 (Wargaming)**
-| 剧本类型 | 推演内容 |
-|---|---|
-| **🎯 主剧本** | {scenarios.get("primary", scenarios.get("open", "N/A"))} |
-| **🔄 副剧本** | {scenarios.get("secondary", scenarios.get("intraday", "N/A"))} |
-| **⚠️ 熔断线** | {scenarios.get("circuit_breaker", scenarios.get("close", "N/A"))} |
-
-**2. 🕵️ 深度逻辑 (Logic)**
-* **🛑 熔断价**: {wyckoff.get("stop_loss_price", "N/A")}
-* **📝 核心逻辑**: {wyckoff.get("reason", "N/A")}
-* **🏦 主力意图**: {wyckoff.get("main_force_analysis", "N/A")}
-* **📈 量价结构**: {wyckoff.get("vpa_analysis", "N/A")}
-* **🧱 支撑压力**: {wyckoff.get("support_resistance_analysis", "N/A")}
-
-**3. 📊 硬核数据 (Data)**
-* **阶段**: `{wyckoff.get("wyckoff_phase", "N/A")}`
-* **形态**: 连板数 {q.get("limit_up_count_6d", 0)} | 缩量急跌: {"YES" if q.get("is_shrink_drop") else "NO"}
-* **趋势**: {q.get("trend_status", "N/A")} | 量比 {q.get("volume_ratio", 1.0):.2f}
-* **点位**: 🟢支撑 {supp} | 🔴压力 {resi}
-
-**4. 📰 情报回溯 (Intel)**
-> {news.replace(chr(10), " ")[:200] if news else "无实时新闻"}...
-
----
-"""
-        file_path = f"{code}.md"
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(report_content)
-        
-        elapsed = int(time.time() - t0)
-        observe_ms("bot.analyze.ms", elapsed * 1000)
-        mark_success("bot.analyze")
-        send_message(f"✅ *分析完成*: {name} (`{code}`)\n⏱️ 耗时: {elapsed}s\n📄 详见下方报告文件", chat_id)
-        
-        try:
-            send_document(file_path, chat_id, caption=f"📄 {name} ({code}) 深度分析报告")
-        except Exception as e:
-            print(f"发送分析文档失败: {e}")
-    except Exception as e:
+    result = _run_registered_task("single_stock_analysis_manual", [code])
+    _check_cancel()
+    if not result.get("ok"):
         inc("bot.analyze.fail")
-        cat = classify_error(e)
-        send_message(f"❌ 分析失败[{cat}]: {e}", chat_id)
+        return send_message(
+            _format_task_error("single_stock_analysis_manual", int(result.get("returncode", 1) or 1), result.get("markers")),
+            chat_id,
+        )
+
+    markers = result.get("markers", {}) if isinstance(result.get("markers"), dict) else {}
+    name = markers.get("TASK_RESULT_NAME") or code
+    report_path = result.get("report_path")
+    report_stat = result.get("report_stat")
+    elapsed = int(time.time() - t0)
+    _update_active_job(progress=1, detail="单股报告已生成")
+    observe_ms("bot.analyze.ms", elapsed * 1000)
+    mark_success("bot.analyze")
+    send_message(f"✅ *分析完成*: {name} (`{code}`)\n⏱️ 耗时: {elapsed}s\n📄 详见下方报告文件", chat_id)
+
+    try:
+        send_document(report_path, chat_id, caption=f"📄 {name} ({code}) 深度分析报告", expected_stat=report_stat)
+    except Exception as e:
+        print(f"发送分析文档失败: {e}", flush=True)
 
 
 def cmd_analyze(chat_id, code):
@@ -617,15 +654,18 @@ def _run_analysis_impl(chat_id):
     inc("bot.run.total")
     run_t0 = time.time()
     _check_cancel()
-    task_notice(chat_id, "已接收", "run", eta="~2-6min", detail="即将扫描邮件情报")
-    send_message("📧 *邮件分析模式*\n\n1️⃣ 扫描邮件情报...", chat_id)
-    _update_active_job(detail="扫描邮件情报")
-    import auto_feed
-    import importlib
-    importlib.reload(auto_feed)
+    task_notice(chat_id, "已接收", "run", eta="~2-6min", detail="通过统一 runner 执行邮件报告")
+    send_message("📧 *邮件分析模式*\n\n正在通过统一 runner 扫描邮件并生成报告...", chat_id)
+    _update_active_job(progress=0, detail="执行 daily_fusion_manual")
+
+    result = _run_registered_task("daily_fusion_manual")
     _check_cancel()
-    auto_feed.main()
-    _check_cancel()
+    if not result.get("ok"):
+        inc("bot.run.fail")
+        return send_message(
+            _format_task_error("daily_fusion_manual", int(result.get("returncode", 1) or 1), result.get("markers")),
+            chat_id,
+        )
 
     email_count = 0
     if os.path.exists("email_stocks.json"):
@@ -635,21 +675,12 @@ def _run_analysis_impl(chat_id):
         except Exception:
             pass
 
-    _update_active_job(total=email_count, progress=0, detail=f"分析 {email_count} 只邮件股票")
-    task_notice(chat_id, "执行中", "run", eta="~1-5min", detail=f"分析 {email_count} 只邮件股票")
-    send_message(f"2️⃣ 分析 {email_count} 只邮件股票...", chat_id)
-    _check_cancel()
-
-    import main_fusion
-    importlib.reload(main_fusion)
-    filename = main_fusion.run()
-    _check_cancel()
-
     last_run_time = datetime.datetime.now()
     last_run_count = email_count
     elapsed = int(time.time() - run_t0)
     observe_ms("bot.run.ms", elapsed * 1000)
     mark_success("bot.run")
+    filename = pathlib.Path(result.get("report_path")).name if result.get("report_path") else "未解析"
     send_message(
         f"✅ *邮件分析完成!*\n📈 共分析 {email_count} 只邮件股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`",
         chat_id,
@@ -665,20 +696,24 @@ def _watchlist_analysis_impl(chat_id):
         send_message("📭 监控列表为空\n使用 `/add 600519` 添加股票", chat_id)
         return
 
-    _update_active_job(total=len(codes), progress=0, detail=f"分析 {len(codes)} 只监控股票")
+    _update_active_job(total=len(codes), progress=0, detail=f"通过统一 runner 分析 {len(codes)} 只监控股票")
     task_notice(chat_id, "已接收", "watchlist", eta="~2-6min", detail=f"分析 {len(codes)} 只监控股票")
-    send_message(f"📋 *监控列表分析模式*\n\n正在分析 {len(codes)} 只监控股票...", chat_id)
+    send_message(f"📋 *监控列表分析模式*\n\n正在通过统一 runner 分析 {len(codes)} 只监控股票...", chat_id)
     _check_cancel()
 
-    import main_fusion
-    import importlib
-    importlib.reload(main_fusion)
-    filename = main_fusion.run_watchlist()
+    result = _run_registered_task("watchlist_fusion_manual")
     _check_cancel()
+    if not result.get("ok"):
+        inc("bot.watchlist.fail")
+        return send_message(
+            _format_task_error("watchlist_fusion_manual", int(result.get("returncode", 1) or 1), result.get("markers")),
+            chat_id,
+        )
 
     elapsed = int(time.time() - run_t0)
     observe_ms("bot.watchlist.ms", elapsed * 1000)
     mark_success("bot.watchlist")
+    filename = pathlib.Path(result.get("report_path")).name if result.get("report_path") else "未解析"
     send_message(
         f"✅ *监控列表分析完成!*\n📈 共分析 {len(codes)} 只股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`",
         chat_id,

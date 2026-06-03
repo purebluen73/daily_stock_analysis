@@ -75,6 +75,7 @@ class ProviderResult:
       - get_index_data   → list[dict]  ({name, close, change_pct})
       - get_stock_t1     → dict[str, dict]  ({code: {close, change_pct, volume}})
       - get_market_snapshot → list[dict]  (per-stock snapshot dicts)
+      - get_gem_anchor_weights → dict  (schema-2 GEM anchor weight payload)
     """
     ok: bool
     data: Any
@@ -830,6 +831,88 @@ class DataProviderManager:
                     })
                 page += 1
         return out
+
+    # ── get_gem_anchor_weights ─────────────────────────────────────────
+    def get_gem_anchor_weights(
+        self,
+        index_code: str = "399006",
+        cache_path: Optional[Any] = None,
+        ttl_days: int = 30,
+        top_n: int = 30,
+        logger: Optional[logging.Logger] = None,
+        ak_module: Any = None,
+    ) -> ProviderResult:
+        """Load GEM anchor weights through the shared provider path.
+
+        Returns ProviderResult with data=schema-2 payload containing full
+        constituents, derived top-N weights/names, and source_proof.
+        """
+        t0 = time.monotonic()
+        try:
+            from core.gem_anchor_weights import load_gem_anchor_weights
+
+            if cache_path is None:
+                cache_path = "/opt/daily_stock_analysis/data/gem_anchor_weights.json"
+            result = load_gem_anchor_weights(
+                index_code=index_code,
+                cache_path=cache_path,
+                ttl_days=ttl_days,
+                top_n=top_n,
+                logger=logger,
+                ak_module=ak_module,
+            )
+            elapsed = (time.monotonic() - t0) * 1000
+            if result.ok:
+                logger_fn = logger.info if logger else globals()["logger"].info
+                logger_fn(
+                    "DP|get_gem_anchor_weights|provider=%s|stale=%s|as_of=%s|elapsed=%.0fms",
+                    result.provider,
+                    result.stale,
+                    result.as_of,
+                    elapsed,
+                )
+                return ProviderResult(
+                    ok=True,
+                    data=result.data,
+                    provider=result.provider,
+                    as_of=result.as_of,
+                    stale=result.stale,
+                    granularity="daily",
+                )
+            logger_fn = logger.warning if logger else globals()["logger"].warning
+            logger_fn(
+                "DP|get_gem_anchor_weights|provider=%s|error=%s|elapsed=%.0fms",
+                result.provider,
+                result.error_message,
+                elapsed,
+            )
+            return ProviderResult(
+                ok=False,
+                data=result.data,
+                provider=result.provider,
+                error_code=result.error_code,
+                error_message=result.error_message,
+                as_of=result.as_of,
+                stale=result.stale,
+                granularity="daily",
+            )
+        except Exception as e:
+            elapsed = (time.monotonic() - t0) * 1000
+            err = _sanitize_error(e)
+            logger_fn = logger.warning if logger else globals()["logger"].warning
+            logger_fn(
+                "DP|get_gem_anchor_weights|provider=gem_anchor_weights|error=%s|elapsed=%.0fms",
+                err,
+                elapsed,
+            )
+            return ProviderResult(
+                ok=False,
+                data=None,
+                provider="gem_anchor_weights",
+                error_code=_normalize_error_code(e),
+                error_message=err,
+                granularity="daily",
+            )
 
 
 # ── Module-level singleton ─────────────────────────────────────────────────

@@ -8,76 +8,242 @@
 </head>
 <body>
   <header class="topbar">
-    <div>
-      <div class="eyebrow">***REMOVED*** · Tailnet-only</div>
+    <div class="brand">
+      <div class="eyebrow">***REMOVED*** · Tailnet-only · Basic Auth</div>
       <h1>股票分析驾驶舱</h1>
+      <p id="headerSubtitle">Current production API · Static Web UI</p>
     </div>
-    <div class="status-pill" id="freshness">加载中</div>
+    <div class="top-status" aria-label="Runtime status">
+      <div class="status-chip" id="connectionStatus">Connecting</div>
+      <div class="status-stack">
+        <span>Dashboard</span>
+        <strong id="lastRefresh">--</strong>
+      </div>
+      <button class="icon-button" id="refreshAll" type="button" title="Refresh dashboard">Refresh</button>
+    </div>
   </header>
 
-  <main class="grid">
-    <section class="card wide" id="decision" data-detail="mq_rank">
-      <div class="card-head"><h2>交易决策</h2><span id="decisionMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="mq_rank">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
-      <div id="decisionBody" class="stack card-body"></div>
-    </section>
+  <nav class="tabs" aria-label="Primary sections">
+    <button class="tab active" type="button" data-tab-target="analysis">股票分析</button>
+    <button class="tab" type="button" data-tab-target="watchlist">自选股</button>
+    <button class="tab" type="button" data-tab-target="herd">Quant Herd</button>
+    <button class="tab" type="button" data-tab-target="system">系统状态</button>
+  </nav>
 
-    <section class="card" id="mq" data-detail="mq_portfolio">
-      <div class="card-head"><h2>MQ 模拟盘</h2><span id="mqMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="mq_portfolio">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
-      <div id="mqBody" class="stack card-body"></div>
-    </section>
-
-    <section class="card" id="herd" data-detail="quant_herd">
-      <div class="card-head"><h2>抱团信号</h2><span id="herdMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="quant_herd">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
-      <div id="herdBody" class="stack card-body"></div>
-    </section>
-
-    <section class="card wide" id="watchlist">
-      <div class="card-head"><h2>自选股编辑</h2><span id="watchlistMeta">codes-only</span><div class="card-tools"><button class="ghost" data-expand>展开</button></div></div>
-      <textarea id="watchlistInput" spellcheck="false" placeholder="每行一个 6 位股票代码，可跟股票名称"></textarea>
-      <div class="actions">
-        <button id="saveWatchlist">保存自选股</button>
-        <span id="watchlistResult"></span>
+  <main class="workspace">
+    <section class="tab-page active" id="page-analysis" aria-labelledby="tab-analysis">
+      <div class="section-title">
+        <div>
+          <h2>股票分析</h2>
+          <p>现有报告、MQ 模拟组合与盘后市场概览</p>
+        </div>
+        <button class="ghost-button" type="button" data-detail-button="mq_rank">MQ Rank JSON</button>
       </div>
-    </section>
 
-    <section class="card" id="tasks">
-      <div class="card-head"><h2>任务操作台</h2><span>白名单</span><div class="card-tools"><button class="ghost" data-expand>展开</button></div></div>
-      <div class="task-buttons">
-        <button data-task="mq_sync">mq_sync</button>
-        <button data-task="quant_herd">quant_herd</button>
-        <button data-task="evening_review">evening_review</button>
-        <button data-task="review_boost">review_boost</button>
-        <button data-task="mq_data_push">mq_data_push</button>
+      <div class="metric-grid" id="analysisMetrics"></div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>MQ 候选池</h3>
+            <p id="mqRankMeta">--</p>
+          </div>
+          <span class="quiet-label">simulation / validation</span>
+        </div>
+        <div class="notice" id="mqComment">No portfolio comment.</div>
+        <div class="table-wrap">
+          <table id="mqCandidateTable"></table>
+        </div>
+      </section>
+
+      <div class="two-column">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>MQ 模拟组合</h3>
+              <p id="mqPortfolioMeta">--</p>
+            </div>
+            <button class="ghost-button" type="button" data-detail-button="mq_portfolio">Full JSON</button>
+          </div>
+          <div id="portfolioBody" class="stack"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>报告与盘后环境</h3>
+              <p id="reportMeta">--</p>
+            </div>
+            <div class="button-row">
+              <button class="ghost-button" type="button" data-detail-button="report_context">Report JSON</button>
+              <button class="ghost-button" type="button" data-detail-button="evening_review">Evening JSON</button>
+            </div>
+          </div>
+          <div id="reportBody" class="stack"></div>
+        </section>
       </div>
-      <pre id="taskResult">未触发</pre>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>盘中模拟记录</h3>
+            <p id="intradayMeta">--</p>
+          </div>
+          <button class="ghost-button" type="button" data-detail-button="intraday">Full JSON</button>
+        </div>
+        <div class="table-wrap">
+          <table id="intradayTable"></table>
+        </div>
+      </section>
     </section>
 
-    <section class="card wide" id="reports" data-detail="report_context">
-      <div class="card-head"><h2>报告中心</h2><span id="reportsMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="report_context">Report Context</button><button class="ghost" data-detail-button="evening_review">Evening Raw</button><button class="ghost" data-expand>展开</button></div></div>
-      <div id="reportsBody" class="stack card-body"></div>
-    </section>
-
-    <section class="card wide" id="intraday" data-detail="intraday">
-      <div class="card-head"><h2>盘中模拟</h2><span id="intradayMeta">—</span><div class="card-tools"><button class="ghost" data-detail-button="intraday">完整记录</button><button class="ghost" data-expand>展开</button></div></div>
-      <div class="table-wrap card-body"><table id="intradayTable"></table></div>
-    </section>
-
-    <section class="card wide detail-card" id="details">
-      <div class="card-head"><h2>完整记录查看器</h2><span id="detailMeta">点击任一模块的完整记录</span><div class="card-tools"><button class="ghost" id="clearDetail">清空</button><button class="ghost" data-expand>展开</button></div></div>
-      <pre id="detailViewer" class="viewer">未加载</pre>
-    </section>
-
-    <section class="card wide detail-card" id="logs">
-      <div class="card-head"><h2>日志中心</h2><span id="logMeta">audit / task runs / service</span><div class="card-tools"><button class="ghost" id="refreshLogs">刷新列表</button><button class="ghost" data-expand>展开</button></div></div>
-      <div class="log-controls">
-        <select id="logSource"><option value="audit">audit.log</option><option value="task_run">task run</option><option value="service">stock-web-ui.service</option></select>
-        <select id="taskLogSelect" disabled><option value="">无 task log</option></select>
-        <label>行数 <input id="logLines" type="number" min="1" max="1000" value="300"></label>
-        <button id="loadLog">加载日志</button>
-        <button id="toggleWrap" class="ghost">切换换行</button>
-        <button id="copyLog" class="ghost">复制可见日志</button>
+    <section class="tab-page" id="page-watchlist" aria-labelledby="tab-watchlist">
+      <div class="section-title">
+        <div>
+          <h2>自选股</h2>
+          <p>维持后端 codes-only 写入契约，前端只做编辑与预览</p>
+        </div>
+        <div class="status-chip neutral" id="watchlistMeta">--</div>
       </div>
-      <pre id="logViewer" class="viewer">未加载</pre>
+
+      <section class="panel">
+        <div class="watchlist-toolbar">
+          <label>
+            <span>Code</span>
+            <input id="quickCode" inputmode="numeric" autocomplete="off" placeholder="000001" maxlength="6">
+          </label>
+          <button type="button" id="addWatchCode">Add</button>
+          <button class="ghost-button" type="button" id="reloadWatchlist">Reload</button>
+          <button type="button" id="saveWatchlist">Save</button>
+          <span id="watchlistResult" class="inline-result"></span>
+        </div>
+        <div class="table-wrap">
+          <table id="watchlistTable"></table>
+        </div>
+        <details class="raw-editor">
+          <summary>Bulk edit codes</summary>
+          <textarea id="watchlistInput" spellcheck="false" placeholder="One stock code per line. Names are ignored by the backend."></textarea>
+          <div class="button-row">
+            <button class="ghost-button" type="button" id="applyWatchlistText">Apply to preview</button>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <section class="tab-page" id="page-herd" aria-labelledby="tab-herd">
+      <div class="section-title">
+        <div>
+          <h2>Quant Herd</h2>
+          <p>抱团信号、唯一性与 Layer-2 候选</p>
+        </div>
+        <button class="ghost-button" type="button" data-detail-button="quant_herd">Full JSON</button>
+      </div>
+
+      <section class="herd-banner" id="herdBanner">
+        <div>
+          <span>Signal</span>
+          <strong id="herdSignal">--</strong>
+        </div>
+        <div>
+          <span>Generated</span>
+          <strong id="herdGenerated">--</strong>
+        </div>
+        <div>
+          <span>Signal ID</span>
+          <strong id="herdSignalId">--</strong>
+        </div>
+      </section>
+
+      <div class="metric-grid" id="herdMetrics"></div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>Layer-2 候选</h3>
+            <p id="herdCandidateMeta">--</p>
+          </div>
+          <span class="quiet-label" id="herdArchive">--</span>
+        </div>
+        <div class="table-wrap">
+          <table id="herdCandidateTable"></table>
+        </div>
+      </section>
+    </section>
+
+    <section class="tab-page" id="page-system" aria-labelledby="tab-system">
+      <div class="section-title">
+        <div>
+          <h2>系统状态</h2>
+          <p>任务白名单、运行日志与完整记录查看器</p>
+        </div>
+        <button class="ghost-button" type="button" id="refreshLogs">Refresh logs</button>
+      </div>
+
+      <div class="two-column">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>任务操作台</h3>
+              <p>Backend allowlist only</p>
+            </div>
+          </div>
+          <div class="task-buttons">
+            <button type="button" data-task="mq_sync">mq_sync</button>
+            <button type="button" data-task="quant_herd">quant_herd</button>
+            <button type="button" data-task="evening_review">evening_review</button>
+            <button type="button" data-task="review_boost">review_boost</button>
+            <button type="button" data-task="mq_data_push">mq_data_push</button>
+          </div>
+          <pre id="taskResult" class="console">No task triggered.</pre>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>Ops Metrics</h3>
+              <p id="opsMeta">--</p>
+            </div>
+            <button class="ghost-button" type="button" data-detail-button="ops_metrics">Full JSON</button>
+          </div>
+          <div id="opsBody" class="stack"></div>
+        </section>
+      </div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>完整记录查看器</h3>
+            <p id="detailMeta">Click a JSON button above.</p>
+          </div>
+          <button class="ghost-button" type="button" id="clearDetail">Clear</button>
+        </div>
+        <pre id="detailViewer" class="viewer">No detail loaded.</pre>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>日志中心</h3>
+            <p id="logMeta">audit / task runs / service</p>
+          </div>
+        </div>
+        <div class="log-controls">
+          <select id="logSource">
+            <option value="audit">audit.log</option>
+            <option value="task_run">task run</option>
+            <option value="service">stock-web-ui.service</option>
+          </select>
+          <select id="taskLogSelect" disabled>
+            <option value="">No task log</option>
+          </select>
+          <label>Lines <input id="logLines" type="number" min="1" max="1000" value="300"></label>
+          <button type="button" id="loadLog">Load</button>
+          <button class="ghost-button" type="button" id="toggleWrap">Wrap</button>
+          <button class="ghost-button" type="button" id="copyLog">Copy</button>
+          <span id="logActionResult" class="inline-result"></span>
+        </div>
+        <pre id="logViewer" class="viewer">No log loaded.</pre>
+      </section>
     </section>
   </main>
 

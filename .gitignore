@@ -63,3 +63,6 @@ backups/
 
 # bot restart marker
 .force_restart
+
+# macOS AppleDouble metadata
+._*
