@@ -1,11 +1,11 @@
 {
-  "updated_date": "2026-06-03",
+  "updated_date": "2026-06-04",
   "themes": {
     "2026 季报扭亏": {
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "鸿仕达",
         "大普微-UW"
@@ -29,7 +29,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "汇川技术",
         "睿能科技"
@@ -51,7 +51,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "西磁科技",
         "中国稀土"
@@ -73,7 +73,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "佛塑科技",
         "安奈儿"
@@ -95,7 +95,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "德方纳米",
         "天华新能"
@@ -117,7 +117,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 3,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "铜冠铜箔",
         "和顺石油"
@@ -147,7 +147,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "鹏辉能源",
         "ST合纵"
@@ -169,7 +169,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "湖南裕能",
         "宏工科技"
@@ -191,7 +191,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 3,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "铜冠铜箔",
         "和顺石油"
@@ -219,7 +219,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 5,
+      "absent_days": 6,
       "anchor_stocks": [
         "天华新能",
         "金瑞矿业"
@@ -243,7 +243,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "富临精工",
         "瑞泰新材"
@@ -265,7 +265,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "天赐材料",
         "华盛锂电"
@@ -287,7 +287,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 14,
+      "absent_days": 15,
       "anchor_stocks": [
         "鹏辉能源"
       ],
@@ -306,7 +306,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 4,
-      "absent_days": 4,
+      "absent_days": 5,
       "anchor_stocks": [
         "行云科技",
         "超声电子"
@@ -331,7 +331,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 5,
+      "absent_days": 6,
       "anchor_stocks": [
         "湖南裕能",
         "金诚信"
@@ -353,7 +353,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 13,
+      "absent_days": 14,
       "anchor_stocks": [
         "寒武纪",
         "芯原股份"
@@ -375,7 +375,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "国科微",
         "寒武纪"
@@ -402,7 +402,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 13,
+      "absent_days": 14,
       "anchor_stocks": [
         "寒武纪",
         "润建股份"
@@ -424,7 +424,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 13,
+      "absent_days": 14,
       "anchor_stocks": [
         "芯原股份",
         "灿芯股份"
@@ -446,7 +446,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "精测电子",
         "中巨芯-U"
@@ -471,7 +471,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 3,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "中国卫星",
         "航天电子"
@@ -495,9 +495,9 @@
     },
     "MLCC": {
       "state": "emerging",
-      "day_count": 1,
-      "total_day_count": 4,
-      "absent_days": 1,
+      "day_count": 2,
+      "total_day_count": 5,
+      "absent_days": 0,
       "anchor_stocks": [
         "利和兴",
         "力源信息"
@@ -510,24 +510,26 @@
         "商络电子": 1,
         "宏明电子": 1,
         "力源信息": 2,
-        "达利凯普": 1
+        "达利凯普": 1,
+        "宏达电子": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-06-02",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-04-30",
       "recent_change_pcts": [
         3.22,
         12.21,
         7.15,
-        7.74
+        7.74,
+        4.16
       ]
     },
     "阿里概念": {
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "寒武纪",
         "佰维存储"
@@ -549,7 +551,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "陕西华达",
         "飞荣达"
@@ -573,7 +575,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 13,
+      "absent_days": 14,
       "anchor_stocks": [
         "寒武纪"
       ],
@@ -592,7 +594,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 13,
+      "absent_days": 14,
       "anchor_stocks": [
         "芯朋微"
       ],
@@ -611,7 +613,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 13,
+      "absent_days": 14,
       "anchor_stocks": [
         "芯原股份"
       ],
@@ -630,7 +632,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "明微电子",
         "东芯股份"
@@ -652,7 +654,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 13,
+      "absent_days": 14,
       "anchor_stocks": [
         "明微电子"
       ],
@@ -671,7 +673,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "芯源微",
         "中芯国际"
@@ -693,8 +695,8 @@
     },
     "昨日打二板以上表现": {
       "state": "emerging",
-      "day_count": 1,
-      "total_day_count": 4,
+      "day_count": 2,
+      "total_day_count": 5,
       "absent_days": 0,
       "anchor_stocks": [
         "华电能源",
@@ -708,24 +710,28 @@
         "德新科技": 1,
         "合锻智能": 2,
         "粤电力": 1,
-        "春秋电子": 1
+        "春秋电子": 1,
+        "天洋新材": 1,
+        "鑫科材料": 1,
+        "XD红星发": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-06-03",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-06",
       "recent_change_pcts": [
         8.72,
         8.45,
         6.9,
-        4.05
+        4.05,
+        5.19
       ]
     },
     "抖音概念(字节概念)": {
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "大普微-UW",
         "海光信息"
@@ -747,7 +753,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "江波龙",
         "卓易信息"
@@ -769,7 +775,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "东方国信",
         "汇金股份"
@@ -791,7 +797,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "瑞华泰",
         "江波龙"
@@ -821,7 +827,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "江波龙"
       ],
@@ -840,7 +846,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "汉钟精机"
       ],
@@ -859,7 +865,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "大普微"
       ],
@@ -878,7 +884,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "优刻得"
       ],
@@ -897,7 +903,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 12,
+      "absent_days": 13,
       "anchor_stocks": [
         "东方国信"
       ],
@@ -913,10 +919,10 @@
       ]
     },
     "存储芯片": {
-      "state": "dormant",
+      "state": "emerging",
       "day_count": 1,
-      "total_day_count": 2,
-      "absent_days": 6,
+      "total_day_count": 3,
+      "absent_days": 0,
       "anchor_stocks": [
         "江波龙",
         "商络电子"
@@ -925,22 +931,24 @@
         "江波龙": 1,
         "商络电子": 1,
         "东芯股份": 1,
-        "华虹公司": 1
+        "华虹公司": 1,
+        "普冉股份": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-05-25",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-06",
       "recent_change_pcts": [
         5.39,
-        6.0
+        6.0,
+        3.12
       ]
     },
     "超导概念": {
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 11,
+      "absent_days": 12,
       "anchor_stocks": [
         "中天科技",
         "中国能建"
@@ -962,7 +970,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 4,
-      "absent_days": 4,
+      "absent_days": 5,
       "anchor_stocks": [
         "东田微",
         "长光华芯"
@@ -993,7 +1001,7 @@
       "state": "emerging",
       "day_count": 2,
       "total_day_count": 3,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "炬光科技",
         "蘅东光"
@@ -1023,7 +1031,7 @@
       "state": "emerging",
       "day_count": 2,
       "total_day_count": 4,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "长盈通",
         "蘅东光"
@@ -1056,7 +1064,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "三协电机",
         "炬光科技"
@@ -1083,7 +1091,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "易点天下",
         "大普微-UW"
@@ -1106,10 +1114,10 @@
       ]
     },
     "铜缆高速连接": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "蘅东光",
         "奕东电子"
@@ -1135,7 +1143,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 5,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "维宏股份",
         "沃格光电"
@@ -1165,7 +1173,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 4,
-      "absent_days": 8,
+      "absent_days": 9,
       "anchor_stocks": [
         "恒锋工具",
         "绿的谐波"
@@ -1193,7 +1201,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "三人行",
         "安妮股份"
@@ -1217,7 +1225,7 @@
       "state": "emerging",
       "day_count": 2,
       "total_day_count": 4,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "仕佳光子",
         "亨通光电"
@@ -1247,7 +1255,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "襄阳轴承",
         "光迅科技"
@@ -1269,32 +1277,34 @@
       ]
     },
     "MiniLED": {
-      "state": "dormant",
+      "state": "emerging",
       "day_count": 1,
-      "total_day_count": 2,
-      "absent_days": 7,
+      "total_day_count": 3,
+      "absent_days": 0,
       "anchor_stocks": [
         "新相微",
         "科翔股份"
       ],
       "anchor_count": {
         "新相微": 1,
-        "科翔股份": 1
+        "科翔股份": 1,
+        "京东方A": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-05-22",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-07",
       "recent_change_pcts": [
         4.01,
-        5.3
+        5.3,
+        4.13
       ]
     },
     "次新股": {
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 11,
+      "absent_days": 12,
       "anchor_stocks": [
         "三瑞智能"
       ],
@@ -1313,7 +1323,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "电科蓝天",
         "航天环宇"
@@ -1336,7 +1346,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "恒锋工具",
         "精锻科技"
@@ -1359,7 +1369,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "中科星图",
         "中国卫星"
@@ -1382,7 +1392,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "电科蓝天",
         "泰晶科技"
@@ -1405,7 +1415,7 @@
       "state": "emerging",
       "day_count": 2,
       "total_day_count": 7,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "聚杰微纤",
         "天铭科技"
@@ -1443,7 +1453,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 8,
+      "absent_days": 9,
       "anchor_stocks": [
         "英威腾",
         "卧龙电驱"
@@ -1468,7 +1478,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 9,
+      "absent_days": 10,
       "anchor_stocks": [
         "中国软件",
         "南威软件"
@@ -1488,89 +1498,95 @@
       ]
     },
     "电子纸概念": {
-      "state": "dormant",
+      "state": "emerging",
       "day_count": 1,
-      "total_day_count": 3,
-      "absent_days": 5,
+      "total_day_count": 4,
+      "absent_days": 0,
       "anchor_stocks": [
         "龙腾光电",
         "京东方"
       ],
       "anchor_count": {
-        "龙腾光电": 2,
-        "京东方": 2,
+        "龙腾光电": 3,
+        "京东方": 3,
         "亚世光电": 1,
         "京东方A": 1,
-        "新相微": 1
+        "新相微": 1,
+        "飞凯材料": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-05-26",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-21",
       "recent_change_pcts": [
         5.32,
         5.84,
-        5.77
+        5.77,
+        6.19
       ]
     },
     "裸眼3D": {
-      "state": "declining",
+      "state": "emerging",
       "day_count": 1,
-      "total_day_count": 4,
-      "absent_days": 2,
+      "total_day_count": 5,
+      "absent_days": 0,
       "anchor_stocks": [
         "京东方",
         "美迪凯"
       ],
       "anchor_count": {
         "雷曼光电": 2,
-        "京东方": 3,
-        "美迪凯": 3,
+        "京东方": 4,
+        "美迪凯": 4,
         "超声电子": 1,
         "福日电子": 1,
         "冠捷科技": 1,
-        "当虹科技": 1
+        "当虹科技": 1,
+        "康达新材": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-06-01",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-21",
       "recent_change_pcts": [
         4.36,
         6.44,
         5.66,
-        3.8
+        3.8,
+        5.76
       ]
     },
     "屏下摄像": {
-      "state": "dormant",
+      "state": "emerging",
       "day_count": 1,
-      "total_day_count": 2,
-      "absent_days": 5,
+      "total_day_count": 3,
+      "absent_days": 0,
       "anchor_stocks": [
         "京东方",
         "联创电子"
       ],
       "anchor_count": {
-        "京东方": 2,
+        "京东方": 3,
         "联创电子": 2,
         "深天马": 1,
-        "TCL科技": 1
+        "TCL科技": 2,
+        "中兴通讯": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-05-26",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-21",
       "recent_change_pcts": [
         2.18,
-        4.0
+        4.0,
+        5.9
       ]
     },
     "华为汽车": {
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 8,
+      "absent_days": 9,
       "anchor_stocks": [
         "豪恩汽电",
         "德赛西威"
@@ -1592,7 +1608,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 8,
+      "absent_days": 9,
       "anchor_stocks": [
         "雷曼光电",
         "京东方"
@@ -1614,7 +1630,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 8,
+      "absent_days": 9,
       "anchor_stocks": [
         "同花顺"
       ],
@@ -1630,10 +1646,10 @@
       ]
     },
     "MicroLED": {
-      "state": "dormant",
-      "day_count": 2,
-      "total_day_count": 2,
-      "absent_days": 5,
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 3,
+      "absent_days": 0,
       "anchor_stocks": [
         "雷曼光电",
         "中京电子"
@@ -1641,46 +1657,51 @@
       "anchor_count": {
         "雷曼光电": 2,
         "中京电子": 1,
-        "沃格光电": 1
+        "沃格光电": 1,
+        "京东方A": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-05-26",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-21",
       "recent_change_pcts": [
         0.64,
-        3.25
+        3.25,
+        3.35
       ]
     },
     "UWB概念": {
-      "state": "dormant",
-      "day_count": 2,
-      "total_day_count": 2,
-      "absent_days": 7,
-      "anchor_stocks": [
-        "京东方A",
-        "京东方"
-      ],
-      "anchor_count": {
-        "京东方A": 1,
-        "京东方": 1,
-        "信维通信": 1,
-        "环旭电子": 1
-      },
-      "peak_note": "",
-      "phase_note": "",
-      "last_seen_date": "2026-05-22",
-      "first_seen_date": "2026-05-21",
-      "recent_change_pcts": [
-        0.52,
-        6.3
-      ]
-    },
-    "被动元件": {
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "京东方",
+        "京东方A"
+      ],
+      "anchor_count": {
+        "京东方A": 1,
+        "京东方": 2,
+        "信维通信": 1,
+        "环旭电子": 1,
+        "硕贝德": 1,
+        "金溢科技": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-06-04",
+      "first_seen_date": "2026-05-21",
+      "recent_change_pcts": [
+        0.52,
+        6.3,
+        5.28
+      ]
+    },
+    "被动元件": {
+      "state": "declining",
+      "day_count": 1,
+      "total_day_count": 3,
+      "absent_days": 2,
       "anchor_stocks": [
         "国瓷材料",
         "宏明电子"
@@ -1705,10 +1726,10 @@
       ]
     },
     "PCB": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "利和兴",
         "瑞丰高材"
@@ -1735,7 +1756,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "惠丰钻石",
         "四方达"
@@ -1760,7 +1781,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 7,
+      "absent_days": 8,
       "anchor_stocks": [
         "联创电子",
         "水晶光电"
@@ -1782,7 +1803,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 7,
+      "absent_days": 8,
       "anchor_stocks": [
         "智立方"
       ],
@@ -1801,7 +1822,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 4,
+      "absent_days": 5,
       "anchor_stocks": [
         "嘉德利",
         "阿石创"
@@ -1825,7 +1846,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 7,
+      "absent_days": 8,
       "anchor_stocks": [
         "三环集团"
       ],
@@ -1844,7 +1865,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "巨化股份",
         "黑猫股份"
@@ -1867,7 +1888,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "华大九天",
         "概伦电子"
@@ -1889,7 +1910,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "华工科技",
         "联创光电"
@@ -1911,7 +1932,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 6,
+      "absent_days": 7,
       "anchor_stocks": [
         "东芯股份"
       ],
@@ -1930,7 +1951,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 3,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "德龙激光",
         "红星发展"
@@ -1956,7 +1977,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 4,
+      "absent_days": 5,
       "anchor_stocks": [
         "龙磁科技",
         "四方达"
@@ -1980,7 +2001,7 @@
       "state": "emerging",
       "day_count": 2,
       "total_day_count": 4,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "蘅东光",
         "本川智能"
@@ -2010,7 +2031,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 5,
+      "absent_days": 6,
       "anchor_stocks": [
         "招金黄金",
         "宝鼎科技"
@@ -2032,7 +2053,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 5,
+      "absent_days": 6,
       "anchor_stocks": [
         "甬矽电子"
       ],
@@ -2048,29 +2069,32 @@
       ]
     },
     "显示技术": {
-      "state": "dormant",
+      "state": "emerging",
       "day_count": 1,
-      "total_day_count": 1,
-      "absent_days": 5,
+      "total_day_count": 2,
+      "absent_days": 0,
       "anchor_stocks": [
-        "双星新材"
+        "双星新材",
+        "奥来德"
       ],
       "anchor_count": {
-        "双星新材": 1
+        "双星新材": 1,
+        "奥来德": 1
       },
       "peak_note": "",
       "phase_note": "",
-      "last_seen_date": "2026-05-26",
+      "last_seen_date": "2026-06-04",
       "first_seen_date": "2026-05-26",
       "recent_change_pcts": [
-        2.59
+        2.59,
+        4.21
       ]
     },
     "电子竞技": {
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 5,
+      "absent_days": 6,
       "anchor_stocks": [
         "京东方A"
       ],
@@ -2089,7 +2113,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 5,
+      "absent_days": 6,
       "anchor_stocks": [
         "红星发展"
       ],
@@ -2108,7 +2132,7 @@
       "state": "dormant",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 4,
+      "absent_days": 5,
       "anchor_stocks": [
         "胜科纳米",
         "惠丰钻石"
@@ -2132,7 +2156,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 4,
+      "absent_days": 5,
       "anchor_stocks": [
         "惠丰钻石",
         "恒太照明"
@@ -2154,7 +2178,7 @@
       "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 4,
+      "absent_days": 5,
       "anchor_stocks": [
         "昆工科技",
         "宏明电子"
@@ -2173,10 +2197,10 @@
       ]
     },
     "新型工业化": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 2,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "深科达",
         "江南高纤"
@@ -2199,10 +2223,10 @@
       ]
     },
     "旅游酒店": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "中国中免",
         "大连圣亚"
@@ -2221,10 +2245,10 @@
       ]
     },
     "超跌股": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "ST易录",
         "一致魔芋"
@@ -2243,10 +2267,10 @@
       ]
     },
     "酿酒行业": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "酒鬼酒",
         "百润股份"
@@ -2265,10 +2289,10 @@
       ]
     },
     "白酒": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "酒鬼酒",
         "华润江中"
@@ -2287,10 +2311,10 @@
       ]
     },
     "免税概念": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "中国中免",
         "招商蛇口"
@@ -2309,10 +2333,10 @@
       ]
     },
     "味蕾经济": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "惠泉啤酒",
         "新乳业"
@@ -2331,10 +2355,10 @@
       ]
     },
     "零售概念": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "百大集团",
         "茂业商业"
@@ -2353,10 +2377,10 @@
       ]
     },
     "超级品牌": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "万 科",
         "百润股份"
@@ -2375,10 +2399,10 @@
       ]
     },
     "单抗概念": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "舒泰神",
         "三生国健"
@@ -2397,10 +2421,10 @@
       ]
     },
     "乳业": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "新乳业",
         "西部牧业"
@@ -2419,10 +2443,10 @@
       ]
     },
     "肝素概念": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "常山药业",
         "千红制药"
@@ -2441,10 +2465,10 @@
       ]
     },
     "化妆品概念": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "锦波生物",
         "珀莱雅"
@@ -2463,10 +2487,10 @@
       ]
     },
     "净水概念": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "伟星新材",
         "利仁科技"
@@ -2485,10 +2509,10 @@
       ]
     },
     "特色药": {
-      "state": "declining",
+      "state": "dormant",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 3,
+      "absent_days": 4,
       "anchor_stocks": [
         "三力制药",
         "常山药业"
@@ -2510,7 +2534,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "软通动力",
         "英方软件"
@@ -2532,7 +2556,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "软通动力",
         "光云科技"
@@ -2554,7 +2578,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "鸿合科技",
         "ST豆神"
@@ -2576,7 +2600,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "节能铁汉",
         "新安股份"
@@ -2598,7 +2622,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "软通动力",
         "光云科技"
@@ -2620,7 +2644,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "星环科技-U",
         "汉仪股份"
@@ -2642,7 +2666,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "新集能源",
         "黑猫股份"
@@ -2664,7 +2688,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "星环科技-U",
         "润和软件"
@@ -2686,7 +2710,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "新集能源",
         "晋控电力"
@@ -2708,7 +2732,7 @@
       "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 2,
+      "absent_days": 3,
       "anchor_stocks": [
         "光云科技",
         "壹网壹创"
@@ -2727,10 +2751,10 @@
       ]
     },
     "英伟达概念": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "东睦股份",
         "麦格米特"
@@ -2749,10 +2773,10 @@
       ]
     },
     "5G概念": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "达利凯普",
         "阿莱德"
@@ -2771,10 +2795,10 @@
       ]
     },
     "苹果概念": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "美迪凯",
         "宏明电子"
@@ -2793,10 +2817,10 @@
       ]
     },
     "通信技术": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "达利凯普",
         "阿莱德"
@@ -2818,7 +2842,7 @@
       "state": "emerging",
       "day_count": 2,
       "total_day_count": 2,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "惠丰钻石",
         "力源信息"
@@ -2839,10 +2863,10 @@
       ]
     },
     "液冷概念": {
-      "state": "emerging",
+      "state": "declining",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 1,
+      "absent_days": 2,
       "anchor_stocks": [
         "阿莱德",
         "利和兴"
@@ -2864,7 +2888,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "海特高新"
       ],
@@ -2883,7 +2907,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "阿莱德"
       ],
@@ -2902,7 +2926,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "源杰科技"
       ],
@@ -2921,7 +2945,7 @@
       "state": "emerging",
       "day_count": 1,
       "total_day_count": 1,
-      "absent_days": 0,
+      "absent_days": 1,
       "anchor_stocks": [
         "奥比中光"
       ],
@@ -2934,6 +2958,107 @@
       "first_seen_date": "2026-06-03",
       "recent_change_pcts": [
         3.63
+      ]
+    },
+    "植物照明": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "三安光电",
+        "鸿利智汇"
+      ],
+      "anchor_count": {
+        "三安光电": 1,
+        "鸿利智汇": 1,
+        "万润科技": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-06-04",
+      "first_seen_date": "2026-06-04",
+      "recent_change_pcts": [
+        4.73
+      ]
+    },
+    "被动元件概念": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "宏达电子",
+        "胜业电气"
+      ],
+      "anchor_count": {
+        "宏达电子": 1,
+        "胜业电气": 1,
+        "振华科技": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-06-04",
+      "first_seen_date": "2026-06-04",
+      "recent_change_pcts": [
+        4.35
+      ]
+    },
+    "氦气概念": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "华特气体"
+      ],
+      "anchor_count": {
+        "华特气体": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-06-04",
+      "first_seen_date": "2026-06-04",
+      "recent_change_pcts": [
+        3.52
+      ]
+    },
+    "工业气体": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "中船特气"
+      ],
+      "anchor_count": {
+        "中船特气": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-06-04",
+      "first_seen_date": "2026-06-04",
+      "recent_change_pcts": [
+        3.42
+      ]
+    },
+    "2025三季报预减": {
+      "state": "emerging",
+      "day_count": 1,
+      "total_day_count": 1,
+      "absent_days": 0,
+      "anchor_stocks": [
+        "奥来德"
+      ],
+      "anchor_count": {
+        "奥来德": 1
+      },
+      "peak_note": "",
+      "phase_note": "",
+      "last_seen_date": "2026-06-04",
+      "first_seen_date": "2026-06-04",
+      "recent_change_pcts": [
+        3.4
       ]
     }
   }
