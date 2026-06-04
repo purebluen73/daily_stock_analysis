@@ -39,7 +39,7 @@ EASTMONEY_URL_PUSH2_DELAY = "https://push2delay.eastmoney.com/api/qt/clist/get"
 EASTMONEY_URL_PUSH2 = "https://push2.eastmoney.com/api/qt/clist/get"
 SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
 EASTMONEY_FIELDS = "f12,f14,f13,f2,f3,f8,f21,f6,f10,f124"
-EASTMONEY_HTTP_TIMEOUT = httpx.Timeout(connect=3.0, read=6.0, write=3.0, pool=3.0)
+EASTMONEY_HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
 
 SCORE_THRESHOLD = 50
 UNIQUENESS_RATIO = 1.3
