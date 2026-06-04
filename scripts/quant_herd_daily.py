@@ -10,6 +10,7 @@ import math
 import os
 import re
 import tempfile
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +39,7 @@ EASTMONEY_URL_PUSH2_DELAY = "https://push2delay.eastmoney.com/api/qt/clist/get"
 EASTMONEY_URL_PUSH2 = "https://push2.eastmoney.com/api/qt/clist/get"
 SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
 EASTMONEY_FIELDS = "f12,f14,f13,f2,f3,f8,f21,f6,f10,f124"
+EASTMONEY_HTTP_TIMEOUT = httpx.Timeout(connect=3.0, read=6.0, write=3.0, pool=3.0)
 
 SCORE_THRESHOLD = 50
 UNIQUENESS_RATIO = 1.3
@@ -328,7 +330,7 @@ def _safe_market_from_f13(raw_f13: Any) -> str:
     return ""
 
 
-def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str, Any]] | None, gate_type: str) -> dict[str, Any]:
+def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str, Any]] | None, gate_type: str, elapsed_ms: float | None = None) -> dict[str, Any]:
     row_count = len(rows or [])
     missing_code_or_name = 0
     positive_turnover_count = 0
@@ -367,7 +369,7 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
             and 3000.0 <= total_turnover_yi <= 80000.0
         )
 
-    return {
+    attempt = {
         "source": str(source),
         "ok": bool(ok),
         "error": str(error or ""),
@@ -382,6 +384,9 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
         "quality_gate_passed": bool(gate_pass),
         "gate_profile": gate_type,
     }
+    if elapsed_ms is not None:
+        attempt["elapsed_ms"] = round(max(0.0, float(elapsed_ms)), 1)
+    return attempt
 
 
 def _fetch_eastmoney_from_url(client: httpx.Client, url: str, source_name: str, follow_redirects: bool) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
@@ -581,17 +586,19 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
     attempts: list[dict[str, Any]] = []
     eastmoney_partial: dict[str, Any] | None = None
 
-    with httpx.Client(timeout=30.0, headers=EASTMONEY_HEADERS) as client:
+    with httpx.Client(timeout=EASTMONEY_HTTP_TIMEOUT, headers=EASTMONEY_HEADERS) as client:
         ordered = [
             ("eastmoney_push2delay", EASTMONEY_URL_PUSH2_DELAY, False),
             ("eastmoney_push2_follow_redirects", EASTMONEY_URL_PUSH2, True),
         ]
         for source_name, url, follow_redirects in ordered:
+            started = time.monotonic()
             try:
                 stocks, partial = _fetch_eastmoney_from_url(client, url, source_name, follow_redirects)
+                elapsed_ms = (time.monotonic() - started) * 1000.0
                 if partial:
                     eastmoney_partial = partial
-                attempt = _build_source_attempt(source_name, True, "", stocks, "eastmoney")
+                attempt = _build_source_attempt(source_name, True, "", stocks, "eastmoney", elapsed_ms=elapsed_ms)
                 attempts.append(attempt)
                 if attempt["quality_gate_passed"]:
                     for s in stocks:
@@ -601,13 +608,16 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
                     return stocks, source_name, attempts, eastmoney_partial, {}
                 log.warning("herd_source_gate_failed: source=%s row_count=%s", source_name, attempt.get("row_count"))
             except Exception as exc:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
                 err = _safe_error_text(exc)
-                attempts.append(_build_source_attempt(source_name, False, err, [], "eastmoney"))
-                log.warning("herd_source_exception: source=%s error=%s", source_name, err)
+                attempts.append(_build_source_attempt(source_name, False, err, [], "eastmoney", elapsed_ms=elapsed_ms))
+                log.warning("herd_source_exception: source=%s elapsed_ms=%.0f error=%s", source_name, elapsed_ms, err)
 
     try:
+        started = time.monotonic()
         dp = get_provider()
         result = dp.get_market_snapshot()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
         provider_name = str(result.provider or "data_provider")
         if result.ok and result.data:
             rows = [dict(x) for x in result.data if isinstance(x, dict)]
@@ -624,7 +634,7 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
                     elif code:
                         s["market"] = "SZ"
                 s.setdefault("_field_sources", {k: "fallback" for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"] if k in s})
-            attempt = _build_source_attempt(provider_name, True, "", rows, "degraded")
+            attempt = _build_source_attempt(provider_name, True, "", rows, "degraded", elapsed_ms=elapsed_ms)
             attempts.append(attempt)
             if attempt["quality_gate_passed"]:
                 repaired, repair_counts = _repair_fallback_with_partial(rows, (eastmoney_partial or {}).get("map") if eastmoney_partial else None)
@@ -632,18 +642,21 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
                 return repaired, provider_name, attempts, eastmoney_partial, repair_counts
             log.warning("herd_fallback_gate_failed: source=%s row_count=%s", provider_name, attempt.get("row_count"))
         else:
-            attempts.append(_build_source_attempt(provider_name, False, str(result.error_code or "provider_error"), [], "degraded"))
+            attempts.append(_build_source_attempt(provider_name, False, str(result.error_code or "provider_error"), [], "degraded", elapsed_ms=elapsed_ms))
     except Exception as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000.0 if "started" in locals() else None
         err = _safe_error_text(exc)
-        attempts.append(_build_source_attempt("data_provider", False, err, [], "degraded"))
+        attempts.append(_build_source_attempt("data_provider", False, err, [], "degraded", elapsed_ms=elapsed_ms))
 
     try:
+        started = time.monotonic()
         sina_rows = fetch_today_universe_sina()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
         for s in sina_rows:
             symbol = str(s.get("symbol") or "")
             s["market"] = "SH" if symbol.startswith("SH") else ("SZ" if symbol.startswith("SZ") else "")
             s["_field_sources"] = {k: "fallback" for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"]}
-        attempt = _build_source_attempt("sina_hqnode", True, "", sina_rows, "degraded")
+        attempt = _build_source_attempt("sina_hqnode", True, "", sina_rows, "degraded", elapsed_ms=elapsed_ms)
         attempts.append(attempt)
         if attempt["quality_gate_passed"]:
             repaired, repair_counts = _repair_fallback_with_partial(sina_rows, (eastmoney_partial or {}).get("map") if eastmoney_partial else None)
@@ -651,8 +664,9 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
             return repaired, "sina_hqnode", attempts, eastmoney_partial, repair_counts
         log.warning("herd_fallback_gate_failed: source=sina_hqnode row_count=%s", attempt.get("row_count"))
     except Exception as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000.0 if "started" in locals() else None
         err = _safe_error_text(exc)
-        attempts.append(_build_source_attempt("sina_hqnode", False, err, [], "degraded"))
+        attempts.append(_build_source_attempt("sina_hqnode", False, err, [], "degraded", elapsed_ms=elapsed_ms))
 
     return [], "", attempts, eastmoney_partial, {}
 
@@ -1124,10 +1138,11 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
             a.get("total_turnover_yi", 0.0),
             (a.get("critical_missing") or {}).get("code_or_name_missing_rate", 1.0),
             a.get("positive_turnover_coverage", 0.0),
+            round(float(a.get("elapsed_ms", 0.0) or 0.0) / 1000.0, 2),
             a.get("error", ""),
         ])
     lines.append(_build_md_table(
-        ["数据源", "成功", "质量门", "行数", "成交额(亿)", "代码/名称缺失率", "正成交额覆盖率", "错误"],
+        ["数据源", "成功", "质量门", "行数", "成交额(亿)", "代码/名称缺失率", "正成交额覆盖率", "耗时(s)", "错误"],
         rows,
     ))
     lines.append("")
