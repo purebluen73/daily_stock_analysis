@@ -136,8 +136,8 @@ def load_evening_review(date_str: str) -> dict[str, Any] | None:
 
 
 # Explicit source-to-quality tier mapping (not substring-based)
-HIGH_QUALITY_SOURCES = {"spot_em", "index_sina", "mx_concept_boards", "mx_concept_stocks"}
-DEGRADED_SOURCES = {"spot_legacy", "cache", "fallback"}
+HIGH_QUALITY_SOURCES = {"spot_provider_sina", "spot_em", "index_sina", "mx_concept_boards", "mx_concept_stocks"}
+DEGRADED_SOURCES = {"spot_provider_cache", "spot_legacy", "cache", "fallback"}
 
 
 def _source_quality(source_str: str) -> str:

@@ -9,7 +9,7 @@ import pandas as pd
 import requests
 
 from core.config_loader import load_runtime_config
-from core.data_provider import DataProviderManager
+from core.data_provider import DataProviderManager, get_provider
 from core.metrics import inc, observe_ms
 
 logging.getLogger().setLevel(logging.ERROR)
@@ -231,6 +231,75 @@ def get_hot_concepts_analysis(total_market_amount, fallback_concepts=None):
         return "\n⚠️ *热门概念源不可用，且邮件中未提取到相关概念*"
 
 
+def _pick_column(df, candidates):
+    if df is None or getattr(df, "empty", True):
+        return None
+    col_map = {str(col).strip().lower(): col for col in df.columns}
+    for candidate in candidates:
+        match = col_map.get(str(candidate).strip().lower())
+        if match is not None:
+            return match
+    return None
+
+
+def _market_float(value):
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return None if number != number else number
+
+    text = str(value).strip()
+    if not text:
+        return None
+    text = (
+        text.replace(",", "")
+        .replace("%", "")
+        .replace("＋", "+")
+        .replace("－", "-")
+        .replace("\u00a0", "")
+        .strip()
+    )
+    if not text or text.lower() in {"--", "nan", "none", "null"}:
+        return None
+
+    for unit, multiplier in (("万亿", 1e12), ("亿", 1e8), ("万", 1e4)):
+        if text.endswith(unit):
+            try:
+                return float(text[: -len(unit)].strip()) * multiplier
+            except ValueError:
+                return None
+
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _get_spot_market_summary():
+    result = get_provider().get_spot_snapshot()
+    if not result.ok or result.data is None or getattr(result.data, "empty", True):
+        raise RuntimeError(result.error_message or "spot snapshot unavailable")
+
+    df = result.data
+    amount_col = _pick_column(df, ["成交额", "成交金额", "amount"])
+
+    turnover_total = 0.0
+    turnover_count = 0
+
+    for row in df.to_dict("records"):
+        if amount_col:
+            amount = _market_float(row.get(amount_col))
+            if amount is not None and amount > 0:
+                turnover_total += amount
+                turnover_count += 1
+
+    return {
+        "turnover_total": turnover_total if turnover_count else None,
+        "source": result.provider,
+    }
+
+
 def get_market_summary(fallback_concepts=None):
     summary = []
     total_vol = 0
@@ -248,14 +317,22 @@ def get_market_summary(fallback_concepts=None):
         df["代码"] = df["name"].map(_code_map)
         df["最新价"] = df["close"]
         df["涨跌幅"] = df["change_pct"]
-        df["成交额"] = 0  # Not available from index provider
+        spot_summary = {}
+        try:
+            spot_summary = _get_spot_market_summary()
+            inc("data.market_summary.spot.ok")
+        except Exception:
+            inc("data.market_summary.spot.fail")
+
         observe_ms("data.market_summary.ms", (time.time() - t0) * 1000)
         sh = df[df["代码"] == "sh000001"].iloc[0]
         sz = df[df["代码"] == "sz399001"].iloc[0]
-        total_vol = float(sh["成交额"]) + float(sz["成交额"])
+        turnover_total = spot_summary.get("turnover_total")
+        total_vol = turnover_total if isinstance(turnover_total, (int, float)) and turnover_total > 0 else 0
+        turnover_text = f"{total_vol/1e8:.0f}亿" if total_vol > 0 else "成交额暂缺"
         summary.append("### 📊 市场复盘")
         summary.append(f"**上证**: {sh['最新价']} ({sh['涨跌幅']}%) | **深证**: {sz['最新价']} ({sz['涨跌幅']}%)")
-        summary.append(f"**两市成交**: {total_vol/1e8:.0f}亿")
+        summary.append(f"**两市成交**: {turnover_text}")
         inc("data.market_summary.ok")
     except Exception as e:
         inc("data.market_summary.fail")

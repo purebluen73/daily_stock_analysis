@@ -1173,6 +1173,17 @@ def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
     }
 
 
+def fetch_provider_spot_snapshot() -> tuple[Any, str]:
+    result = get_provider().get_spot_snapshot()
+    if not result.ok or result.data is None or getattr(result.data, "empty", True):
+        raise RuntimeError(result.error_message or "provider spot snapshot unavailable")
+
+    source = f"spot_provider_{result.provider or 'unknown'}"
+    if result.stale:
+        source = "spot_provider_cache"
+    return result.data, source
+
+
 def collect_spot_data(logger: logging.Logger, cached: dict[str, Any] | None = None) -> dict[str, Any]:
     cached_spot = normalize_cached_spot_data(cached)
 
@@ -1183,19 +1194,23 @@ def collect_spot_data(logger: logging.Logger, cached: dict[str, Any] | None = No
         return cached_spot
 
     def _run() -> dict[str, Any]:
-        sources: list[tuple[str, Callable[[], Any]]] = [
-            ("spot_em", ak.stock_zh_a_spot_em),
-            ("spot_legacy", ak.stock_zh_a_spot),
+        sources: list[tuple[str, Callable[[], Any], str | None]] = [
+            ("spot_provider", fetch_provider_spot_snapshot, None),
+            ("spot_em", ak.stock_zh_a_spot_em, "spot_em"),
         ]
 
         errors: list[str] = []
-        for source, fetcher in sources:
+        for source, fetcher, fixed_parse_source in sources:
             try:
-                df = retry_fetch("spot_data", source, logger, fetcher)
-                parsed = parse_spot_dataframe(df, source)
+                fetched = retry_fetch("spot_data", source, logger, fetcher)
+                if isinstance(fetched, tuple) and len(fetched) == 2:
+                    df, parse_source = fetched
+                else:
+                    df, parse_source = fetched, fixed_parse_source or source
+                parsed = parse_spot_dataframe(df, parse_source)
                 logger.info(
                     "spot_data selected source=%s total=%s advancers=%s decliners=%s",
-                    source,
+                    parse_source,
                     parsed.get("total"),
                     parsed.get("advancers"),
                     parsed.get("decliners"),
