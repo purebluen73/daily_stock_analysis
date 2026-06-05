@@ -2288,86 +2288,6 @@
       "concept_in_mail_concepts": false,
       "updated_at": "2026-05-25"
     },
-    "300394": {
-      "code": "300394",
-      "name": "300394",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
-    "688347": {
-      "code": "688347",
-      "name": "688347",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
-    "301013": {
-      "code": "301013",
-      "name": "利和兴",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
-    "301377": {
-      "code": "301377",
-      "name": "301377",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
-    "300308": {
-      "code": "300308",
-      "name": "中际旭创",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
     "688260": {
       "code": "688260",
       "name": "昀冢科技",
@@ -2419,54 +2339,6 @@
     "301511": {
       "code": "301511",
       "name": "德福科技",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
-    "603986": {
-      "code": "603986",
-      "name": "603986",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
-    "002463": {
-      "code": "002463",
-      "name": "沪电股份",
-      "pool_type": "concept_momentum",
-      "entry_date": "2026-05-25",
-      "days_in_pool": 10,
-      "wyckoff_phase": "",
-      "is_demon": false,
-      "limit_up_count": 0,
-      "thresholds": {},
-      "last_decision": "",
-      "has_signal_today": false,
-      "last_signal_date": "",
-      "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
-    },
-    "300502": {
-      "code": "300502",
-      "name": "新易盛",
       "pool_type": "concept_momentum",
       "entry_date": "2026-05-25",
       "days_in_pool": 10,
@@ -2789,7 +2661,7 @@
       "name": "江海股份",
       "pool_type": "concept_momentum",
       "entry_date": "2026-05-27",
-      "days_in_pool": 8,
+      "days_in_pool": 9,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -2798,7 +2670,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688519": {
       "code": "688519",
@@ -2869,7 +2741,7 @@
       "name": "立昂微",
       "pool_type": "concept_momentum",
       "entry_date": "2026-05-27",
-      "days_in_pool": 8,
+      "days_in_pool": 9,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -2878,7 +2750,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688001": {
       "code": "688001",
@@ -3029,7 +2901,7 @@
       "name": "远东股份",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-01",
-      "days_in_pool": 2,
+      "days_in_pool": 4,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3038,14 +2910,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "600396": {
       "code": "600396",
       "name": "华电辽能",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-01",
-      "days_in_pool": 3,
+      "days_in_pool": 4,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3054,7 +2926,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "000002": {
       "code": "000002",
@@ -3173,7 +3045,7 @@
       "name": "华电能源",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-01",
-      "days_in_pool": 3,
+      "days_in_pool": 4,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3182,14 +3054,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "000636": {
       "code": "000636",
       "name": "风华高科",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-01",
-      "days_in_pool": 3,
+      "days_in_pool": 4,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3198,7 +3070,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "603618": {
       "code": "603618",
@@ -3237,7 +3109,7 @@
       "name": "亨通光电",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-01",
-      "days_in_pool": 3,
+      "days_in_pool": 4,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3246,7 +3118,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "600183": {
       "code": "600183",
@@ -3269,7 +3141,7 @@
       "name": "长飞光纤",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-01",
-      "days_in_pool": 3,
+      "days_in_pool": 4,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3278,7 +3150,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "300454": {
       "code": "300454",
@@ -3317,7 +3189,7 @@
       "name": "麦格米特",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-02",
-      "days_in_pool": 1,
+      "days_in_pool": 3,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3326,7 +3198,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "300408": {
       "code": "300408",
@@ -3381,7 +3253,7 @@
       "name": "工业富联",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-02",
-      "days_in_pool": 1,
+      "days_in_pool": 3,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3390,7 +3262,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "301563": {
       "code": "301563",
@@ -3413,7 +3285,7 @@
       "name": "东山精密",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-02",
-      "days_in_pool": 2,
+      "days_in_pool": 3,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3422,14 +3294,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688498": {
       "code": "688498",
       "name": "源杰科技",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-02",
-      "days_in_pool": 1,
+      "days_in_pool": 3,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3438,14 +3310,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "603678": {
       "code": "603678",
       "name": "火炬电子",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-02",
-      "days_in_pool": 1,
+      "days_in_pool": 3,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3454,7 +3326,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "603005": {
       "code": "603005",
@@ -3477,7 +3349,7 @@
       "name": "豫能控股",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-03",
-      "days_in_pool": 1,
+      "days_in_pool": 2,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3486,14 +3358,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "600578": {
       "code": "600578",
       "name": "京能电力",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-03",
-      "days_in_pool": 0,
+      "days_in_pool": 2,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3502,14 +3374,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "600584": {
       "code": "600584",
       "name": "长电科技",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-03",
-      "days_in_pool": 0,
+      "days_in_pool": 2,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3518,14 +3390,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "600255": {
       "code": "600255",
       "name": "鑫科材料",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-03",
-      "days_in_pool": 0,
+      "days_in_pool": 2,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3534,7 +3406,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-03"
+      "updated_at": "2026-06-05"
     },
     "301366": {
       "code": "301366",
@@ -3557,7 +3429,7 @@
       "name": "国瓷材料",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-03",
-      "days_in_pool": 1,
+      "days_in_pool": 2,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3566,7 +3438,7 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688515": {
       "code": "688515",
@@ -3605,7 +3477,7 @@
       "name": "华特气体",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-04",
-      "days_in_pool": 0,
+      "days_in_pool": 1,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3614,14 +3486,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "002491": {
       "code": "002491",
       "name": "通鼎互联",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-04",
-      "days_in_pool": 0,
+      "days_in_pool": 1,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3630,14 +3502,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688126": {
       "code": "688126",
       "name": "沪硅产业",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-04",
-      "days_in_pool": 0,
+      "days_in_pool": 1,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3646,14 +3518,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "600367": {
       "code": "600367",
       "name": "XD红星发",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-04",
-      "days_in_pool": 0,
+      "days_in_pool": 1,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3662,14 +3534,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688700": {
       "code": "688700",
       "name": "东威科技",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-04",
-      "days_in_pool": 0,
+      "days_in_pool": 1,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3678,14 +3550,14 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688308": {
       "code": "688308",
       "name": "欧科亿",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-04",
-      "days_in_pool": 0,
+      "days_in_pool": 1,
       "wyckoff_phase": "",
       "is_demon": false,
       "limit_up_count": 0,
@@ -3694,13 +3566,29 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
     },
     "688082": {
       "code": "688082",
       "name": "盛美上海",
       "pool_type": "concept_momentum",
       "entry_date": "2026-06-04",
+      "days_in_pool": 1,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "601208": {
+      "code": "601208",
+      "name": "东材科技",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
       "days_in_pool": 0,
       "wyckoff_phase": "",
       "is_demon": false,
@@ -3710,8 +3598,136 @@
       "has_signal_today": false,
       "last_signal_date": "",
       "concept_in_mail_concepts": false,
-      "updated_at": "2026-06-04"
+      "updated_at": "2026-06-05"
+    },
+    "688146": {
+      "code": "688146",
+      "name": "中船特气",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "001309": {
+      "code": "001309",
+      "name": "德明利",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "688766": {
+      "code": "688766",
+      "name": "普冉股份",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "688525": {
+      "code": "688525",
+      "name": "佰维存储",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "600522": {
+      "code": "600522",
+      "name": "中天科技",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "688008": {
+      "code": "688008",
+      "name": "澜起科技",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "688256": {
+      "code": "688256",
+      "name": "寒武纪",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
+    },
+    "688630": {
+      "code": "688630",
+      "name": "芯碁微装",
+      "pool_type": "concept_momentum",
+      "entry_date": "2026-06-05",
+      "days_in_pool": 0,
+      "wyckoff_phase": "",
+      "is_demon": false,
+      "limit_up_count": 0,
+      "thresholds": {},
+      "last_decision": "",
+      "has_signal_today": false,
+      "last_signal_date": "",
+      "concept_in_mail_concepts": false,
+      "updated_at": "2026-06-05"
     }
   },
-  "updated_at": "2026-06-04"
+  "updated_at": "2026-06-05"
 }
