@@ -96,6 +96,17 @@ def _parse_quote_datetime(value: Any, snapshot_dt: datetime) -> tuple[datetime |
     if raw in {"", "-", "--", "None", "null", "0"}:
         return None, "missing"
 
+    compact_digit_formats = {
+        14: "%Y%m%d%H%M%S",
+        12: "%Y%m%d%H%M",
+        8: "%Y%m%d",
+    }
+    if raw.isdigit() and len(raw) in compact_digit_formats:
+        try:
+            return datetime.strptime(raw, compact_digit_formats[len(raw)]), "parsed_compact"
+        except Exception:
+            pass
+
     try:
         if isinstance(value, (int, float)) or raw.isdigit():
             number = float(raw)
