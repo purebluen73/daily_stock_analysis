@@ -50,7 +50,10 @@ SCORE_TIE_GAP = 5
 TIE_TURNOVER_RATIO = 1.10
 EXTREME_TURNOVER_RATIO = 1.50
 WEAK_PRICE_PATTERNS = {"大跌", "放量大跌", "跌停"}
-SCHEMA_VERSION = 2
+CORE_MEMORY_WINDOW_DAYS = 15
+CORE_WATCH_MIN_AMOUNT_RATIO = 0.85
+CORE_WATCH_MIN_SCORE = 40
+SCHEMA_VERSION = 3
 
 log = logging.getLogger("quant_herd_daily")
 
@@ -783,7 +786,213 @@ def build_dual_failure_fallback(
     }
 
 
-def score_stock(stock: dict[str, Any], recent_l2_counts: dict[str, int]) -> dict[str, Any]:
+def _core_memory_age_band(age: int) -> str:
+    if age <= 5:
+        return "0-5"
+    if age <= 10:
+        return "6-10"
+    return "11-15"
+
+
+def _age_weighted_value(age: int, early: int, middle: int, late: int) -> int:
+    if age <= 5:
+        return early
+    if age <= 10:
+        return middle
+    return late
+
+
+def _normalize_core_memory(raw: Any, current_day_index: int) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for code, item in raw.items():
+        if not isinstance(item, dict):
+            continue
+        code_s = str(item.get("code") or code or "").strip()
+        if not code_s:
+            continue
+        try:
+            last_seen_day = int(item.get("last_seen_day_index"))
+        except (TypeError, ValueError):
+            continue
+        if current_day_index > 0 and current_day_index - last_seen_day > CORE_MEMORY_WINDOW_DAYS:
+            continue
+        out[code_s] = dict(item, code=code_s, last_seen_day_index=last_seen_day)
+    return out
+
+
+def _memory_event_priority(role: Any) -> int:
+    return {
+        "holding": 4,
+        "top1": 3,
+        "top2": 2,
+        "candidate": 1,
+    }.get(str(role or ""), 0)
+
+
+def _remember_core_event(
+    memory: dict[str, dict[str, Any]],
+    stock: dict[str, Any],
+    *,
+    role: str,
+    today: str,
+    day_index: int,
+    layer1_threshold: float,
+) -> None:
+    code = str(stock.get("code") or "").strip()
+    if not code:
+        return
+    existing = memory.get(code)
+    if (
+        isinstance(existing, dict)
+        and int(existing.get("last_seen_day_index", -9999) or -9999) == day_index
+        and _memory_event_priority(existing.get("last_seen_role")) > _memory_event_priority(role)
+    ):
+        return
+
+    latest_price = float(stock.get("latest_price", 0.0) or 0.0)
+    turnover_amount = float(stock.get("turnover_amount", 0.0) or 0.0)
+    amount_ratio = turnover_amount / layer1_threshold if layer1_threshold > 0 else 0.0
+    memory[code] = {
+        "code": code,
+        "name": str(stock.get("name") or ""),
+        "last_seen_date": today,
+        "last_seen_day_index": day_index,
+        "last_seen_role": role,
+        "last_seen_close": round(latest_price, 3),
+        "last_score": int(stock.get("score", 0) or 0),
+        "last_turnover_amount": round(turnover_amount, 2),
+        "last_amount_ratio": round(amount_ratio, 4),
+        "last_change_pct": round(float(stock.get("change_pct", 0.0) or 0.0), 2),
+    }
+
+
+def _bootstrap_core_memory_from_signals(current_day_index: int) -> dict[str, dict[str, Any]]:
+    memory: dict[str, dict[str, Any]] = {}
+    signal_dir = DATA_DIR / "quant_herd" / "signals"
+    if not signal_dir.exists():
+        return memory
+
+    for path in sorted(signal_dir.glob("*/latest.json"), key=lambda p: p.parent.name):
+        raw = _safe_read_json(path, {})
+        if not isinstance(raw, dict):
+            continue
+        state = raw.get("_state") if isinstance(raw.get("_state"), dict) else {}
+        try:
+            signal_day_index = int(state.get("day_index"))
+        except (TypeError, ValueError):
+            continue
+        if current_day_index > 0 and signal_day_index > current_day_index:
+            continue
+        if current_day_index > 0 and current_day_index - signal_day_index > CORE_MEMORY_WINDOW_DAYS:
+            continue
+        today = str(raw.get("date") or raw.get("trading_day") or path.parent.name)
+        market_context = raw.get("market_context") if isinstance(raw.get("market_context"), dict) else {}
+        layer1_threshold = float(market_context.get("layer1_threshold_yi", 60.0) or 60.0)
+        uni = raw.get("uniqueness") if isinstance(raw.get("uniqueness"), dict) else {}
+        holding = {str(x).strip() for x in raw.get("holding", []) if str(x).strip()}
+        for item in raw.get("layer2_candidates", []) or []:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "").strip()
+            if not code:
+                continue
+            role = "candidate"
+            if code in holding:
+                role = "holding"
+            elif code == str(uni.get("top1") or ""):
+                role = "top1"
+            elif code == str(uni.get("top2") or ""):
+                role = "top2"
+            _remember_core_event(
+                memory,
+                item,
+                role=role,
+                today=today,
+                day_index=signal_day_index,
+                layer1_threshold=layer1_threshold,
+            )
+    return _normalize_core_memory(memory, current_day_index)
+
+
+def _core_memory_adjustment(
+    stock: dict[str, Any],
+    memory_item: dict[str, Any] | None,
+    *,
+    day_index: int,
+    layer1_threshold: float,
+) -> dict[str, Any]:
+    if not isinstance(memory_item, dict):
+        return {"adjustment": 0, "reason": "new_no_memory", "memory": None}
+
+    try:
+        last_seen_day = int(memory_item.get("last_seen_day_index"))
+    except (TypeError, ValueError):
+        return {"adjustment": 0, "reason": "invalid_memory", "memory": None}
+
+    age = day_index - last_seen_day
+    if age <= 0 or age > CORE_MEMORY_WINDOW_DAYS:
+        return {"adjustment": 0, "reason": "memory_out_of_window", "memory": None}
+
+    latest_price = float(stock.get("latest_price", 0.0) or 0.0)
+    last_close = float(memory_item.get("last_seen_close", 0.0) or 0.0)
+    since_memory_ret = None
+    if latest_price > 0 and last_close > 0:
+        since_memory_ret = (latest_price / last_close - 1.0) * 100.0
+
+    change_pct = float(stock.get("change_pct", 0.0) or 0.0)
+    turnover_amount = float(stock.get("turnover_amount", 0.0) or 0.0)
+    amount_ratio = turnover_amount / layer1_threshold if layer1_threshold > 0 else 0.0
+    band = _core_memory_age_band(age)
+
+    adjustment = 0
+    reason = "memory_neutral"
+    if since_memory_ret is None:
+        reason = "memory_missing_price"
+    elif since_memory_ret <= -3.0 and change_pct <= 0.0:
+        adjustment = -10
+        reason = "failed_memory"
+    elif change_pct <= -2.0 and amount_ratio < 1.0:
+        adjustment = -6
+        reason = "weak_below_bar"
+    elif amount_ratio >= 1.50 and change_pct >= 5.0 and since_memory_ret >= 5.0:
+        adjustment = _age_weighted_value(age, 10, 8, 6)
+        reason = "strong_main_core"
+    elif amount_ratio >= 1.25 and change_pct >= 2.0 and since_memory_ret >= 3.0:
+        adjustment = _age_weighted_value(age, 6, 5, 4)
+        reason = "main_core_continue"
+    elif amount_ratio >= 0.90 and change_pct >= 5.0 and since_memory_ret >= 5.0:
+        adjustment = _age_weighted_value(age, 4, 3, 2)
+        reason = "second_wave_core"
+    elif amount_ratio >= 0.85 and change_pct >= 3.0 and since_memory_ret > 0.0:
+        adjustment = 1
+        reason = "watch_core"
+
+    return {
+        "adjustment": adjustment,
+        "reason": reason,
+        "memory": {
+            "last_seen_date": memory_item.get("last_seen_date", ""),
+            "last_seen_day_index": last_seen_day,
+            "age_days": age,
+            "age_band": band,
+            "last_seen_role": memory_item.get("last_seen_role", ""),
+            "last_seen_close": round(last_close, 3),
+            "since_memory_return_pct": None if since_memory_ret is None else round(since_memory_ret, 2),
+            "amount_ratio": round(amount_ratio, 4),
+        },
+    }
+
+
+def score_stock(
+    stock: dict[str, Any],
+    recent_l2_counts: dict[str, int],
+    *,
+    core_memory: dict[str, dict[str, Any]] | None = None,
+    day_index: int = 0,
+    layer1_threshold: float = 60.0,
+) -> dict[str, Any]:
     code = stock.get("code", "")
     tr = float(stock.get("turnover_rate", 0.0) or 0.0)
     cap = float(stock.get("float_cap", 0.0) or 0.0)
@@ -805,10 +1014,21 @@ def score_stock(stock: dict[str, Any], recent_l2_counts: dict[str, int]) -> dict
         "跌停": 1,
     }.get(pattern, 2)
 
-    repeat = int(recent_l2_counts.get(code, 0))
-    penalty = -15 if repeat >= 4 else (-8 if repeat >= 2 else 0)
+    memory_adjustment = _core_memory_adjustment(
+        stock,
+        (core_memory or {}).get(str(code).strip()),
+        day_index=day_index,
+        layer1_threshold=layer1_threshold,
+    )
+    adjustment = int(memory_adjustment.get("adjustment", 0) or 0)
+    if memory_adjustment.get("reason") == "new_no_memory":
+        repeat = int(recent_l2_counts.get(code, 0))
+        adjustment = -15 if repeat >= 4 else (-8 if repeat >= 2 else 0)
+        if adjustment:
+            memory_adjustment["reason"] = "legacy_repeat_penalty"
 
-    total = tr_score + cap_score + vr_score + pp_score + penalty
+    base_score = tr_score + cap_score + vr_score + pp_score
+    total = base_score + adjustment
     out = dict(stock)
     out["score"] = int(total)
     out["breakdown"] = {
@@ -816,9 +1036,37 @@ def score_stock(stock: dict[str, Any], recent_l2_counts: dict[str, int]) -> dict
         "float_cap": cap_score,
         "volume_ratio": vr_score,
         "price_pattern": pp_score,
-        "repeat_penalty": penalty,
+        "base_score": base_score,
+        "repeat_penalty": adjustment,
+        "repeat_adjustment": adjustment,
+        "repeat_reason": memory_adjustment.get("reason", ""),
+        "core_memory": memory_adjustment.get("memory"),
     }
     return out
+
+
+def _serialize_signal_stock(stock: dict[str, Any]) -> dict[str, Any]:
+    breakdown = stock.get("breakdown") if isinstance(stock.get("breakdown"), dict) else {}
+    memory = breakdown.get("core_memory") if isinstance(breakdown.get("core_memory"), dict) else None
+    return {
+        "code": stock.get("code", ""),
+        "name": stock.get("name", ""),
+        "latest_price": round(float(stock.get("latest_price", 0.0) or 0.0), 3),
+        "turnover_amount": round(float(stock.get("turnover_amount", 0.0) or 0.0), 2),
+        "turnover_rate": round(float(stock.get("turnover_rate", 0.0) or 0.0), 2),
+        "float_cap": round(float(stock.get("float_cap", 0.0) or 0.0), 2),
+        "volume_ratio": round(float(stock.get("volume_ratio", 0.0) or 0.0), 2),
+        "change_pct": round(float(stock.get("change_pct", 0.0) or 0.0), 2),
+        "price_pattern": stock.get("price_pattern", ""),
+        "market": stock.get("market", ""),
+        "score": int(stock.get("score", 0) or 0),
+        "repeat_adjustment": int(breakdown.get("repeat_adjustment", 0) or 0),
+        "repeat_reason": str(breakdown.get("repeat_reason", "")),
+        "amount_ratio": round(float((memory or {}).get("amount_ratio", 0.0) or 0.0), 4),
+        "core_memory": memory,
+        "breakdown": breakdown,
+        "_field_sources": stock.get("_field_sources", {}),
+    }
 
 
 def apply_uniqueness(scored: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1150,6 +1398,11 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     lines.append("## Top 20 候选股")
     cand_rows = []
     for s in top20:
+        breakdown = s.get("breakdown") if isinstance(s.get("breakdown"), dict) else {}
+        memory = breakdown.get("core_memory") if isinstance(breakdown.get("core_memory"), dict) else {}
+        memory_note = ""
+        if memory:
+            memory_note = f"{memory.get('last_seen_role', '')}@{memory.get('age_days', '')}d"
         cand_rows.append([
             s.get("code", ""),
             s.get("name", ""),
@@ -1158,12 +1411,38 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
             s.get("volume_ratio", 0.0),
             s.get("change_pct", 0.0),
             s.get("score", 0),
+            breakdown.get("repeat_adjustment", 0),
+            memory_note,
             s.get("price_pattern", ""),
         ])
     lines.append(_build_md_table(
-        ["代码", "名称", "成交额(亿)", "换手率", "量比", "涨跌幅", "分数", "价格形态"],
+        ["代码", "名称", "成交额(亿)", "换手率", "量比", "涨跌幅", "分数", "加减分", "核心记忆", "价格形态"],
         cand_rows,
     ))
+    lines.append("")
+
+    core_watchlist = list(signal_data.get("core_watchlist", []))
+    lines.append("## 核心记忆观察")
+    if core_watchlist:
+        watch_rows = []
+        for s in core_watchlist[:10]:
+            memory = s.get("core_memory") if isinstance(s.get("core_memory"), dict) else {}
+            watch_rows.append([
+                s.get("code", ""),
+                s.get("name", ""),
+                s.get("score", 0),
+                s.get("repeat_adjustment", 0),
+                s.get("amount_ratio", 0.0),
+                s.get("change_pct", 0.0),
+                f"{memory.get('last_seen_role', '')}@{memory.get('age_days', '')}d",
+                s.get("repeat_reason", ""),
+            ])
+        lines.append(_build_md_table(
+            ["代码", "名称", "观察分", "加减分", "成交额/阈值", "涨跌幅", "核心记忆", "原因"],
+            watch_rows,
+        ))
+    else:
+        lines.append("- 暂无二线核心观察。")
     lines.append("")
 
     lines.append("## 选择说明")
@@ -1339,6 +1618,9 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
         if not isinstance(recent_l2_history, list):
             recent_l2_history = []
         day_index_raw = int(state.get("day_index", 0) or 0)
+        day_index = day_index_raw + 1
+        core_memory = _bootstrap_core_memory_from_signals(day_index_raw)
+        core_memory.update(_normalize_core_memory(state.get("core_memory"), day_index_raw))
 
         all_stocks, source_name, source_attempts, eastmoney_partial, repair_counts = fetch_market_snapshot_with_fallback()
         snapshot_dt = datetime.now()
@@ -1373,6 +1655,7 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
             "last_exit": last_exit,
             "recent_l2_history": recent_l2_history,
             "day_index": day_index_raw,
+            "core_memory": core_memory,
         }
 
         if not all_stocks:
@@ -1385,6 +1668,7 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
         hs300_codes = load_hs300_codes()
         market_context = compute_market_context(all_stocks, hs300_codes)
         layer1_threshold = float(market_context.get("layer1_threshold_yi", 60.0) or 60.0)
+        all_stocks_by_code = {str(s.get("code") or "").strip(): s for s in all_stocks if str(s.get("code") or "").strip()}
 
         layer1 = [
             s for s in all_stocks
@@ -1402,13 +1686,42 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
 
         scored = []
         for s in layer1:
-            rs = score_stock(s, recent_l2_counts)
+            rs = score_stock(
+                s,
+                recent_l2_counts,
+                core_memory=core_memory,
+                day_index=day_index,
+                layer1_threshold=layer1_threshold,
+            )
             if rs["score"] >= SCORE_THRESHOLD:
                 scored.append(rs)
 
         uni = apply_uniqueness(scored)
+        scored_codes = {str(s.get("code") or "").strip() for s in scored if str(s.get("code") or "").strip()}
+        core_watchlist = []
+        for s in all_stocks:
+            code = str(s.get("code") or "").strip()
+            if not code or code in scored_codes or code in hs300_codes or code not in core_memory:
+                continue
+            turnover_amount = float(s.get("turnover_amount", 0.0) or 0.0)
+            amount_ratio = turnover_amount / layer1_threshold if layer1_threshold > 0 else 0.0
+            if amount_ratio < CORE_WATCH_MIN_AMOUNT_RATIO:
+                continue
+            watched = score_stock(
+                s,
+                recent_l2_counts,
+                core_memory=core_memory,
+                day_index=day_index,
+                layer1_threshold=layer1_threshold,
+            )
+            if int(watched.get("score", 0) or 0) >= CORE_WATCH_MIN_SCORE:
+                core_watchlist.append(watched)
+        core_watchlist = sorted(
+            core_watchlist,
+            key=lambda x: (int(x.get("score", 0) or 0), float(x.get("turnover_amount", 0.0) or 0.0)),
+            reverse=True,
+        )
 
-        day_index = day_index_raw + 1
         old_holding = list(holding)
         signal, holding = determine_signal(uni, scored, holding, prev_signal, last_exit, day_index, cooldown_days=3)
 
@@ -1426,12 +1739,56 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
         if len(recent_l2_history) > 15:
             recent_l2_history = recent_l2_history[-15:]
 
+        top1_code = str(uni.get("top1") or "")
+        top2_code = str(uni.get("top2") or "")
+        holding_set = {str(x).strip() for x in holding if str(x).strip()}
+        for s in scored:
+            code = str(s.get("code") or "").strip()
+            role = "candidate"
+            if code in holding_set:
+                role = "holding"
+            elif code == top1_code:
+                role = "top1"
+            elif code == top2_code:
+                role = "top2"
+            _remember_core_event(
+                core_memory,
+                s,
+                role=role,
+                today=today,
+                day_index=day_index,
+                layer1_threshold=layer1_threshold,
+            )
+        for code in holding_set:
+            if code in scored_codes:
+                continue
+            stock = all_stocks_by_code.get(code)
+            if not stock:
+                continue
+            held_score = score_stock(
+                stock,
+                recent_l2_counts,
+                core_memory=core_memory,
+                day_index=day_index,
+                layer1_threshold=layer1_threshold,
+            )
+            _remember_core_event(
+                core_memory,
+                held_score,
+                role="holding",
+                today=today,
+                day_index=day_index,
+                layer1_threshold=layer1_threshold,
+            )
+        core_memory = _normalize_core_memory(core_memory, day_index)
+
         state_out = {
             "last_updated": today,
             "holding": holding,
             "prev_signal": signal,
             "last_exit": last_exit,
             "recent_l2_history": recent_l2_history,
+            "core_memory": core_memory,
             "day_index": day_index,
         }
 
@@ -1446,27 +1803,11 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
             "signal": signal,
             "holding": holding,
             "prev_holding": old_holding,
-            "layer2_candidates": [
-                {
-                    "code": s.get("code", ""),
-                    "name": s.get("name", ""),
-                    "latest_price": round(float(s.get("latest_price", 0.0) or 0.0), 3),
-                    "turnover_amount": round(float(s.get("turnover_amount", 0.0) or 0.0), 2),
-                    "turnover_rate": round(float(s.get("turnover_rate", 0.0) or 0.0), 2),
-                    "float_cap": round(float(s.get("float_cap", 0.0) or 0.0), 2),
-                    "volume_ratio": round(float(s.get("volume_ratio", 0.0) or 0.0), 2),
-                    "change_pct": round(float(s.get("change_pct", 0.0) or 0.0), 2),
-                    "price_pattern": s.get("price_pattern", ""),
-                    "market": s.get("market", ""),
-                    "score": int(s.get("score", 0) or 0),
-                    "breakdown": s.get("breakdown", {}),
-                    "_field_sources": s.get("_field_sources", {}),
-                }
-                for s in layer2_for_signal
-            ],
+            "layer2_candidates": [_serialize_signal_stock(s) for s in layer2_for_signal],
+            "core_watchlist": [_serialize_signal_stock(s) for s in core_watchlist[:20]],
             "uniqueness": uni,
             "prev_signal": prev_signal,
-            "strategy_version": "V3",
+            "strategy_version": "V4-core-memory",
             "_source": source_name,
             "_source_attempts": source_attempts,
             "_stale": False,
