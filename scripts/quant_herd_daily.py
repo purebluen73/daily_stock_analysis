@@ -1491,11 +1491,34 @@ def _build_telegram_caption(signal_data: dict[str, Any]) -> str:
     uni = signal_data.get("uniqueness", {}) or {}
     ratio = uni.get("ratio")
     ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
+    adjusted = []
+    for s in list(signal_data.get("layer2_candidates", []))[:8]:
+        if not isinstance(s, dict):
+            continue
+        adj = int(s.get("repeat_adjustment", 0) or 0)
+        memory = s.get("core_memory") if isinstance(s.get("core_memory"), dict) else {}
+        if adj or memory:
+            sign = "+" if adj > 0 else ""
+            adjusted.append(f"{s.get('name', '')}{sign}{adj}")
+        if len(adjusted) >= 2:
+            break
+    watched = []
+    for s in list(signal_data.get("core_watchlist", []))[:2]:
+        if isinstance(s, dict):
+            watched.append(f"{s.get('name', '')}{s.get('score', 0)}")
+
+    extra_lines = []
+    if adjusted:
+        extra_lines.append("Adj: " + ", ".join(adjusted))
+    if watched:
+        extra_lines.append("Watch: " + ", ".join(watched))
+    extra_text = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
     return (
         f"[Quant Herd {snapshot_type}]{flag_text} {sig} | {signal_data.get('date', '')}\n"
         f"{snapshot_label} | {lag_text}\n"
         f"Top1: {uni.get('top1_name', '')}({uni.get('top1', '')})\n"
         f"Amount: {float(uni.get('top1_amount', 0.0) or 0.0):.1f}亿 | Ratio: {ratio_text}"
+        f"{extra_text}"
     )
 
 
@@ -1584,6 +1607,8 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
 
     notify_status = send_tg_document(signal_data, cfg, final_report_path)
     signal_data["notify_status"] = notify_status
+    report_md = build_markdown_report(signal_data)
+    _atomic_write_text(final_report_path, report_md)
 
     signal_data["archive_path"] = str(signal_archive_path)
     final_signal_path = _exclusive_write_json(signal_archive_path, signal_data)
