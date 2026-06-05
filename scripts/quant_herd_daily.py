@@ -38,8 +38,17 @@ EASTMONEY_HEADERS = {
 EASTMONEY_URL_PUSH2_DELAY = "https://push2delay.eastmoney.com/api/qt/clist/get"
 EASTMONEY_URL_PUSH2 = "https://push2.eastmoney.com/api/qt/clist/get"
 SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
+TENCENT_QT_URL = "https://qt.gtimg.cn/q="
 EASTMONEY_FIELDS = "f12,f14,f13,f2,f3,f8,f21,f6,f10,f124"
 EASTMONEY_HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+TENCENT_BATCH_SIZE = 120
+TENCENT_HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
+TENCENT_SYMBOL_RANGES = (
+    ("sh", 600000, 609999),
+    ("sh", 688000, 689999),
+    ("sz", 0, 3999),
+    ("sz", 300000, 309999),
+)
 
 SCORE_THRESHOLD = 50
 UNIQUENESS_RATIO = 1.3
@@ -337,6 +346,7 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
     row_count = len(rows or [])
     missing_code_or_name = 0
     positive_turnover_count = 0
+    positive_volume_ratio_count = 0
     total_turnover_yi = 0.0
     shenzhen_rows = 0
     for s in rows or []:
@@ -347,6 +357,8 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
         ta = float(s.get("turnover_amount", 0.0) or 0.0)
         if ta > 0:
             positive_turnover_count += 1
+        if float(s.get("volume_ratio", 0.0) or 0.0) > 0:
+            positive_volume_ratio_count += 1
         total_turnover_yi += max(0.0, ta)
         symbol = str(s.get("symbol") or "")
         if symbol.startswith("SZ"):
@@ -354,9 +366,10 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
 
     missing_rate = (missing_code_or_name / row_count) if row_count else 1.0
     coverage = (positive_turnover_count / row_count) if row_count else 0.0
+    volume_ratio_coverage = (positive_volume_ratio_count / row_count) if row_count else 0.0
 
     gate_pass = False
-    if gate_type == "eastmoney":
+    if gate_type in {"eastmoney", "tencent"}:
         gate_pass = (
             row_count >= 3000
             and missing_rate == 0.0
@@ -364,6 +377,8 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
             and 3000.0 <= total_turnover_yi <= 80000.0
             and shenzhen_rows > 0
         )
+        if gate_type == "tencent":
+            gate_pass = gate_pass and volume_ratio_coverage >= 0.80
     elif gate_type == "degraded":
         gate_pass = (
             row_count >= 2500
@@ -383,6 +398,7 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
             "code_or_name_missing_rate": round(missing_rate, 6),
         },
         "positive_turnover_coverage": round(coverage, 6),
+        "positive_volume_ratio_coverage": round(volume_ratio_coverage, 6),
         "shenzhen_rows": shenzhen_rows,
         "quality_gate_passed": bool(gate_pass),
         "gate_profile": gate_type,
@@ -522,6 +538,126 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
     return out
 
 
+def _tencent_symbol_from_stock(row: dict[str, Any]) -> str:
+    code = str(row.get("code") or "").strip()
+    symbol = str(row.get("symbol") or "").strip()
+    if not code or len(code) != 6:
+        return ""
+    if symbol.startswith("SH"):
+        return f"sh{code}"
+    if symbol.startswith("SZ"):
+        return f"sz{code}"
+    if code.startswith(("6", "9")):
+        return f"sh{code}"
+    if code.startswith(("0", "3")):
+        return f"sz{code}"
+    return ""
+
+
+def _parse_tencent_quote_line(line: str) -> dict[str, Any] | None:
+    text = str(line or "").strip().rstrip(";")
+    if not text.startswith("v_") or "=\"" not in text:
+        return None
+    symbol_key = text.split("=", 1)[0][2:].strip().lower()
+    raw = text.split("=\"", 1)[1].rsplit("\"", 1)[0]
+    fields = raw.split("~")
+    if len(fields) < 50:
+        return None
+    code = str(fields[2] or "").strip()
+    name = str(fields[1] or "").strip()
+    if not code or len(code) != 6 or not name:
+        return None
+    if symbol_key.startswith("sh"):
+        symbol = f"SH{code}"
+        market = "SH"
+    elif symbol_key.startswith("sz"):
+        symbol = f"SZ{code}"
+        market = "SZ"
+    else:
+        return None
+
+    latest_price = to_float(fields[3])
+    change_pct = to_float(fields[32])
+    turnover_rate = to_float(fields[38])
+    turnover_amount = to_float(fields[37]) / 10000.0  # Tencent field 37 is turnover amount in 10k CNY.
+    float_cap = to_float(fields[45])
+    volume_ratio = to_float(fields[49])
+
+    return {
+        "code": code,
+        "name": name,
+        "symbol": symbol,
+        "market": market,
+        "latest_price": latest_price,
+        "change_pct": change_pct,
+        "turnover_rate": max(turnover_rate, 0.0),
+        "float_cap": max(float_cap, 0.0),
+        "turnover_amount": max(turnover_amount, 0.0),
+        "volume_ratio": max(volume_ratio, 0.0),
+        "price_pattern": _price_pattern_v2(change_pct, volume_ratio, code, name),
+        "quote_time_raw": fields[30],
+        "tencent_timestamp": fields[30],
+        "_field_sources": {
+            "code": "tencent_qt",
+            "name": "tencent_qt",
+            "symbol": "tencent_qt",
+            "market": "tencent_qt",
+            "latest_price": "tencent_qt",
+            "change_pct": "tencent_qt",
+            "turnover_rate": "tencent_qt",
+            "float_cap": "tencent_qt",
+            "turnover_amount": "tencent_qt",
+            "volume_ratio": "tencent_qt",
+            "price_pattern": "derived",
+        },
+    }
+
+
+def _generate_tencent_symbol_universe() -> list[str]:
+    symbols: list[str] = []
+    for prefix, start, end in TENCENT_SYMBOL_RANGES:
+        for n in range(start, end + 1):
+            symbols.append(f"{prefix}{n:06d}")
+    return symbols
+
+
+def fetch_tencent_snapshot_from_universe(universe_rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    symbols: list[str] = []
+    if universe_rows is None:
+        raw_symbols = _generate_tencent_symbol_universe()
+        for symbol in raw_symbols:
+            if symbol not in seen:
+                seen.add(symbol)
+                symbols.append(symbol)
+    else:
+        for row in universe_rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = _tencent_symbol_from_stock(row)
+            if not symbol or symbol in seen:
+                continue
+            seen.add(symbol)
+            symbols.append(symbol)
+
+    out: list[dict[str, Any]] = []
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://stockapp.finance.qq.com/"}
+    with httpx.Client(timeout=TENCENT_HTTP_TIMEOUT, headers=headers) as client:
+        for i in range(0, len(symbols), TENCENT_BATCH_SIZE):
+            batch = symbols[i:i + TENCENT_BATCH_SIZE]
+            if not batch:
+                continue
+            r = client.get(TENCENT_QT_URL + ",".join(batch))
+            r.raise_for_status()
+            text = r.content.decode("gbk", errors="replace")
+            for part in text.split(";\n"):
+                item = _parse_tencent_quote_line(part)
+                if item:
+                    out.append(item)
+            time.sleep(0.05)
+    return out
+
+
 def _is_valid_field_value(field: str, value: Any) -> bool:
     if field in {"name", "market"}:
         return isinstance(value, str) and bool(value.strip())
@@ -588,6 +724,22 @@ def _repair_fallback_with_partial(
 def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], dict[str, Any] | None, dict[str, int]]:
     attempts: list[dict[str, Any]] = []
     eastmoney_partial: dict[str, Any] | None = None
+
+    try:
+        started = time.monotonic()
+        tencent_rows = fetch_tencent_snapshot_from_universe()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        attempt = _build_source_attempt("tencent_qt_generated_universe", True, "", tencent_rows, "tencent", elapsed_ms=elapsed_ms)
+        attempts.append(attempt)
+        if attempt["quality_gate_passed"]:
+            log.info("herd_source=tencent_qt_generated_universe count=%d", len(tencent_rows))
+            return tencent_rows, "tencent_qt_generated_universe", attempts, eastmoney_partial, {}
+        log.warning("herd_source_gate_failed: source=tencent_qt_generated_universe row_count=%s", attempt.get("row_count"))
+    except Exception as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000.0 if "started" in locals() else None
+        err = _safe_error_text(exc)
+        attempts.append(_build_source_attempt("tencent_qt_generated_universe", False, err, [], "tencent", elapsed_ms=elapsed_ms))
+        log.warning("herd_source_exception: source=tencent_qt_generated_universe elapsed_ms=%s error=%s", round(elapsed_ms or 0.0), err)
 
     with httpx.Client(timeout=EASTMONEY_HTTP_TIMEOUT, headers=EASTMONEY_HEADERS) as client:
         ordered = [
@@ -1386,11 +1538,12 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
             a.get("total_turnover_yi", 0.0),
             (a.get("critical_missing") or {}).get("code_or_name_missing_rate", 1.0),
             a.get("positive_turnover_coverage", 0.0),
+            a.get("positive_volume_ratio_coverage", 0.0),
             round(float(a.get("elapsed_ms", 0.0) or 0.0) / 1000.0, 2),
             a.get("error", ""),
         ])
     lines.append(_build_md_table(
-        ["数据源", "成功", "质量门", "行数", "成交额(亿)", "代码/名称缺失率", "正成交额覆盖率", "耗时(s)", "错误"],
+        ["数据源", "成功", "质量门", "行数", "成交额(亿)", "代码/名称缺失率", "正成交额覆盖率", "量比覆盖率", "耗时(s)", "错误"],
         rows,
     ))
     lines.append("")
@@ -1669,7 +1822,7 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
             "positive_turnover_coverage": float(accepted_attempt.get("positive_turnover_coverage", 0.0) or 0.0),
             "source_attempts": source_attempts,
             "field_repair_counts": repair_counts,
-            "degraded_mode": source_name not in {"eastmoney_push2delay", "eastmoney_push2_follow_redirects"},
+            "degraded_mode": source_name not in {"tencent_qt_generated_universe", "eastmoney_push2delay", "eastmoney_push2_follow_redirects"},
             "eastmoney_partial_available": bool(eastmoney_partial and eastmoney_partial.get("map")),
         }
 
@@ -1853,6 +2006,8 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     args = parse_args()
     try:
         result = run_daily(snapshot_type=args.snapshot_type)
