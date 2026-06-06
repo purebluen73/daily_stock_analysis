@@ -605,6 +605,13 @@ class FusionStrategy:
         **🤖 历史复盘警告**: {_evo_warning if _evo_warning else "无历史警告"}
         **个股前科**: {_stock_memory_info}
 
+        **【第五层A：复盘纠偏纪律 (Pressure Discipline)】**
+        来自近期复盘的高频错误：弱市/分歧/缩量环境中，早盘高乖离放量、压力位试盘、非核心票弱转强，常被误判为 BUY，午后容易量能递减回落。
+        - 若 market_sentiment 含“分歧/缩量/风险/不接力/砸盘/退潮”，且 identity 为 🐛跟风杂毛 或 个股前科含“高乖离/压力/不追/非主线”，默认降级为 WAIT。
+        - 在上述环境下，BUY 只能作为例外：必须明确满足“identity 不是跟风杂毛 + 放量站稳 reclaim_price 或 breakout_confirm_price + 不是单根急拉 + 未出现量能递减/高乖离诱多”，并在 reason 中写清楚站稳证据。
+        - 不能把“放量”单独当成确认；必须区分“有效站稳/缩量锁仓”与“高乖离脉冲/压力试盘”。分不清时输出 WAIT。
+        - 例外保留：若非主线但高开后不回落、持续强横盘或封板附近锁量，允许按 independent_alpha 重判，但必须说明“未回落 + 承接锁定 + 不只是放量冲高”。
+
         **盘口数据 (500-Day)**
         ```csv
         {history_csv}
