@@ -33,7 +33,8 @@ REVIEW_BOOST_REPORTS_DIR = REPORTS_DIR / "review_boost"
 
 MARKET_TZ = dt.timezone(dt.timedelta(hours=8))
 DEFAULT_MAX_RUNTIME_SEC = 3600
-DEFAULT_LLM_TIMEOUT = 180
+DEFAULT_LLM_TIMEOUT = 900
+DEFAULT_LLM_MAX_RETRIES = 1
 EVAL_TRADING_DAYS = 3
 PROMPT_ARTICLE_MAX_CHARS = 2000
 PROMPT_CONCEPTS_MAX_CHARS = 2000
@@ -98,6 +99,22 @@ def cfg_positive_int(cfg: dict, key: str, default: int) -> int:
         return val if val > 0 else default
     except (ValueError, TypeError):
         return default
+
+
+def cfg_non_negative_int(cfg: dict, key: str, default: int) -> int:
+    raw = cfg_get(cfg, key, str(default))
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except (ValueError, TypeError):
+        return default
+
+
+def parse_market_date(raw: str) -> dt.date:
+    try:
+        return dt.datetime.strptime(raw, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("date must use YYYY-MM-DD") from exc
 
 
 # === Trading Day Utilities ===
@@ -678,10 +695,15 @@ def save_review_boost(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Review Boost: evaluate evening review prediction accuracy.")
     parser.add_argument("--dry-run", action="store_true", help="Print output instead of saving.")
+    parser.add_argument(
+        "--date",
+        type=parse_market_date,
+        help="Evaluation date in YYYY-MM-DD; defaults to the current market date.",
+    )
     args = parser.parse_args()
 
     started_at = time.monotonic()
-    today = dt.datetime.now(MARKET_TZ).date()
+    today = args.date or dt.datetime.now(MARKET_TZ).date()
     today_str = today.strftime("%Y-%m-%d")
 
     logger.info("Review boost started for %s (dry_run=%s)", today_str, args.dry_run)
@@ -698,6 +720,8 @@ def main() -> int:
     tg_bot_token = cfg_get(runtime_cfg, "TG_BOT_TOKEN")
     tg_chat_id = cfg_get(runtime_cfg, "TG_CHAT_ID")
     max_runtime_sec = cfg_positive_int(runtime_cfg, "REVIEW_BOOST_MAX_RUNTIME_SEC", DEFAULT_MAX_RUNTIME_SEC)
+    llm_timeout_limit = cfg_positive_int(runtime_cfg, "REVIEW_BOOST_LLM_TIMEOUT_SEC", DEFAULT_LLM_TIMEOUT)
+    llm_max_retries = cfg_non_negative_int(runtime_cfg, "REVIEW_BOOST_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES)
     deadline = started_at + max_runtime_sec
 
     if not all([llm_base_url, llm_api_key, llm_model]):
@@ -720,11 +744,23 @@ def main() -> int:
             logger.warning("Budget exhausted before LLM call (remaining=%.1fs). Exiting.", remaining)
             return 0
 
-        llm_timeout = min(DEFAULT_LLM_TIMEOUT, remaining - 30)
-        logger.info("LLM timeout set to %.0fs (remaining=%.0fs)", llm_timeout, remaining)
+        attempt_count = max(1, llm_max_retries + 1)
+        budgeted_timeout = max(30.0, (remaining - 30) / attempt_count)
+        llm_timeout = min(float(llm_timeout_limit), budgeted_timeout)
+        logger.info(
+            "LLM timeout set to %.0fs (remaining=%.0fs, max_retries=%d)",
+            llm_timeout,
+            remaining,
+            llm_max_retries,
+        )
 
         user_prompt = build_eval_prompt(pairs)
-        client = OpenAI(base_url=llm_base_url, api_key=llm_api_key, timeout=llm_timeout)
+        client = OpenAI(
+            base_url=llm_base_url,
+            api_key=llm_api_key,
+            timeout=llm_timeout,
+            max_retries=llm_max_retries,
+        )
 
         logger.info("Calling LLM for evaluation...")
         response = client.chat.completions.create(
