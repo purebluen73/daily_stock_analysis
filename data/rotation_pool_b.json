@@ -1,22 +1,3878 @@
 {
-  "trade_date": "2026-06-10",
-  "generated_at": "2026-06-10 21:02:51",
-  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-06-10.json",
+  "trade_date": "2026-06-11",
+  "generated_at": "2026-06-11 21:05:32",
+  "source_report": "/opt/daily_stock_analysis/reports/evening_review/2026-06-11.json",
   "meta_schema_version": "evening_review.v2.1",
-  "operability_status": "non_actionable",
+  "operability_status": "actionable",
   "operability_summary": {
-    "tradable_count": 3,
+    "tradable_count": 6,
     "observe_only_count": 0,
     "rejected_count": 0
   },
-  "pool": [],
-  "all_candidates": [],
-  "allowlist_size": 0,
+  "pool": [
+    {
+      "code": "002971",
+      "name": "和远气体",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 2,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看3板承接质量，只有板块继续扩散且封单稳定，才算情绪延续",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "工业气体",
+        "氦气概念",
+        "有机硅概念"
+      ],
+      "identity": "工业气体情绪龙兼趋势中军",
+      "theme": "工业气体/有机硅概念"
+    },
+    {
+      "code": "600500",
+      "name": "中化国际",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 2,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看3板能否带动二板以上梯队继续晋级",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "昨日打二板以上表现"
+      ],
+      "identity": "连板情绪观察",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "603065",
+      "name": "XD宿迁联",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 2,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看3板换手承接，必须有梯队助攻才有继续观察价值",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "昨日打二板以上表现"
+      ],
+      "identity": "连板情绪观察",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Wyckoff Phase C-D",
+      "stop_loss": null,
+      "target": "看次日能否保持强势承接，并带动材料端补涨",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "高带宽内存",
+        "磷化工"
+      ],
+      "identity": "材料端情绪兼容量观察",
+      "theme": "高带宽内存/磷化工"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看PVDF概念能否从单票封板走向板块扩散",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "PVDF概念"
+      ],
+      "identity": "PVDF辨识度龙头",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "603155",
+      "name": "新亚强",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Wyckoff Phase C-D",
+      "stop_loss": null,
+      "target": "看有机硅能否脱离工业气体影子，形成独立补涨",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "有机硅概念"
+      ],
+      "identity": "有机硅情绪观察",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "688268",
+      "name": "华特气体",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688146",
+      "name": "中船特气",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688548",
+      "name": "广钢气体",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.96,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "氦气概念"
+    },
+    {
+      "code": "300903",
+      "name": "科翔股份",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "反转股"
+    },
+    {
+      "code": "002636",
+      "name": "金安国纪",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "300209",
+      "name": "行云科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "纳米银"
+    },
+    {
+      "code": "000823",
+      "name": "超声电子",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "纳米银"
+    },
+    {
+      "code": "688549",
+      "name": "中巨芯-U",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "300346",
+      "name": "南大光电",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.86,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "第四代半导体"
+    },
+    {
+      "code": "688167",
+      "name": "炬光科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.82,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "光刻机(胶)"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "capacity_core",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688545",
+      "name": "兴福电子",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "300263",
+      "name": "隆华科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "capacity_core",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "300236",
+      "name": "上海新阳",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600160",
+      "name": "XD巨化股",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600498",
+      "name": "烽火通信",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "300747",
+      "name": "锐科激光",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "688268",
+      "name": "华特气体",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688548",
+      "name": "广钢气体",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.96,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "氦气概念"
+    },
+    {
+      "code": "002971",
+      "name": "和远气体",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "688661",
+      "name": "和林微纳",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "反转股"
+    },
+    {
+      "code": "301468",
+      "name": "博盈特焊",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "反转股"
+    },
+    {
+      "code": "600500",
+      "name": "中化国际",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "000048",
+      "name": "京基智农",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "603065",
+      "name": "XD宿迁联",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "000823",
+      "name": "超声电子",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "纳米银"
+    },
+    {
+      "code": "300346",
+      "name": "南大光电",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.86,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "第四代半导体"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688545",
+      "name": "兴福电子",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "300263",
+      "name": "隆华科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "603324",
+      "name": "盛剑科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "600459",
+      "name": "贵研铂业",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600160",
+      "name": "XD巨化股",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "300747",
+      "name": "锐科激光",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "603155",
+      "name": "新亚强",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "688268",
+      "name": "华特气体",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688146",
+      "name": "中船特气",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688548",
+      "name": "广钢气体",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.96,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "氦气概念"
+    },
+    {
+      "code": "688661",
+      "name": "和林微纳",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "反转股"
+    },
+    {
+      "code": "688010",
+      "name": "福光股份",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.82,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "光刻机(胶)"
+    },
+    {
+      "code": "301468",
+      "name": "博盈特焊",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "反转股"
+    },
+    {
+      "code": "688549",
+      "name": "中巨芯-U",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "300346",
+      "name": "南大光电",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.86,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "第四代半导体"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688545",
+      "name": "兴福电子",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "300263",
+      "name": "隆华科技",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "300209",
+      "name": "行云科技",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "纳米银"
+    },
+    {
+      "code": "002149",
+      "name": "西部材料",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "纳米银"
+    },
+    {
+      "code": "688035",
+      "name": "德邦科技",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.84,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "高带宽内存"
+    },
+    {
+      "code": "300505",
+      "name": "川金诺",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300236",
+      "name": "上海新阳",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600498",
+      "name": "烽火通信",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "688146",
+      "name": "中船特气",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "002971",
+      "name": "和远气体",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "catalyst",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "002636",
+      "name": "金安国纪",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "688549",
+      "name": "中巨芯-U",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "catalyst",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "catalyst",
+      "theme": "PVDF概念"
+    }
+  ],
+  "all_candidates": [
+    {
+      "code": "002971",
+      "name": "和远气体",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 2,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看3板承接质量，只有板块继续扩散且封单稳定，才算情绪延续",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "工业气体",
+        "氦气概念",
+        "有机硅概念"
+      ],
+      "identity": "工业气体情绪龙兼趋势中军",
+      "theme": "工业气体/有机硅概念"
+    },
+    {
+      "code": "600500",
+      "name": "中化国际",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 2,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看3板能否带动二板以上梯队继续晋级",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "昨日打二板以上表现"
+      ],
+      "identity": "连板情绪观察",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "603065",
+      "name": "XD宿迁联",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 2,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看3板换手承接，必须有梯队助攻才有继续观察价值",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "昨日打二板以上表现"
+      ],
+      "identity": "连板情绪观察",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Wyckoff Phase C-D",
+      "stop_loss": null,
+      "target": "看次日能否保持强势承接，并带动材料端补涨",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "高带宽内存",
+        "磷化工"
+      ],
+      "identity": "材料端情绪兼容量观察",
+      "theme": "高带宽内存/磷化工"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Wyckoff Phase D",
+      "stop_loss": null,
+      "target": "看PVDF概念能否从单票封板走向板块扩散",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "PVDF概念"
+      ],
+      "identity": "PVDF辨识度龙头",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "603155",
+      "name": "新亚强",
+      "pool_type": "concept_momentum",
+      "role": "emotion_dragon",
+      "score": 0.98,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 1,
+      "phase": "Wyckoff Phase C-D",
+      "stop_loss": null,
+      "target": "看有机硅能否脱离工业气体影子，形成独立补涨",
+      "valid_for_trading": true,
+      "reject_reasons": [],
+      "source_branches": [
+        "有机硅概念"
+      ],
+      "identity": "有机硅情绪观察",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "688268",
+      "name": "华特气体",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688146",
+      "name": "中船特气",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688548",
+      "name": "广钢气体",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.96,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "氦气概念"
+    },
+    {
+      "code": "300903",
+      "name": "科翔股份",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "反转股"
+    },
+    {
+      "code": "002636",
+      "name": "金安国纪",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "300209",
+      "name": "行云科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "纳米银"
+    },
+    {
+      "code": "000823",
+      "name": "超声电子",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "纳米银"
+    },
+    {
+      "code": "688549",
+      "name": "中巨芯-U",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "300346",
+      "name": "南大光电",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.86,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "第四代半导体"
+    },
+    {
+      "code": "688167",
+      "name": "炬光科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.82,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "光刻机(胶)"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "capacity_core",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688545",
+      "name": "兴福电子",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "300263",
+      "name": "隆华科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "capacity_core",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "300236",
+      "name": "上海新阳",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600160",
+      "name": "XD巨化股",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600498",
+      "name": "烽火通信",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "300747",
+      "name": "锐科激光",
+      "pool_type": "concept_momentum",
+      "role": "capacity_core",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "capacity_core",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "high_turnover_mainline",
+        "strong_40d_position"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "capacity_core",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "688268",
+      "name": "华特气体",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688548",
+      "name": "广钢气体",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.96,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "氦气概念"
+    },
+    {
+      "code": "002971",
+      "name": "和远气体",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "688661",
+      "name": "和林微纳",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "反转股"
+    },
+    {
+      "code": "301468",
+      "name": "博盈特焊",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "反转股"
+    },
+    {
+      "code": "600500",
+      "name": "中化国际",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "000048",
+      "name": "京基智农",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "603065",
+      "name": "XD宿迁联",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "000823",
+      "name": "超声电子",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "纳米银"
+    },
+    {
+      "code": "300346",
+      "name": "南大光电",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.86,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "第四代半导体"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688545",
+      "name": "兴福电子",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "300263",
+      "name": "隆华科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "603324",
+      "name": "盛剑科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "600459",
+      "name": "贵研铂业",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600160",
+      "name": "XD巨化股",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "300747",
+      "name": "锐科激光",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "trend_anchor",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "603155",
+      "name": "新亚强",
+      "pool_type": "concept_momentum",
+      "role": "trend_anchor",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "trend_anchor",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "main_trend_aligned",
+        "not_extreme_pre20"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "trend_anchor",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "688268",
+      "name": "华特气体",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688146",
+      "name": "中船特气",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688548",
+      "name": "广钢气体",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.96,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "氦气概念"
+    },
+    {
+      "code": "688661",
+      "name": "和林微纳",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "反转股"
+    },
+    {
+      "code": "688010",
+      "name": "福光股份",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.82,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "光刻机(胶)"
+    },
+    {
+      "code": "301468",
+      "name": "博盈特焊",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.94,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "反转股"
+    },
+    {
+      "code": "688549",
+      "name": "中巨芯-U",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "300346",
+      "name": "南大光电",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.86,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "第四代半导体"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "688545",
+      "name": "兴福电子",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "300263",
+      "name": "隆华科技",
+      "pool_type": "concept_momentum",
+      "role": "elastic_leader",
+      "score": 0.78,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "elastic_leader",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "strong_daily_elasticity",
+        "twenty_cm_capable"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "elastic_leader",
+      "theme": "尾气治理"
+    },
+    {
+      "code": "300209",
+      "name": "行云科技",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "纳米银"
+    },
+    {
+      "code": "002149",
+      "name": "西部材料",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.9,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "纳米银"
+    },
+    {
+      "code": "688035",
+      "name": "德邦科技",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.84,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "高带宽内存"
+    },
+    {
+      "code": "300505",
+      "name": "川金诺",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300236",
+      "name": "上海新阳",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "PVDF概念"
+    },
+    {
+      "code": "600498",
+      "name": "烽火通信",
+      "pool_type": "concept_momentum",
+      "role": "second_wave",
+      "score": 0.72,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "second_wave",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "lower_pre20",
+        "recovering_position",
+        "theme_continuation"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "second_wave",
+      "theme": "湖北自贸"
+    },
+    {
+      "code": "688146",
+      "name": "中船特气",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "002971",
+      "name": "和远气体",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.7,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "catalyst",
+      "theme": "有机硅概念"
+    },
+    {
+      "code": "002636",
+      "name": "金安国纪",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.92,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "昨日打二板以上表现"
+    },
+    {
+      "code": "688549",
+      "name": "中巨芯-U",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "002409",
+      "name": "雅克科技",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.76,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "catalyst",
+      "theme": "磷化工"
+    },
+    {
+      "code": "300666",
+      "name": "江丰电子",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.8,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer"
+      ],
+      "identity": "catalyst",
+      "theme": "中芯概念"
+    },
+    {
+      "code": "600378",
+      "name": "昊华科技",
+      "pool_type": "concept_momentum",
+      "role": "catalyst",
+      "score": 0.74,
+      "valid_for_pool": true,
+      "reject_reason": null,
+      "should_exit": false,
+      "concept_status": "ENTER",
+      "entry_date": "2026-06-11",
+      "days_in_pool": 0,
+      "has_signal_today": true,
+      "limit_up_count": 0,
+      "phase": "catalyst",
+      "stop_loss": null,
+      "target": null,
+      "valid_for_trading": true,
+      "reject_reasons": [
+        "report_context_signal"
+      ],
+      "source_branches": [
+        "concept_top_gainer",
+        "demon_stocks"
+      ],
+      "identity": "catalyst",
+      "theme": "PVDF概念"
+    }
+  ],
+  "allowlist_size": 32,
   "allowlist_sources": [
     "stock_mentions",
     "demon_stocks",
     "stock_roles",
     "mainline_candidate_book"
   ],
-  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 0}, 'recent_limit_up': {'executed': True, 'row_count': 94}}"
+  "mx_branch_coverage": "{'limit_up_streak': {'executed': True, 'row_count': 6}, 'recent_limit_up': {'executed': True, 'row_count': 15}}"
 }
