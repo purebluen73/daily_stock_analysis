@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Focused tests for dynamic price-threshold guardrails."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from llm_strategy import FusionStrategy  # noqa: E402
+
+
+class DynamicThresholdTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.strategy = FusionStrategy()
+        self.history_csv = "\n".join(
+            [
+                "date,open,high,low,close",
+                "2026-06-08,80.00,82.00,77.20,79.50",
+                "2026-06-09,79.50,83.40,78.10,80.00",
+                "2026-06-10,80.00,82.80,77.90,80.22",
+            ]
+        )
+
+    def test_breakout_confirm_price_is_capped_at_next_limit_up(self) -> None:
+        thresholds = self.strategy._build_dynamic_thresholds(
+            "002428",
+            "云南锗业",
+            {
+                "current_price": 80.22,
+                "support_levels": [76.00],
+                "resistance_levels": [90.24],
+                "semantic_tags": {},
+                "is_demon": False,
+                "volume_ratio": 1.0,
+                "volume_ratio_5d": 1.0,
+            },
+            self.history_csv,
+        )
+
+        self.assertEqual(thresholds["breakout_confirm_price"], 88.24)
+        self.assertTrue(thresholds["_meta"]["price_anchor_capped"])
+        self.assertGreater(thresholds["_meta"]["raw_breakout_confirm_price"], 88.24)
+        self.assertIn("涨停上限88.24", thresholds["price_anchor_note"])
+
+    def test_breakout_confirm_price_is_not_capped_inside_next_limit_up(self) -> None:
+        thresholds = self.strategy._build_dynamic_thresholds(
+            "002428",
+            "云南锗业",
+            {
+                "current_price": 80.22,
+                "support_levels": [76.00],
+                "resistance_levels": [84.00],
+                "semantic_tags": {},
+                "is_demon": False,
+                "volume_ratio": 1.0,
+                "volume_ratio_5d": 1.0,
+            },
+            self.history_csv,
+        )
+
+        self.assertFalse(thresholds["_meta"]["price_anchor_capped"])
+        self.assertGreater(thresholds["breakout_confirm_price"], 84.0)
+        self.assertLess(thresholds["breakout_confirm_price"], 88.24)
+        self.assertEqual(thresholds["price_anchor_note"], "无")
+
+
+if __name__ == "__main__":
+    unittest.main()

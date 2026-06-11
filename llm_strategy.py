@@ -219,6 +219,24 @@ class FusionStrategy:
                 else:
                     final_stop_loss = 0.01
 
+            raw_reclaim_price = reclaim_price
+            raw_breakout_confirm_price = breakout_confirm_price
+            price_anchor_capped = False
+            price_anchor_note = "无"
+            if current_price > 0 and board_limit_pct > 0:
+                next_limit_up_price = round(current_price * (1 + board_limit_pct / 100), 2)
+                if reclaim_price > next_limit_up_price:
+                    reclaim_price = next_limit_up_price
+                    price_anchor_capped = True
+                if breakout_confirm_price > next_limit_up_price:
+                    breakout_confirm_price = next_limit_up_price
+                    price_anchor_capped = True
+                if price_anchor_capped:
+                    price_anchor_note = (
+                        f"确认价已按次日涨停上限{next_limit_up_price}截断；"
+                        "高于该价的历史压力仅作后续压力，不得作为次日BUY硬条件"
+                    )
+
             # Hard guardrail: dynamic thresholds must never exceed board price limits.
             weak_cap = max(0.8, board_limit_pct - 0.9)
             weak_open_pct = self._clamp(weak_open_pct, 0.8, weak_cap)
@@ -235,6 +253,7 @@ class FusionStrategy:
                 "reclaim_price": round(reclaim_price, 2),
                 "breakout_confirm_price": round(breakout_confirm_price, 2),
                 "stop_loss_price": round(final_stop_loss, 2),
+                "price_anchor_note": price_anchor_note,
                 "_meta": {
                     "recent_tr_pct": round(recent_tr_pct, 2),
                     "recent_range_pct": round(recent_range_pct, 2),
@@ -248,6 +267,9 @@ class FusionStrategy:
                     "vol_ratio_5d": round(vol_ratio_5d, 2),
                     "used_fallback": bool(used_fallback),
                     "fallback_reason": fallback_reason,
+                    "price_anchor_capped": bool(price_anchor_capped),
+                    "raw_reclaim_price": round(raw_reclaim_price, 2),
+                    "raw_breakout_confirm_price": round(raw_breakout_confirm_price, 2),
                 },
             }
 
@@ -581,7 +603,9 @@ class FusionStrategy:
         * 弱转强确认价: {dynamic_thresholds['reclaim_price']}
         * 续强确认价: {dynamic_thresholds['breakout_confirm_price']}
         * 熔断价: {dynamic_thresholds['stop_loss_price']}
+        * 价格锚点修正: {dynamic_thresholds.get('price_anchor_note', '无')}
         * **硬约束**：任何“低开/高开/涨跌幅阈值”描述都不得超过该股涨跌停上限。
+        * **硬约束**：如果价格锚点已按涨停上限截断，不得再把更高历史压力位写成次日BUY/站稳硬条件；只能写成后续压力观察。
 
         请按以下结构输出（必须引用具体点位 支撑{quant_data['support_levels']} / 压力{quant_data['resistance_levels']}）：
 
