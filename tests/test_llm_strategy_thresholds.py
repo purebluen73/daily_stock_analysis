@@ -70,5 +70,16 @@ class DynamicThresholdTests(unittest.TestCase):
         self.assertEqual(thresholds["price_anchor_note"], "无")
 
 
+class PromptDisciplineTests(unittest.TestCase):
+    def test_strong_index_repair_discipline_is_present(self) -> None:
+        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+
+        self.assertIn("强指数科技修复纠偏", prompt_source)
+        self.assertIn("站上4000", prompt_source)
+        self.assertIn("科技硬件、通信、半导体、PCB、MLCC/被动元件", prompt_source)
+        self.assertIn("量比温和但价格承接稳定，不得简单判为量能不足", prompt_source)
+        self.assertIn("这不是追高许可", prompt_source)
+
+
 if __name__ == "__main__":
     unittest.main()
