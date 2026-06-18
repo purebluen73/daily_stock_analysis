@@ -575,7 +575,7 @@ class FusionStrategy:
         * 连板高度: 近6天 {quant_data['limit_up_count_6d']} 板
         * 妖股认证: {quant_data['is_demon']} (判定标准: 必须≥4板)
         * **战法映射 (铁律)**:
-          - Phase E + 妖股 = 锁仓 (HOLD)
+          - Phase E + 妖股 = 先区分仓位视角：已持仓可锁仓 (HOLD)；若只是邮件/候选分析且没有明确持仓，不得自动输出 HOLD，必须评估弱转强/续强是否可作为 BUY 条件
           - Spring / 缩量急跌 = 低吸 (BUY)
           - BC / 高位放量滞涨 = 核按钮 (SELL)
           - **[Ver 6.10] 压力位洗盘锁仓链 (The Locking Chain)**:
@@ -588,7 +588,7 @@ class FusionStrategy:
             * final_decision=BUY + 量价放量站回reclaim_price → trade_style="⚡弱转强博弈"
             * final_decision=BUY + 价格突破breakout_confirm_price且量能确认 → trade_style="🦅空中加油"
             * final_decision=BUY + Spring结构/超跌反弹 → trade_style="🎣超跌低吸"
-            * final_decision=HOLD + Phase E/妖股锁仓 → trade_style="🛡️趋势防守"
+            * final_decision=HOLD + 明确已有仓位 + Phase E/妖股锁仓 → trade_style="🛡️趋势防守"
             * final_decision=WAIT/无明确信号 → trade_style="👀观望"
             * final_decision=SELL + BC/高位放量滞涨 → trade_style="❌核按钮"
             按顺序匹配，第一条命中即止。trade_style必须与final_decision逻辑一致。
@@ -656,6 +656,13 @@ class FusionStrategy:
         - 科技硬件、通信、半导体、PCB、MLCC/被动元件、光模块/激光雷达/先进封装等强修复主线中，若价格站上昨晚 trigger/reclaim/breakout 价并横住，或低开急跌后快速回收且不再创新低，应从“压力反抽”切到副剧本小仓右侧/低吸修复；量比温和但价格承接稳定，不得简单判为量能不足。
         - 核心趋势票、容量锚、20cm前排和真龙的确认优先级高于昨晚边缘标签；突破确认后不得继续用“高位/不追/杂毛”一票否决，reason 必须写明主线环境、关键位、承接和是否仍有上行空间。
         - 这不是追高许可：若已经远离确认价、接近涨停或高乖离，只能写成 HOLD/WAIT 或小仓右侧，不能伪装成低吸；若跌回 trigger/reclaim 价、前排冲高回落或容量锚不承接，立即回到第五层C的失败降级。
+
+        **【第五层E：候选视角与妖股进攻纪律 (Candidate/Demon Attack Discipline)】**
+        来自用户复核的高频偏差：邮件股票分析是候选机会报告，不是只给已有持仓的人看的持仓报告；近期大量妖股、钦定真龙、Phase E 前排被自动写成“趋势防守/HOLD”，导致可执行买点被压缩。
+        - 默认按“候选/无明确持仓”视角输出 final_decision。除非输入明确出现“已持仓/持仓/portfolio/position”语义，否则不得因为 Phase E、妖股认证、缩量新高或锁仓链条而自动给 HOLD。
+        - 妖股、情绪龙、连板高度票、钦定真龙、野龙、容量核心、20cm前排若同时满足“题材仍在主线或独立辨识度强 + 未触发BC/派发/熔断 + 明日有明确 reclaim_price 或 breakout_confirm_price 可执行”，必须优先评估 BUY：低开不失控后站回确认价用“⚡弱转强博弈”，放量站稳续强确认价用“🦅空中加油”。
+        - 高乖离、接近涨停、节前追高谨慎只能降低仓位/要求确认，不能单独把妖股或主线前排压成 HOLD/WAIT；若不适合立即 BUY，reason 必须写出“等待哪个确认价、什么量价条件触发 BUY”，而不是只写持仓锁仓。
+        - 已有仓位视角仍可写 HOLD/趋势防守，但必须在 primary/secondary 中同时给出无仓者的具体 BUY 触发条件；不能让 `trade_style=🛡️趋势防守` 淹没候选机会。
 
         **盘口数据 (500-Day)**
         ```csv

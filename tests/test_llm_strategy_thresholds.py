@@ -80,6 +80,15 @@ class PromptDisciplineTests(unittest.TestCase):
         self.assertIn("量比温和但价格承接稳定，不得简单判为量能不足", prompt_source)
         self.assertIn("这不是追高许可", prompt_source)
 
+    def test_candidate_demon_attack_discipline_is_present(self) -> None:
+        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+
+        self.assertIn("候选视角与妖股进攻纪律", prompt_source)
+        self.assertIn("不得因为 Phase E、妖股认证、缩量新高或锁仓链条而自动给 HOLD", prompt_source)
+        self.assertIn("必须优先评估 BUY", prompt_source)
+        self.assertIn("不能让 `trade_style=🛡️趋势防守` 淹没候选机会", prompt_source)
+        self.assertNotIn("Phase E + 妖股 = 锁仓 (HOLD)", prompt_source)
+
 
 if __name__ == "__main__":
     unittest.main()
