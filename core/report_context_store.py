@@ -125,6 +125,7 @@ def build_stock_context_item(item):
         "stop_loss_price": w.get("stop_loss_price"),
         "dynamic_thresholds": w.get("dynamic_thresholds", {}) or {},
         "scenarios": w.get("scenarios", {}) or {},
+        "next_day_setup": w.get("next_day_setup") or item.get("next_day_setup") or {},
         "trend_status": trend_status,
         "volume_ratio_5d": _safe_attr(q, "volume_ratio_5d", None),
         "limit_up_count_6d": _safe_attr(q, "limit_up_count_6d", None),

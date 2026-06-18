@@ -169,7 +169,206 @@ def _rotation_budget_ok(start_ts):
     return True
 
 
-def generate_report(results, market_sum, duration, sentiment, rotation_meta=None):
+def _safe_quant_attr(quant, key, default=None):
+    if quant is None:
+        return default
+    if isinstance(quant, dict):
+        return quant.get(key, default)
+    return getattr(quant, key, default)
+
+
+def _value_text(value):
+    if hasattr(value, "value"):
+        return str(value.value)
+    return str(value or "")
+
+
+def _fmt_level(value):
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _contains_any(text, keywords):
+    return any(k in text for k in keywords)
+
+
+def infer_next_day_setup(item, mail_concepts=None, sentiment=""):
+    """Classify next-day executable setups without changing final decisions."""
+    if not isinstance(item, dict) or item.get("is_error"):
+        return None
+
+    w = item.get("wyckoff", {}) or {}
+    q = item.get("quant")
+    decision = str(w.get("final_decision", "WAIT") or "WAIT").upper()
+    if decision == "SELL":
+        return None
+
+    code = str(item.get("code", "")).strip()
+    name = str(item.get("name") or code)
+    source = str(item.get("source", "unknown"))
+    scenarios = w.get("scenarios", {}) or {}
+    scenario_text = " ".join(str(v or "") for v in scenarios.values())
+    reason = str(w.get("reason", "") or "")
+    identity_text = " ".join([reason, scenario_text, str(w.get("wyckoff_phase", "") or "")])
+
+    concept_text = get_concept_tag(code)
+    mail_concepts = [str(c).strip() for c in (mail_concepts or []) if str(c).strip()]
+    mainline_match = any(c in concept_text for c in mail_concepts)
+    is_demon = bool(_safe_quant_attr(q, "is_demon", False))
+    limit_up_count = int(_safe_quant_attr(q, "limit_up_count_6d", 0) or 0)
+    trend_status = _value_text(_safe_quant_attr(q, "trend_status", ""))
+    volume_ratio = _safe_quant_attr(q, "volume_ratio_5d", None)
+    bias_ma5 = _safe_quant_attr(q, "bias_ma5", None)
+
+    core_keywords = (
+        "钦定真龙", "野龙", "容量核心", "核心趋势", "情绪龙", "连板高度",
+        "20cm前排", "主线前排", "趋势核心", "科技抱团", "强势抱团",
+    )
+    trigger_keywords = (
+        "弱转强", "续强", "空中加油", "低吸", "站回", "站稳",
+        "放量", "右侧", "承接", "锁筹", "封板",
+    )
+    avoid_keywords = ("核按钮", "出货", "派发", "失控", "熔断", "退潮")
+
+    has_core_identity = is_demon or limit_up_count >= 2 or _contains_any(identity_text, core_keywords)
+    has_trigger_path = _contains_any(identity_text, trigger_keywords)
+    has_hard_avoid = _contains_any(identity_text, avoid_keywords) and not has_core_identity
+
+    if decision not in {"BUY", "HOLD"} and (not has_core_identity or not has_trigger_path or has_hard_avoid):
+        return None
+
+    score = 0.0
+    if decision == "BUY":
+        score += 8
+    elif decision == "HOLD":
+        score += 5
+    if source == "email":
+        score += 3
+    elif source == "rotation_pool":
+        score += 1.5
+    if is_demon:
+        score += 5
+    elif limit_up_count >= 2:
+        score += 3
+    if mainline_match:
+        score += 3
+    if _contains_any(identity_text, core_keywords):
+        score += 2
+    if has_core_identity and _contains_any(str(sentiment or ""), ("科技抱团", "主线", "强修复", "成交放大")):
+        score += 1
+    if "多头" in trend_status:
+        score += 1
+    try:
+        if volume_ratio is not None and float(volume_ratio) >= 1.1:
+            score += 1
+    except (TypeError, ValueError):
+        pass
+    if "跟风杂毛" in identity_text and not (is_demon or mainline_match):
+        score -= 3
+    if "非主线" in identity_text and not (is_demon or mainline_match):
+        score -= 1
+
+    thresholds = w.get("dynamic_thresholds", {}) or {}
+    reclaim = thresholds.get("reclaim_price")
+    breakout = thresholds.get("breakout_confirm_price")
+    stop_loss = thresholds.get("stop_loss_price") or w.get("stop_loss_price")
+
+    if decision == "BUY":
+        tier = "已触发买点"
+    elif is_demon or limit_up_count >= 2:
+        tier = "妖股/高度票条件进攻"
+    elif mainline_match or _contains_any(identity_text, core_keywords):
+        tier = "主线核心条件进攻"
+    else:
+        tier = "分歧低吸观察"
+
+    trigger_parts = []
+    if reclaim:
+        trigger_parts.append(f"弱转强≥{_fmt_level(reclaim)}")
+    if breakout and breakout != reclaim:
+        trigger_parts.append(f"续强≥{_fmt_level(breakout)}")
+    if not trigger_parts:
+        trigger_parts.append("按主/副剧本确认价执行")
+
+    basis = []
+    if is_demon:
+        basis.append("妖股")
+    elif limit_up_count >= 2:
+        basis.append(f"{limit_up_count}板高度")
+    if mainline_match:
+        basis.append("命中邮件风口")
+    if "多头" in trend_status:
+        basis.append(trend_status)
+    if volume_ratio is not None:
+        try:
+            basis.append(f"量比{float(volume_ratio):.2f}")
+        except (TypeError, ValueError):
+            pass
+    if bias_ma5 is not None:
+        try:
+            basis.append(f"乖离{float(bias_ma5):+.1f}%")
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "code": code,
+        "name": name,
+        "source": source,
+        "tier": tier,
+        "score": round(score, 2),
+        "trigger": "；".join(trigger_parts),
+        "stop_loss": _fmt_level(stop_loss),
+        "basis": " / ".join(basis[:4]) or "条件路径明确",
+        "decision": decision,
+        "trade_style": str(w.get("trade_style", "")),
+    }
+
+
+def annotate_next_day_setups(results, mail_concepts=None, sentiment="", limit=None):
+    setup_items = []
+    for item in results:
+        setup = infer_next_day_setup(item, mail_concepts=mail_concepts, sentiment=sentiment)
+        if setup:
+            setup_items.append((setup, item))
+
+    setup_items.sort(key=lambda x: x[0].get("score", 0), reverse=True)
+    if limit is not None:
+        setup_items = setup_items[:limit]
+
+    setups = []
+    for setup, item in setup_items:
+        item["next_day_setup"] = setup
+        if isinstance(item.get("wyckoff"), dict):
+            item["wyckoff"]["next_day_setup"] = setup
+        setups.append(setup)
+    return setups
+
+
+def build_next_day_setup_section(results, mail_concepts=None, sentiment="", limit=10):
+    setups = annotate_next_day_setups(results, mail_concepts=mail_concepts, sentiment=sentiment, limit=limit)
+    if not setups:
+        return ""
+
+    rows = [
+        "\n### 🎯 次日进攻雷达（条件触发，不等同于无脑追涨）",
+        "| 标的 | 来源 | 分层 | 触发条件 | 防守/失效 | 依据 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for setup in setups[:limit]:
+        rows.append(
+            "| {name}({code}) | `{source}` | {tier} | {trigger} | {stop_loss} | {basis} |".format(
+                **setup
+            )
+        )
+    rows.append(
+        "\n> 说明：这里前置的是“次日可执行条件”。若确认价未触发，逐股最终决策仍可保持 WAIT；若触发后再结合量能、承接和板块前排反馈执行。"
+    )
+    return "\n".join(rows)
+
+
+def generate_report(results, market_sum, duration, sentiment, rotation_meta=None, mail_concepts=None):
     md = [f"# 📅 A股威科夫龙头战法日报 ({datetime.date.today()})"]
     md.append(f"⏱️ 耗时: {duration:.1f}s | 分析: {len(results)}只")
     md.append(market_sum)
@@ -204,6 +403,10 @@ def generate_report(results, market_sum, duration, sentiment, rotation_meta=None
                     continue
                 selected_items.append(f"{name_map.get(code_str, code_str)}({code_str})")
             md.append(f"- 标的: {', '.join(selected_items)}")
+
+    setup_section = build_next_day_setup_section(results, mail_concepts=mail_concepts, sentiment=sentiment)
+    if setup_section:
+        md.append(setup_section)
 
     md.append(
         """### 📖 威科夫阶段速查表
@@ -432,7 +635,14 @@ def run(file_path="email_stocks.json", report_type="email"):
     else:
         report_name = f"{today.month}月{today.day}日分析.md"
 
-    report = generate_report(results, market, duration, sentiment, rotation_meta=rotation_meta)
+    report = generate_report(
+        results,
+        market,
+        duration,
+        sentiment,
+        rotation_meta=rotation_meta,
+        mail_concepts=concepts,
+    )
 
     with open(report_name, "w", encoding="utf-8") as f:
         f.write(report)
