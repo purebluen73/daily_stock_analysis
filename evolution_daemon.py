@@ -87,9 +87,7 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / "data"
-EMAIL_STOCKS_PATH = BASE_DIR / "email_stocks.json"
-ROTATION_POOL_PATH = DATA_DIR / "rotation_pool.json"
-ROTATION_POOL_MAX_AGE_HOURS = int(os.getenv("ROTATION_POOL_MAX_AGE_HOURS", "36"))
+EVENING_STOCKS_PATH = BASE_DIR / "evening_review_stocks.json"
 SGT = ZoneInfo("Asia/Singapore")
 
 _HERD_SIGNAL_CACHE: dict = {}
@@ -172,60 +170,16 @@ def _extract_codes(payload, key="codes"):
     return out
 
 
-def _is_rotation_pool_fresh(rotation_data):
-    """
-    轮动池新鲜度判断：
-    1) trade_date == today（SGT）
-    2) 或 generated_at 距今 <= ROTATION_POOL_MAX_AGE_HOURS
-    """
-    if not isinstance(rotation_data, dict):
-        return False
-
-    now = datetime.now(SGT)
-
-    trade_date = str(rotation_data.get("trade_date", "")).strip()
-    if trade_date:
-        try:
-            td = datetime.strptime(trade_date, "%Y-%m-%d").date()
-            if td == now.date():
-                return True
-        except Exception:
-            pass
-
-    generated_at = str(rotation_data.get("generated_at", "")).strip()
-    if generated_at:
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-            try:
-                gt = datetime.strptime(generated_at[:19], fmt)
-                age_hours = (now.replace(tzinfo=None) - gt).total_seconds() / 3600
-                if age_hours <= ROTATION_POOL_MAX_AGE_HOURS:
-                    return True
-            except Exception:
-                continue
-
-    return False
-
-
 def get_watch_list():
     """
     获取监控池（统一链路）:
     - B类: 自选股 (target_stocks.json)
-    - A类当日: email_stocks.json.codes
-    - A类轮动: data/rotation_pool.json.selected_codes（新鲜时）
+    - A类当日: evening_review_stocks.json.codes
     - 抱团信号: quant_herd_signal (ENTRY/HOLD/SWITCH/EXIT_WARNING 时注入)
     - 兼容 fallback: data/market_sentiment.json.hot_stocks
     """
     target_codes = _extract_codes(load_json(BASE_DIR / "target_stocks.json"), key="codes")
-    email_codes = _extract_codes(load_json(EMAIL_STOCKS_PATH), key="codes")
-
-    rotation_codes = []
-    rotation_data = load_json(ROTATION_POOL_PATH)
-    if _is_rotation_pool_fresh(rotation_data):
-        rotation_codes = _extract_codes(rotation_data, key="selected_codes")
-        if not rotation_codes:
-            rotation_codes = _extract_codes(rotation_data, key="codes")
-    else:
-        logger.info("ℹ️ rotation_pool 不新鲜或不存在，跳过轮动扩池")
+    evening_codes = _extract_codes(load_json(EVENING_STOCKS_PATH), key="codes")
 
     legacy_hot = []
     legacy = load_json(DATA_DIR / "market_sentiment.json")
@@ -252,7 +206,7 @@ def get_watch_list():
         logger.warning("[Herd] get_watch_list injection failed (%s): %s", type(exc).__name__, exc)
 
     stocks = sorted(
-        set(target_codes) | set(email_codes) | set(rotation_codes) | set(herd_codes) | set(legacy_hot)
+        set(target_codes) | set(evening_codes) | set(herd_codes) | set(legacy_hot)
     )
 
     MAX_WATCH = 40
@@ -271,8 +225,7 @@ def get_watch_list():
         prioritized = []
         for bucket in (
             _ordered_unique(target_codes),
-            _ordered_unique(email_codes),
-            _ordered_unique(rotation_codes),
+            _ordered_unique(evening_codes),
             _ordered_unique(herd_codes),
             _ordered_unique(legacy_hot),
         ):
@@ -283,15 +236,15 @@ def get_watch_list():
         original_total = len(stocks)
         stocks = prioritized[:MAX_WATCH]
         logger.warning(
-            "⚠️ 监控池超上限: total=%d cap=%d truncated=%d (priority=target>email>rotation>legacy)",
+            "⚠️ 监控池超上限: total=%d cap=%d truncated=%d (priority=target>evening>herd>legacy)",
             original_total,
             MAX_WATCH,
             original_total - len(stocks),
         )
 
     logger.info(
-        "📋 监控池组成: target=%d email=%d rotation=%d herd=%d legacy=%d total=%d",
-        len(target_codes), len(email_codes), len(rotation_codes), len(herd_codes), len(legacy_hot), len(stocks)
+        "📋 监控池组成: target=%d evening=%d herd=%d legacy=%d total=%d",
+        len(target_codes), len(evening_codes), len(herd_codes), len(legacy_hot), len(stocks)
     )
     return stocks
 
@@ -516,16 +469,16 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
         current_time_line = "**当前时间**: 未知（首次观察，无时间上下文）"
 
     battle_plan = context.get("battle_plan", "") or "无"
-    mail_concepts = context.get("mail_concepts", []) or []
-    email_codes = {str(x) for x in (context.get("email_codes", []) or [])}
-    email_stock_concepts = context.get("email_stock_concepts", {}) or {}
+    source_concepts = context.get("source_concepts", []) or []
+    evening_codes = {str(x) for x in (context.get("evening_codes", []) or [])}
+    evening_stock_concepts = context.get("evening_stock_concepts", {}) or {}
     concept_db = context.get("concept_db", {}) or {}
 
     code_str = str(code)
     concept_parts = []
-    email_concept = email_stock_concepts.get(code_str, "") or email_stock_concepts.get(code, "")
-    if isinstance(email_concept, str) and email_concept.strip():
-        concept_parts.extend([x.strip() for x in email_concept.split("/") if x.strip()])
+    evening_concept = evening_stock_concepts.get(code_str, "") or evening_stock_concepts.get(code, "")
+    if isinstance(evening_concept, str) and evening_concept.strip():
+        concept_parts.extend([x.strip() for x in evening_concept.split("/") if x.strip()])
 
     db_concepts = concept_db.get(code_str, [])
     if isinstance(db_concepts, str):
@@ -537,9 +490,9 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
     concept_parts = [c for c in concept_parts if not (c in seen or seen.add(c))]
     stock_concept_str = "/".join(concept_parts[:3]) if concept_parts else "无概念记录"
 
-    is_email_stock = code_str in email_codes
+    is_evening_stock = code_str in evening_codes
     concept_hit_wind = False
-    for hc in mail_concepts:
+    for hc in source_concepts:
         for c in concept_parts:
             if hc in c or c in hc:
                 concept_hit_wind = True
@@ -547,21 +500,16 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
         if concept_hit_wind:
             break
 
-    if is_email_stock and concept_hit_wind:
+    if is_evening_stock and concept_hit_wind:
         identity_hint = "🐲钦定真龙"
     elif concept_hit_wind:
         identity_hint = "🦖风口边缘"
-    elif is_email_stock:
-        identity_hint = "🦖邮件跟踪"
+    elif is_evening_stock:
+        identity_hint = "🦖解盘跟踪"
     elif concept_parts:
         identity_hint = "🦖概念观察"
     else:
         identity_hint = "🐛跟风杂毛"
-
-    # [R4] Rotation pool identity override: only upgrade from 跟风杂毛
-    report_source = context.get("report_source", "")
-    if report_source == "rotation_pool" and identity_hint == "🐛跟风杂毛":
-        identity_hint = "🔁轮动低吸"
 
     herd_label = ""
     try:
@@ -618,11 +566,6 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
     recent_lessons = (memory.get("trap_history") or [])[-2:] if memory else []
     lesson_block = "\n".join(f"  · {l}" for l in recent_lessons) if recent_lessons else "  无"
 
-    # [R4] Rotation pool context hint
-    rotation_hint = ""
-    if identity_hint == "🔁轮动低吸":
-        rotation_hint = "\n  （5日内风口轮动候选，今日不在主线风口属正常，重点看技术位确认和量能，不以主线归属否决）"
-
     _bscore     = metrics.get("breakout_score", 0)
     _bconfirmed = metrics.get("breakout_confirmed", False)
     _bdetail    = metrics.get("breakout_detail", "")
@@ -639,8 +582,8 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 {lesson_block}
 
 **作战方针(A)**: {battle_plan}
-**今日风口**: {'/'.join(mail_concepts) if mail_concepts else '暂无'}
-**个股身份**: {identity_hint}{rotation_hint}
+**今日风口**: {'/'.join(source_concepts) if source_concepts else '暂无'}
+**个股身份**: {identity_hint}
 **个股概念**: {stock_concept_str}
 
 **实时数据** ({name} {code}):
@@ -678,10 +621,10 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
 - 若前一条盘中判断已 BUY，后续量比回落到 1.2 附近、未继续突破、跌回确认价，或压力位冲高回落，必须降级 WAIT；不得沿用早盘放量理由。
 
 **主线/情绪核心强确认再评估（防止过度保守）**:
-- 若今日风口/作战方针显示科技抱团、显示/HBM/PCB/半导体/光通信等主线仍在加强，且个股身份为 🐲钦定真龙、🦖风口边缘、邮件跟踪、核心趋势、容量核心、妖股、情绪龙、连板高度票、Phase E 主升前排或昨晚报告前排，不能只用“远离确认价/乖离过大”一票否决。
+- 若今日风口/作战方针显示科技抱团、显示/HBM/PCB/半导体/光通信等主线仍在加强，且个股身份为 🐲钦定真龙、🦖风口边缘、解盘跟踪、核心趋势、容量核心、妖股、情绪龙、连板高度票、Phase E 主升前排或昨晚报告前排，不能只用“远离确认价/乖离过大”一票否决。
 - 只要价格已站上 R 的确认价或压力位并持续横住，或今日历史里连续两次观察都在确认价上方且量能没有快速衰减，或出现封板/接近封板并带动同分支扩散，应从主剧本 WAIT 重新切到副剧本小仓 BUY。
 - 午后重新越过确认价、突破早盘高点或分支容量锚同步走强时，必须重新评估；不能沿用早盘“首波探路不追”的理由全天 WAIT。
-- 妖股/情绪龙/连板高度票即使不在邮件风口内，也按独立高度辨识度重估；若封板/接近封板、连续站稳确认价或带动情绪扩散，不得因“非主线/高乖离”直接压成全天 WAIT。
+- 妖股/情绪龙/连板高度票即使不在解盘主线内，也按独立高度辨识度重估；若封板/接近封板、连续站稳确认价或带动情绪扩散，不得因“非主线/高乖离”直接压成全天 WAIT。
 - 该例外不适用于非主线杂毛（不含妖股/情绪龙/连板高度票）、量比快速降到 1.2 以下、压力位冲高回落、单根无量尾盘拉升或同分支前排集体转弱。
 
 **乖离率使用规则（严格执行）**:
@@ -775,10 +718,10 @@ def check_awakening(code, name, vol_ratio, bias, pct_change, metrics,
         code_str = str(code)
         stock_concept_parts = []
 
-        email_map = market_context.get("email_stock_concepts", {}) or {}
-        email_concept = email_map.get(code_str, "") or email_map.get(code, "")
-        if isinstance(email_concept, str) and email_concept.strip():
-            stock_concept_parts.extend([x.strip() for x in email_concept.split("/") if x.strip()])
+        evening_map = market_context.get("evening_stock_concepts", {}) or {}
+        evening_concept = evening_map.get(code_str, "") or evening_map.get(code, "")
+        if isinstance(evening_concept, str) and evening_concept.strip():
+            stock_concept_parts.extend([x.strip() for x in evening_concept.split("/") if x.strip()])
 
         concept_db = market_context.get("concept_db", {}) or {}
         db_concepts = concept_db.get(code_str, [])
@@ -1077,34 +1020,34 @@ def run_daemon():
     # 启动反爬抖动
     twin_dynamic_sleep("start")
 
-    # [Fix V8.0.5] 加载真实情报链（根目录 email_stocks.json）
-    email_intel = load_json(BASE_DIR / "email_stocks.json")
-    if email_intel:
-        battle_plan = (email_intel.get("market_sentiment", "") or "").strip()
+    # [Fix V8.0.5] 加载真实情报链（根目录 evening_review_stocks.json）
+    evening_intel = load_json(EVENING_STOCKS_PATH)
+    if evening_intel:
+        battle_plan = (evening_intel.get("market_sentiment", "") or "").strip()
         market_context = {
             # 兼容旧复盘字段
             "sentiment": battle_plan if battle_plan else "未知",
             "temperature": "未知",
             # 新情报字段
             "battle_plan": battle_plan,
-            "mail_concepts": email_intel.get("mail_concepts", []) or [],
-            "email_stock_concepts": email_intel.get("stock_concepts", {}) or {},
-            "email_codes": email_intel.get("codes", []) or [],
+            "source_concepts": evening_intel.get("source_concepts", []) or [],
+            "evening_stock_concepts": evening_intel.get("stock_concepts", {}) or {},
+            "evening_codes": evening_intel.get("codes", []) or [],
         }
         logger.info(
-            f"📧 Email 情报加载成功: 方针={battle_plan[:60]}, "
-            f"概念风口={market_context['mail_concepts']}, 邮件股={len(market_context['email_codes'])}只"
+            f"🌙 晚间解盘情报加载成功: 方针={battle_plan[:60]}, "
+            f"概念主线={market_context['source_concepts']}, 解盘候选={len(market_context['evening_codes'])}只"
         )
     else:
         market_context = {
             "sentiment": "未知",
             "temperature": "未知",
             "battle_plan": "",
-            "mail_concepts": [],
-            "email_stock_concepts": {},
-            "email_codes": [],
+            "source_concepts": [],
+            "evening_stock_concepts": {},
+            "evening_codes": [],
         }
-        logger.warning("⚠️ email_stocks.json 未找到或为空，以空情报运行")
+        logger.warning("⚠️ evening_review_stocks.json 未找到或为空，以空解盘情报运行")
 
     # 概念库兜底（自选股常用）
     from concept_db import load_concept_db
@@ -1120,7 +1063,7 @@ def run_daemon():
         market_context["report_context_store"] = {}
         logger.info("🧠 报告上下文接入关闭: ENABLE_REPORT_CONTEXT_FOR_INTRADAY=false")
 
-    hot_concepts = market_context.get("mail_concepts", [])
+    hot_concepts = market_context.get("source_concepts", [])
 
     # 获取监控池并预加载历史数据
     stocks = get_watch_list()
@@ -1196,9 +1139,9 @@ def run_daemon():
             try:
                 stock_memory_all_for_rank = load_json(DATA_DIR / "stock_memory.json")
                 stock_data_for_rank = _build_rank_stock_data(stocks, realtime_df, history_cache)
-                rank_email_context = (
+                rank_context = (
                     f"battle_plan={market_context.get('battle_plan', '')}\n"
-                    f"mail_concepts={','.join(hot_concepts) if hot_concepts else 'none'}"
+                    f"source_concepts={','.join(hot_concepts) if hot_concepts else 'none'}"
                 )
 
                 if (not mq_open_rank_done) and (t >= 9 * 60 + 31):
@@ -1207,7 +1150,7 @@ def run_daemon():
                         stock_data_for_rank,
                         mq_handler.intended_positions,
                         stock_memory_all_for_rank if isinstance(stock_memory_all_for_rank, dict) else {},
-                        rank_email_context,
+                        rank_context,
                         cycle_id="open",
                     )
                     mq_open_rank_done = True
@@ -1225,7 +1168,7 @@ def run_daemon():
                         stock_data_for_rank,
                         mq_handler.intended_positions,
                         stock_memory_all_for_rank if isinstance(stock_memory_all_for_rank, dict) else {},
-                        rank_email_context,
+                        rank_context,
                         cycle_id="pm",
                     )
                     mq_pm_rank_done = True
@@ -1356,7 +1299,7 @@ def run_daemon():
                     top_keys.append(m.group(1).strip() if m else w[:24])
                 logger.info("📎 pattern_warnings_count=%d top_keys=%s", len(warn_lines), top_keys)
 
-                report_bundle = {"selected_type": "", "selected": {}, "email": {}, "watchlist": {}}
+                report_bundle = {"selected_type": "", "selected": {}, "evening_stock": {}, "watchlist": {}}
                 selected_report_type = ""
                 report_stock_ctx = {}
                 report_summary = "无昨晚有效报告结论"
@@ -1460,12 +1403,12 @@ def run_daemon():
                         "temperature": market_context.get("temperature", "未知"),
                         "battle_plan": (market_context.get("battle_plan", "") or "")[:120],
                         "identity": simulation_result.get("identity", "未知"),
-                        "mail_concepts": market_context.get("mail_concepts", []),
+                        "source_concepts": market_context.get("source_concepts", []),
                     },
                     "report_context_fingerprint": {
                         "exists": bool(report_stock_ctx),
                         "selected_type": selected_report_type,
-                        "email_exists": bool(report_bundle.get("email")),
+                        "evening_stock_exists": bool(report_bundle.get("evening_stock")),
                         "watchlist_exists": bool(report_bundle.get("watchlist")),
                         "final_decision": report_stock_ctx.get("final_decision", ""),
                         "trade_style": report_stock_ctx.get("trade_style", ""),

@@ -26,11 +26,11 @@ def _empty_store():
         "schema_version": 1,
         "updated_at": "",
         "latest": {
-            "email": None,
+            "evening_stock": None,
             "watchlist": None,
         },
         "history": {
-            "email": [],
+            "evening_stock": [],
             "watchlist": [],
         },
     }
@@ -63,9 +63,11 @@ def load_report_context():
 
             data.setdefault("schema_version", 1)
             data.setdefault("updated_at", "")
-            data["latest"].setdefault("email", None)
+            data["latest"].pop("email", None)
+            data["history"].pop("email", None)
+            data["latest"].setdefault("evening_stock", None)
             data["latest"].setdefault("watchlist", None)
-            data["history"].setdefault("email", [])
+            data["history"].setdefault("evening_stock", [])
             data["history"].setdefault("watchlist", [])
             return data
     except Exception:
@@ -177,13 +179,13 @@ def get_report_context_for_stock(store, code):
     code = str(code).strip()
 
     watchlist_report = latest.get("watchlist") or {}
-    email_report = latest.get("email") or {}
+    evening_report = latest.get("evening_stock") or {}
     watchlist_ctx = (watchlist_report.get("stocks") or {}).get(code)
-    email_ctx = (email_report.get("stocks") or {}).get(code)
+    evening_ctx = (evening_report.get("stocks") or {}).get(code)
 
     candidates = []
-    if email_ctx:
-        candidates.append(("email", email_report, email_ctx))
+    if evening_ctx:
+        candidates.append(("evening_stock", evening_report, evening_ctx))
     if watchlist_ctx:
         candidates.append(("watchlist", watchlist_report, watchlist_ctx))
 
@@ -199,7 +201,7 @@ def get_report_context_for_stock(store, code):
         "selected_type": selected_type,
         "selected": selected,
         "watchlist": watchlist_ctx or {},
-        "email": email_ctx or {},
+        "evening_stock": evening_ctx or {},
     }
 
 
@@ -208,12 +210,12 @@ def write_report_context(
     report_type,
     source_file,
     market_sentiment,
-    mail_concepts,
+    source_concepts,
     report_name="",
     trade_date="",
     quality_passed=True,
 ):
-    if report_type not in ("email", "watchlist"):
+    if report_type not in ("evening_stock", "watchlist"):
         raise ValueError("unsupported report_type: %s" % report_type)
 
     trade_date = trade_date or _today_str()
@@ -239,7 +241,7 @@ def write_report_context(
         "hash": "",
         "global_context": {
             "market_sentiment": market_sentiment,
-            "mail_concepts": mail_concepts or [],
+            "source_concepts": source_concepts or [],
         },
         "stocks": {code: stocks[code] for code in valid_codes},
     }

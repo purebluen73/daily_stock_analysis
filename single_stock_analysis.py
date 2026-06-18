@@ -32,21 +32,21 @@ def _clean_marker_value(value) -> str:
     return str(value or "").replace("\r", " ").replace("\n", " ").strip()
 
 
-def _load_mail_context():
+def _load_evening_context():
     concepts = []
     sentiment = "无"
-    path = BASE_DIR / "email_stocks.json"
+    path = BASE_DIR / "evening_review_stocks.json"
     if not path.exists():
         return concepts, sentiment
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            raw_concepts = data.get("mail_concepts", [])
+            raw_concepts = data.get("source_concepts", [])
             if isinstance(raw_concepts, list):
                 concepts = [str(x).strip() for x in raw_concepts if str(x).strip()]
             sentiment = str(data.get("market_sentiment", "无") or "无")
     except Exception as exc:
-        logger.warning("Failed to load email context: %s", exc)
+        logger.warning("Failed to load evening review context: %s", exc)
     return concepts, sentiment
 
 
@@ -63,7 +63,7 @@ def _build_report(code: str) -> tuple[str, pathlib.Path, int]:
         raise ValueError("stock_data_unavailable")
 
     news = get_stock_news(code)
-    concepts, sentiment = _load_mail_context()
+    concepts, sentiment = _load_evening_context()
     try:
         market_summary = get_market_summary(fallback_concepts=concepts)
     except Exception as exc:
@@ -93,7 +93,7 @@ def _build_report(code: str) -> tuple[str, pathlib.Path, int]:
 
 {market_summary}
 
-### ⚔️ 今日作战方针
+### ⚔️ 晚间解盘作战方针
 > **{sentiment}**
 
 ### 📖 威科夫阶段速查表

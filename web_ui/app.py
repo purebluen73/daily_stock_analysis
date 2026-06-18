@@ -33,6 +33,7 @@ TASK_LOCK = STATE_DIR / "task.lock"
 CODE_RE = re.compile(r"^[0-9]{6}$")
 TASK_TIMEOUT_SEC = 1800
 ALLOWED_TASKS = {
+    "evening_stock_analysis": [],
     "mq_sync": [],
     "quant_herd": [],
     "evening_review": [],

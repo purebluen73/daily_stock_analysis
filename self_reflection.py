@@ -1,7 +1,7 @@
 """
 [V8.0] 盘后自我复盘系统 (Self Reflection)
 A-B-C-R 四元复盘逻辑:
-  A = 昨晚邮件方针 (预判)
+  A = 昨晚晚间解盘方针 (预判)
   B = 盘中模拟决策 (实操)
   C = 收盘实际结果 (上帝视角)
   R = 昨晚报告结论 (战法/剧本/熔断线)
@@ -474,7 +474,7 @@ def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, m
 
     prompt = f"""**【V8.0 深度复盘任务】**
 
-**A (预判/邮件方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
+**A (预判/晚间解盘方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
 **B (盘中模拟决策)**: {action_b} (量比={snapshot.get('vol_ratio', 'N/A')}, 乖离={snapshot.get('ma_bias', 'N/A')}%)
 **C (实际结果)**: 涨跌幅 {_format_pct(result_c.get('pct_change', 'N/A'))}%, 收盘 {result_c.get('close', 'N/A')}
 **股票**: {sim.get('name', '')} ({sim.get('code', '')})
@@ -482,7 +482,7 @@ def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, m
 
 **请严格按以下维度分析 (控制变量法)**:
 
-1. **执行一致性 (A vs B)**: 决策 B 是否违背了邮件方针 A？
+1. **执行一致性 (A vs B)**: 决策 B 是否违背了晚间解盘方针 A？
    - 例如: 方针说空仓，模拟却追高？
    
 2. **结果验证 (B vs C)**: 决策 B 如果执行，会盈利还是亏损？
@@ -588,7 +588,7 @@ def llm_reflect_trajectory(
 
     prompt = f"""**【V8.0 轨迹复盘】**
 
-**A (邮件方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
+**A (晚间解盘方针)**: 方针={plan_a.get('battle_plan', '未知')}, 情绪={plan_a.get('sentiment', '未知')}, 温度={plan_a.get('temperature', '未知')}
 **H (量化抱团)**: {herd_a_snippet}
 **股票**: {name} ({code})
 **收盘结果(C)**: 涨跌幅 {pct}%, 收盘 {result_c.get('close', 'N/A')}
@@ -1115,7 +1115,7 @@ def judge_day():
 
         name = sims_group[0].get("name", "")
         logger.info(f"🔍 轨迹复盘: {name} ({code}) [{len(sims_group)}条记录]...")
-        report_bundle = {"selected_type": "", "selected": {}, "email": {}, "watchlist": {}}
+        report_bundle = {"selected_type": "", "selected": {}, "evening_stock": {}, "watchlist": {}}
         report_summary = "无昨晚有效报告结论"
         selected_report_type = ""
         selected_report_ctx = {}
@@ -1143,7 +1143,7 @@ def judge_day():
             reflection["_report_context_fingerprint"] = {
                 "exists": bool(selected_report_ctx),
                 "selected_type": selected_report_type,
-                "email_exists": bool(report_bundle.get("email")),
+                "evening_stock_exists": bool(report_bundle.get("evening_stock")),
                 "watchlist_exists": bool(report_bundle.get("watchlist")),
             }
         llm_elapsed = time.time() - t0

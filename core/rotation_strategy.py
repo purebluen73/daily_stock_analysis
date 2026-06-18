@@ -2,7 +2,7 @@
 Shared rotation pool strategy for Pool A (production) and Pool B (research).
 
 Both pools call evaluate_stock_for_pool() as the single entry point.
-Pool A data comes from main_fusion / email_history.
+Pool A data may come from historical concept memory.
 Pool B data comes from evening_review JSON output.
 """
 from __future__ import annotations
@@ -117,25 +117,27 @@ def evaluate_stock_for_pool(
     if pool_type == "low_buy":
         wyckoff_phase = str(stock_data.get("wyckoff_phase", "")).upper()
         entry_phases = config.get("entry_phases", ["C", "D"])
-        email_score = float(stock_data.get("email_history_score", 0))
+        source_score = float(stock_data.get("source_history_score", stock_data.get("email_history_score", 0)))
         if wyckoff_phase not in entry_phases:
             result["valid_for_pool"] = False
             result["reject_reason"] = f"wyckoff_phase={wyckoff_phase} not in {entry_phases}"
-        elif email_score <= 0:
+        elif source_score <= 0:
             result["valid_for_pool"] = False
-            result["reject_reason"] = "email_history_score <= 0"
+            result["reject_reason"] = "source_history_score <= 0"
         else:
             result["score"] = _score_low_buy(stock_data, config)
 
     elif pool_type == "demon":
         is_demon = bool(stock_data.get("is_demon", False))
-        concept_match = bool(stock_data.get("concept_in_mail_concepts", False))
+        concept_match = bool(
+            stock_data.get("concept_in_source_concepts", stock_data.get("concept_in_mail_concepts", False))
+        )
         if not is_demon:
             result["valid_for_pool"] = False
             result["reject_reason"] = "is_demon=False"
         elif not concept_match:
             result["valid_for_pool"] = False
-            result["reject_reason"] = "concept not in mail_concepts"
+            result["reject_reason"] = "concept not in source_concepts"
         else:
             result["score"] = _score_demon(stock_data)
 

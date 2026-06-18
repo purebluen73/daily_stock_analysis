@@ -223,12 +223,12 @@ def get_hot_concepts_analysis(total_market_amount, fallback_concepts=None):
     except Exception:
         inc("data.hot_concepts.fail")
         if fallback_concepts and len(fallback_concepts) > 0:
-            lines = ["\n**📧 今日四大风口 (邮件情报源)**", "| 概念 | 来源 | 说明 |", "|---|---|---|"]
+            lines = ["\n**🌙 今日四大风口 (晚间解盘源)**", "| 概念 | 来源 | 说明 |", "|---|---|---|"]
             for concept in fallback_concepts[:4]:
-                lines.append(f"| **{concept}** | 邮件提取 | 重点关注 |")
+                lines.append(f"| **{concept}** | 晚间解盘 | 重点关注 |")
             lines.append("\n> ⚠️ *API 接口暂时不可用，已切换至内循环模式*")
             return "\n".join(lines)
-        return "\n⚠️ *热门概念源不可用，且邮件中未提取到相关概念*"
+        return "\n⚠️ *热门概念源不可用，且晚间解盘中未提取到相关概念*"
 
 
 def _pick_column(df, candidates):

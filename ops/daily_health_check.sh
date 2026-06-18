@@ -25,7 +25,7 @@ check_port() {
 
 # 1. Kill hung 23:30 processes (alive at 4AM = definitely stuck)
 #    Strict pattern: only match crontab-launched venv process
-for script in "main_fusion\\.py" "auto_feed\\.py"; do
+for script in "main_fusion\\.py" "evening_stock_feed\\.py"; do
     pattern="/opt/daily_stock_analysis/venv/bin/python3.*${script}"
 
     # Safety guard: never proceed with empty pattern

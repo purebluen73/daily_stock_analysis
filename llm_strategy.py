@@ -416,7 +416,7 @@ class FusionStrategy:
             one_word_days=one_word_days,
         )
 
-    def analyze(self, symbol, name, quant_data, history_csv, news, mail_concepts, market_sentiment="无"):
+    def analyze(self, symbol, name, quant_data, history_csv, news, source_concepts, market_sentiment="无"):
         try:
             # 兼容带有头行或者单纯数据的 CSV (寻找倒数第一个有内容的行，以逗号分割取第一列的前 10 位)
             lines = [line for line in history_csv.strip().split("\n") if line.strip()]
@@ -522,7 +522,7 @@ class FusionStrategy:
         * **关键判断规则**：若 当前价 >= 压力位 × 0.99，说明已突破，**严禁使用"冲击"**。
         
         **【第一层：最高指令 (Supreme Command)】**
-        今日邮件作战方针：**"{market_sentiment}"**
+        今日晚间解盘作战方针：**"{market_sentiment}"**
         * **情绪否决权 (Veto Power)**：
           1. 若方针提示"风险/量化砸盘/不接力"，且该股非【妖股】(is_demon=False)，严禁建议高位接力，必须降级为观望(WAIT)。
           2. 若方针提示"低吸"，且该股符合"缩量急跌"，请给予共振加强评级。
@@ -535,7 +535,7 @@ class FusionStrategy:
         * **CRITICAL**: CSV最后一行即为今日数据。
 
         **【第三层：身份核验 (Identity Verification) - V7.0 新增】**
-        **概念风口**: {mail_concepts}
+        **晚间解盘主线/概念**: {source_concepts}
         **Python 证据链** (semantic_tags):
         * 倍量攻击: {quant_data.get('semantic_tags', {}).get('is_huge_vol', 'N/A')}
         * 突破新高: {quant_data.get('semantic_tags', {}).get('is_breakout', 'N/A')}
@@ -545,7 +545,7 @@ class FusionStrategy:
         * 熔断价: {dynamic_thresholds['stop_loss_price']}
 
         **身份判定逻辑 (三选一)**:
-        1. **[🐲钦定真龙]**: 命中邮件概念风口 + 今日强势(涨停/大阳) -> **策略: 锁仓/接力**
+        1. **[🐲钦定真龙]**: 命中晚间解盘主线 + 今日强势(涨停/大阳) -> **策略: 锁仓/接力**
         2. **[🦖野龙/消息龙]**: 未命中风口 + (倍量 OR 突破 OR 脉冲) -> **推理**: 盘中突发利好驱动 -> **策略: 右侧跟随**
         3. **[🐛跟风杂毛]**: 未命中风口 + 无明显异动 + (尾盘勉强封板 OR 形态平庸) -> **策略: 冲高止盈**
 
@@ -575,7 +575,7 @@ class FusionStrategy:
         * 连板高度: 近6天 {quant_data['limit_up_count_6d']} 板
         * 妖股认证: {quant_data['is_demon']} (判定标准: 必须≥4板)
         * **战法映射 (铁律)**:
-          - Phase E + 妖股 = 先区分仓位视角：已持仓可锁仓 (HOLD)；若只是邮件/候选分析且没有明确持仓，不得自动输出 HOLD，必须评估弱转强/续强是否可作为 BUY 条件
+          - Phase E + 妖股 = 先区分仓位视角：已持仓可锁仓 (HOLD)；若只是晚间解盘候选分析且没有明确持仓，不得自动输出 HOLD，必须评估弱转强/续强是否可作为 BUY 条件
           - Spring / 缩量急跌 = 低吸 (BUY)
           - BC / 高位放量滞涨 = 核按钮 (SELL)
           - **[Ver 6.10] 压力位洗盘锁仓链 (The Locking Chain)**:
@@ -658,7 +658,7 @@ class FusionStrategy:
         - 这不是追高许可：若已经远离确认价、接近涨停或高乖离，只能写成 HOLD/WAIT 或小仓右侧，不能伪装成低吸；若跌回 trigger/reclaim 价、前排冲高回落或容量锚不承接，立即回到第五层C的失败降级。
 
         **【第五层E：候选视角与妖股进攻纪律 (Candidate/Demon Attack Discipline)】**
-        来自用户复核的高频偏差：邮件股票分析是候选机会报告，不是只给已有持仓的人看的持仓报告；近期大量妖股、钦定真龙、Phase E 前排被自动写成“趋势防守/HOLD”，导致可执行买点被压缩。
+        来自用户复核的高频偏差：晚间解盘股票分析是候选机会报告，不是只给已有持仓的人看的持仓报告；近期大量妖股、钦定真龙、Phase E 前排被自动写成“趋势防守/HOLD”，导致可执行买点被压缩。
         - 默认按“候选/无明确持仓”视角输出 final_decision。除非输入明确出现“已持仓/持仓/portfolio/position”语义，否则不得因为 Phase E、妖股认证、缩量新高或锁仓链条而自动给 HOLD。
         - 妖股、情绪龙、连板高度票、钦定真龙、野龙、容量核心、20cm前排若同时满足“题材仍在主线或独立辨识度强 + 未触发BC/派发/熔断 + 明日有明确 reclaim_price 或 breakout_confirm_price 可执行”，必须优先评估 BUY：低开不失控后站回确认价用“⚡弱转强博弈”，放量站稳续强确认价用“🦅空中加油”。
         - 高乖离、接近涨停、节前追高谨慎只能降低仓位/要求确认，不能单独把妖股或主线前排压成 HOLD/WAIT；若不适合立即 BUY，reason 必须写出“等待哪个确认价、什么量价条件触发 BUY”，而不是只写持仓锁仓。
@@ -707,7 +707,7 @@ class FusionStrategy:
         **❌ 核按钮 触发条件（出货确认，避免把换手当出货）：**
         C1: is_huge_vol = True 且当日涨幅 < 2%（量增价滞，出货特征而非换手）
         C2: 当前价已触及或突破 resistance_levels 主要压力位（高位确认）
-        C3: mail_concepts 与该股题材不再匹配（题材退潮，无利好护航）
+        C3: source_concepts 与该股题材不再匹配（题材退潮，无利好护航）
         C4: CSV近2日均呈"量增价不动"（持续性确认，非单日误判）
         若 C1 + C4 均不满足（单日放量或股价仍在涨），不得使用核按钮。
         

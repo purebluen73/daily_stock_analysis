@@ -43,27 +43,27 @@ PY_BIN_MQ310 = BASE_DIR / "venv_mq310" / "bin" / "python"
 #                          Appended after default_args; mirrors ${VAR:-default}.
 # ---------------------------------------------------------------------------
 TASK_REGISTRY: dict[str, dict] = {
-    "daily_fusion": {
+    "evening_stock_analysis": {
         "requires_trading_day": True,
         "allow_force": False,
         "script": "main_fusion.py",
-        "default_args": [],
+        "default_args": ["--mode", "evening_review"],
         "pre_steps": [
             {
-                "script": "auto_feed.py",
+                "script": "evening_stock_feed.py",
                 "args": [],
                 "fail_fatal": True,
             },
         ],
     },
-    "daily_fusion_manual": {
+    "evening_stock_analysis_manual": {
         "requires_trading_day": False,
         "allow_force": False,
         "script": "main_fusion.py",
-        "default_args": [],
+        "default_args": ["--mode", "evening_review"],
         "pre_steps": [
             {
-                "script": "auto_feed.py",
+                "script": "evening_stock_feed.py",
                 "args": [],
                 "fail_fatal": True,
             },

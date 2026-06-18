@@ -9,7 +9,7 @@ from datetime import datetime as dt
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from concept_db import get_concept_tag
+from concept_db import get_concept_tag, update_concepts
 from data_fetcher import get_500day_csv, get_market_summary, get_stock_news, get_stock_name
 from stock_analyzer import StockTrendAnalyzer
 from llm_strategy import FusionStrategy
@@ -18,7 +18,7 @@ from core.http_client import post_file_with_retry, post_form_with_retry
 from core.metrics import inc, observe_ms, mark_success
 from core.risk_control import apply_risk_policy
 from core.report_context_store import write_report_context
-from core.rotation_pool import build_rotation_pool
+from core.evening_stock_source import OUTPUT_PATH as EVENING_STOCK_SOURCE_PATH, write_evening_stock_source
 
 # === Heartbeat for Watchdog ===
 HEARTBEAT_FILE = pathlib.Path(__file__).parent / ".heartbeat"
@@ -33,9 +33,6 @@ def update_heartbeat():
 
 CFG = load_runtime_config()
 SGT = ZoneInfo("Asia/Singapore")
-ROTATION_TIME_BUDGET_SEC = int(os.getenv("ROTATION_TIME_BUDGET_SEC", "420"))
-ROTATION_LOOKBACK_DAYS = int(os.getenv("ROTATION_LOOKBACK_DAYS", "5"))
-ROTATION_MAX_POOL = int(os.getenv("ROTATION_MAX_POOL", "10"))
 
 
 def push_telegram(file_path):
@@ -80,7 +77,7 @@ def push_telegram(file_path):
         )
 
 
-def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment):
+def process_single_stock(code, analyzer, brain, source_concepts, market_sentiment):
     try:
         df, csv, name = get_500day_csv(code)
         if df is None:
@@ -89,7 +86,7 @@ def process_single_stock(code, analyzer, brain, mail_concepts, market_sentiment)
 
         news = get_stock_news(code)
         quant = analyzer.analyze(df, code)
-        wyckoff = brain.analyze(code, name, quant.to_dict(), csv, news, mail_concepts, market_sentiment)
+        wyckoff = brain.analyze(code, name, quant.to_dict(), csv, news, source_concepts, market_sentiment)
         wyckoff = apply_risk_policy(wyckoff, quant.to_dict(), CFG)
         print(f"   ✅ 完成: {name}")
         return {
@@ -145,30 +142,6 @@ def has_quality_issue(item):
     return any(_is_na(x) for x in required)
 
 
-def _load_codes_file(path):
-    if not os.path.exists(path):
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, list):
-            return [str(x).strip() for x in data if str(x).strip()]
-        if isinstance(data, dict):
-            return [str(x).strip() for x in data.get("codes", []) if str(x).strip()]
-    except Exception:
-        return []
-    return []
-
-
-def _rotation_budget_ok(start_ts):
-    elapsed = time.time() - start_ts
-    remain = ROTATION_TIME_BUDGET_SEC - elapsed
-    if remain < 120:
-        print(f"⏱️ 跳过轮动分析：预算不足，elapsed={elapsed:.1f}s remain={remain:.1f}s")
-        return False
-    return True
-
-
 def _safe_quant_attr(quant, key, default=None):
     if quant is None:
         return default
@@ -194,7 +167,7 @@ def _contains_any(text, keywords):
     return any(k in text for k in keywords)
 
 
-def infer_next_day_setup(item, mail_concepts=None, sentiment=""):
+def infer_next_day_setup(item, source_concepts=None, sentiment=""):
     """Classify next-day executable setups without changing final decisions."""
     if not isinstance(item, dict) or item.get("is_error"):
         return None
@@ -214,8 +187,8 @@ def infer_next_day_setup(item, mail_concepts=None, sentiment=""):
     identity_text = " ".join([reason, scenario_text, str(w.get("wyckoff_phase", "") or "")])
 
     concept_text = get_concept_tag(code)
-    mail_concepts = [str(c).strip() for c in (mail_concepts or []) if str(c).strip()]
-    mainline_match = any(c in concept_text for c in mail_concepts)
+    source_concepts = [str(c).strip() for c in (source_concepts or []) if str(c).strip()]
+    mainline_match = any(c in concept_text for c in source_concepts)
     is_demon = bool(_safe_quant_attr(q, "is_demon", False))
     limit_up_count = int(_safe_quant_attr(q, "limit_up_count_6d", 0) or 0)
     trend_status = _value_text(_safe_quant_attr(q, "trend_status", ""))
@@ -244,10 +217,8 @@ def infer_next_day_setup(item, mail_concepts=None, sentiment=""):
         score += 8
     elif decision == "HOLD":
         score += 5
-    if source == "email":
+    if source == "evening_review":
         score += 3
-    elif source == "rotation_pool":
-        score += 1.5
     if is_demon:
         score += 5
     elif limit_up_count >= 2:
@@ -298,7 +269,7 @@ def infer_next_day_setup(item, mail_concepts=None, sentiment=""):
     elif limit_up_count >= 2:
         basis.append(f"{limit_up_count}板高度")
     if mainline_match:
-        basis.append("命中邮件风口")
+        basis.append("命中解盘主线")
     if "多头" in trend_status:
         basis.append(trend_status)
     if volume_ratio is not None:
@@ -326,10 +297,10 @@ def infer_next_day_setup(item, mail_concepts=None, sentiment=""):
     }
 
 
-def annotate_next_day_setups(results, mail_concepts=None, sentiment="", limit=None):
+def annotate_next_day_setups(results, source_concepts=None, sentiment="", limit=None):
     setup_items = []
     for item in results:
-        setup = infer_next_day_setup(item, mail_concepts=mail_concepts, sentiment=sentiment)
+        setup = infer_next_day_setup(item, source_concepts=source_concepts, sentiment=sentiment)
         if setup:
             setup_items.append((setup, item))
 
@@ -346,8 +317,8 @@ def annotate_next_day_setups(results, mail_concepts=None, sentiment="", limit=No
     return setups
 
 
-def build_next_day_setup_section(results, mail_concepts=None, sentiment="", limit=10):
-    setups = annotate_next_day_setups(results, mail_concepts=mail_concepts, sentiment=sentiment, limit=limit)
+def build_next_day_setup_section(results, source_concepts=None, sentiment="", limit=10):
+    setups = annotate_next_day_setups(results, source_concepts=source_concepts, sentiment=sentiment, limit=limit)
     if not setups:
         return ""
 
@@ -368,43 +339,14 @@ def build_next_day_setup_section(results, mail_concepts=None, sentiment="", limi
     return "\n".join(rows)
 
 
-def generate_report(results, market_sum, duration, sentiment, rotation_meta=None, mail_concepts=None):
-    md = [f"# 📅 A股威科夫龙头战法日报 ({datetime.date.today()})"]
+def generate_report(results, market_sum, duration, sentiment, source_concepts=None):
+    md = [f"# 📅 A股晚间解盘股票分析日报 ({datetime.date.today()})"]
     md.append(f"⏱️ 耗时: {duration:.1f}s | 分析: {len(results)}只")
     md.append(market_sum)
 
-    md.append(f"\n### ⚔️ 今日作战方针\n> **{sentiment}**\n")
-    name_map = {
-        str(item.get("code", "")).strip(): str(item.get("name") or item.get("code", "")).strip()
-        for item in results
-        if not item.get("is_error")
-    }
+    md.append(f"\n### ⚔️ 晚间解盘作战方针\n> **{sentiment}**\n")
 
-    if rotation_meta and rotation_meta.get("selected_codes"):
-        md.append("\n### 🔁 轮动低吸池（近5日）")
-        md.append(
-            f"- 候选数: {len(rotation_meta.get('selected_codes', []))} | "
-            f"lookback: {rotation_meta.get('lookback_days')} 天"
-        )
-        if rotation_meta.get("rotation_meta"):
-            top_meta = []
-            for item in rotation_meta.get("rotation_meta", [])[:8]:
-                code = str(item.get("code", "")).strip()
-                name = name_map.get(code, code)
-                concept = item.get("concept", "")
-                concept_tag = f"({concept})" if concept else ""
-                top_meta.append(f"{name}({code})[{item.get('score')}] {concept_tag}".strip())
-            md.append(f"- Top: {'; '.join(top_meta)}")
-        else:
-            selected_items = []
-            for code in rotation_meta.get("selected_codes", []):
-                code_str = str(code).strip()
-                if not code_str:
-                    continue
-                selected_items.append(f"{name_map.get(code_str, code_str)}({code_str})")
-            md.append(f"- 标的: {', '.join(selected_items)}")
-
-    setup_section = build_next_day_setup_section(results, mail_concepts=mail_concepts, sentiment=sentiment)
+    setup_section = build_next_day_setup_section(results, source_concepts=source_concepts, sentiment=sentiment)
     if setup_section:
         md.append(setup_section)
 
@@ -445,8 +387,7 @@ def generate_report(results, market_sum, duration, sentiment, rotation_meta=None
 
         source = item.get("source", "unknown")
         source_desc = {
-            "email": "A类-当日邮件",
-            "rotation_pool": "A类-轮动池",
+            "evening_review": "A类-晚间解盘",
             "watchlist": "B类-自选池",
         }.get(source, source)
 
@@ -488,11 +429,11 @@ def generate_report(results, market_sum, duration, sentiment, rotation_meta=None
     return "\n".join(md)
 
 
-def run(file_path="email_stocks.json", report_type="email"):
+def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
     """
     运行分析
     report_type:
-    - email -> X月X日分析.md
+    - evening_stock -> X月X日分析.md
     - watchlist -> X月X日自选股报告.md
     """
     start_time = time.time()
@@ -500,7 +441,19 @@ def run(file_path="email_stocks.json", report_type="email"):
     run_t0 = time.time()
     inc("fusion.run.total")
 
+    if report_type == "evening_stock":
+        try:
+            payload = write_evening_stock_source(output_path=pathlib.Path(file_path))
+            print(
+                "🌙 晚间解盘股票源已生成: "
+                f"{payload.get('source_file')} | candidates={len(payload.get('codes') or [])}"
+            )
+        except Exception as exc:
+            print(f"❌ 晚间解盘股票源生成失败: {exc}")
+            raise
+
     codes, concepts, sentiment = [], [], "无"
+    stock_concepts = {}
     if os.path.exists(file_path):
         try:
             with open(file_path, "r", encoding="utf-8") as f:
@@ -509,8 +462,9 @@ def run(file_path="email_stocks.json", report_type="email"):
                     codes = [str(x).strip() for x in data if str(x).strip()]
                 elif isinstance(data, dict):
                     codes = [str(x).strip() for x in data.get("codes", []) if str(x).strip()]
-                    concepts = data.get("mail_concepts", [])
+                    concepts = data.get("source_concepts", [])
                     sentiment = data.get("market_sentiment", "无")
+                    stock_concepts = data.get("stock_concepts", {}) or {}
         except Exception:
             pass
 
@@ -518,42 +472,26 @@ def run(file_path="email_stocks.json", report_type="email"):
         print(f"⚠️ {file_path} 无数据")
         return None
 
+    if stock_concepts:
+        update_concepts(stock_concepts)
+        print(f"🧠 历史概念库已沉淀/更新: {len(stock_concepts)} 只")
+
     print(f"📋 初始目标: {len(codes)} 只 | 🔥 方针: {sentiment}")
 
     if report_type == "watchlist":
         try:
-            with open("/opt/daily_stock_analysis/email_stocks.json", "r", encoding="utf-8") as f:
-                email_data = json.load(f)
-                sentiment = email_data.get("market_sentiment", "无")
-                concepts = email_data.get("mail_concepts", [])
-                print(f"🕵️ 注入邮件情报成功: {sentiment} | 概念: {concepts}")
+            with open(EVENING_STOCK_SOURCE_PATH, "r", encoding="utf-8") as f:
+                evening_data = json.load(f)
+                sentiment = evening_data.get("market_sentiment", "无")
+                concepts = evening_data.get("source_concepts", [])
+                print(f"🕵️ 注入晚间解盘方针成功: {sentiment} | 概念: {concepts}")
         except Exception:
-            print("⚠️ 无法读取邮件情报，将使用默认方针")
+            print("⚠️ 无法读取晚间解盘方针，将使用默认方针")
 
     source_map = {}
-    default_source = "watchlist" if report_type == "watchlist" else "email"
+    default_source = "watchlist" if report_type == "watchlist" else "evening_review"
     for c in codes:
         source_map[c] = default_source
-
-    rotation_meta = None
-    if report_type == "email" and _rotation_budget_ok(start_time):
-        watchlist_codes = _load_codes_file("/opt/daily_stock_analysis/target_stocks.json")
-        exclude_codes = set(codes) | set(watchlist_codes)
-
-        rotation_meta = build_rotation_pool(
-            lookback_days=ROTATION_LOOKBACK_DAYS,
-            max_pool_size=ROTATION_MAX_POOL,
-            exclude_codes=exclude_codes,
-        )
-
-        rotation_codes = [str(x).strip() for x in rotation_meta.get("selected_codes", []) if str(x).strip()]
-        if rotation_codes:
-            print(f"🔁 轮动池追加: {len(rotation_codes)} 只 -> {rotation_codes}")
-            for rc in rotation_codes:
-                if rc not in source_map:
-                    source_map[rc] = "rotation_pool"
-                    codes.append(rc)
-
     analyzer = StockTrendAnalyzer()
     brain = FusionStrategy()
 
@@ -620,15 +558,6 @@ def run(file_path="email_stocks.json", report_type="email"):
 
     duration = time.time() - start_time
 
-    # Feed analysis results back to rotation pool A state
-    if report_type == "email" and rotation_meta is not None:
-        try:
-            from core.rotation_pool import update_pool_from_analysis
-            update_pool_from_analysis(results, concepts)
-            print("🔁 轮换池A状态已更新")
-        except Exception as _rp_exc:
-            print(f"⚠️ 轮换池A状态更新失败(不影响主报告): {_rp_exc}")
-
     today = datetime.date.today()
     if report_type == "watchlist":
         report_name = f"{today.month}月{today.day}日自选股报告.md"
@@ -640,8 +569,7 @@ def run(file_path="email_stocks.json", report_type="email"):
         market,
         duration,
         sentiment,
-        rotation_meta=rotation_meta,
-        mail_concepts=concepts,
+        source_concepts=concepts,
     )
 
     with open(report_name, "w", encoding="utf-8") as f:
@@ -658,7 +586,7 @@ def run(file_path="email_stocks.json", report_type="email"):
             report_type=report_type,
             source_file=file_path,
             market_sentiment=sentiment,
-            mail_concepts=concepts,
+            source_concepts=concepts,
             report_name=report_name,
             trade_date=dt.now(SGT).strftime("%Y-%m-%d"),
             quality_passed=quality_passed,
@@ -686,7 +614,7 @@ def run_watchlist():
 
 def main():
     parser = argparse.ArgumentParser(description="Daily stock analysis report runner.")
-    parser.add_argument("--mode", choices=("email", "watchlist"), default="email")
+    parser.add_argument("--mode", choices=("evening_review", "watchlist"), default="evening_review")
     args, unknown = parser.parse_known_args()
     if unknown:
         logging.getLogger(__name__).debug("Ignored %d unknown arg(s).", len(unknown))

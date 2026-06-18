@@ -22,7 +22,7 @@ def _item(
         "is_error": False,
         "code": code,
         "name": "样本股",
-        "source": "email",
+        "source": "evening_review",
         "quant": SimpleNamespace(
             is_demon=is_demon,
             limit_up_count_6d=limit_up_count,
@@ -49,7 +49,7 @@ class NextDaySetupTests(unittest.TestCase):
     def test_waiting_mainline_core_still_surfaces_as_conditional_attack(self):
         setup = infer_next_day_setup(
             _item(),
-            mail_concepts=["科技抱团"],
+            source_concepts=["科技抱团"],
             sentiment="指数震荡上行，科技抱团主导，分歧低吸为主",
         )
 
@@ -68,7 +68,7 @@ class NextDaySetupTests(unittest.TestCase):
                     "circuit_breaker": "跌破支撑失效。",
                 },
             ),
-            mail_concepts=["半导体"],
+            source_concepts=["半导体"],
             sentiment="分歧低吸",
         )
 
@@ -77,7 +77,7 @@ class NextDaySetupTests(unittest.TestCase):
     def test_report_section_front_loads_setup_table(self):
         section = build_next_day_setup_section(
             [_item(code="000002")],
-            mail_concepts=["科技抱团"],
+            source_concepts=["科技抱团"],
             sentiment="科技抱团主导",
         )
 

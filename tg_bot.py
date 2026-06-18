@@ -71,7 +71,7 @@ EVENING_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("EVENING_MAX_RUNTIME_SEC
 REVIEW_BOOST_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("REVIEW_BOOST_MAX_RUNTIME_SEC", "3600"), 3600) + 60
 MQ_DATA_CMD_TIMEOUT_SEC = _safe_positive_int(config.get("MQ_DATA_PUSH_TIMEOUT_SEC", "1200"), 1200) + 60
 ALLOWED_TG_RUNNER_TASKS = frozenset({
-    "daily_fusion_manual",
+    "evening_stock_analysis_manual",
     "watchlist_fusion_manual",
     "single_stock_analysis_manual",
 })
@@ -299,7 +299,7 @@ def register_commands():
         {"command": "start", "description": "开始菜单"},
         {"command": "help", "description": "帮助手册"},
         {"command": "analyze", "description": "分析单只股票 (600xxx)"},
-        {"command": "run", "description": "扫描邮件并分析"},
+        {"command": "run", "description": "读取晚间解盘并分析"},
         {"command": "watchlist", "description": "分析监控列表"},
         {"command": "add", "description": "添加自选股"},
         {"command": "remove", "description": "删除自选股"},
@@ -584,10 +584,10 @@ def cmd_list(chat_id):
     send_message("\n".join(lines), chat_id)
 
 def get_daily_sentiment():
-    """[Ver 6.3] 情报共享：读取每日邮件情绪"""
+    """[Ver 6.3] 情报共享：读取晚间解盘情绪"""
     try:
-        if os.path.exists("email_stocks.json"):
-            with open("email_stocks.json") as f:
+        if os.path.exists("evening_review_stocks.json"):
+            with open("evening_review_stocks.json") as f:
                 data = json.load(f)
                 return data.get("market_sentiment", "无")
     except: pass
@@ -654,35 +654,35 @@ def _run_analysis_impl(chat_id):
     inc("bot.run.total")
     run_t0 = time.time()
     _check_cancel()
-    task_notice(chat_id, "已接收", "run", eta="~2-6min", detail="通过统一 runner 执行邮件报告")
-    send_message("📧 *邮件分析模式*\n\n正在通过统一 runner 扫描邮件并生成报告...", chat_id)
-    _update_active_job(progress=0, detail="执行 daily_fusion_manual")
+    task_notice(chat_id, "已接收", "run", eta="~2-6min", detail="通过统一 runner 执行晚间解盘股票分析")
+    send_message("🌙 *晚间解盘股票分析模式*\n\n正在通过统一 runner 读取晚间解盘并生成报告...", chat_id)
+    _update_active_job(progress=0, detail="执行 evening_stock_analysis_manual")
 
-    result = _run_registered_task("daily_fusion_manual")
+    result = _run_registered_task("evening_stock_analysis_manual")
     _check_cancel()
     if not result.get("ok"):
         inc("bot.run.fail")
         return send_message(
-            _format_task_error("daily_fusion_manual", int(result.get("returncode", 1) or 1), result.get("markers")),
+            _format_task_error("evening_stock_analysis_manual", int(result.get("returncode", 1) or 1), result.get("markers")),
             chat_id,
         )
 
-    email_count = 0
-    if os.path.exists("email_stocks.json"):
+    analysis_count = 0
+    if os.path.exists("evening_review_stocks.json"):
         try:
-            with open("email_stocks.json") as f:
-                email_count = len(json.load(f).get("codes", []))
+            with open("evening_review_stocks.json") as f:
+                analysis_count = len(json.load(f).get("codes", []))
         except Exception:
             pass
 
     last_run_time = datetime.datetime.now()
-    last_run_count = email_count
+    last_run_count = analysis_count
     elapsed = int(time.time() - run_t0)
     observe_ms("bot.run.ms", elapsed * 1000)
     mark_success("bot.run")
     filename = pathlib.Path(result.get("report_path")).name if result.get("report_path") else "未解析"
     send_message(
-        f"✅ *邮件分析完成!*\n📈 共分析 {email_count} 只邮件股票\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`",
+        f"✅ *晚间解盘股票分析完成!*\n📈 共分析 {analysis_count} 只解盘候选\n⏱️ 耗时: {elapsed}s\n📄 报告: `{filename}`",
         chat_id,
     )
 
@@ -812,7 +812,7 @@ def cmd_start(chat_id):
 
 💡 *常用指令*:
 /analyze `600519` - 深度分析单只股票
-/run - 扫描邮件情报并分析
+/run - 读取晚间解盘并分析
 /market - 查看大盘与热点
 /watchlist - 分析监控列表
 /mq_data - 查询并发送MQ模拟盘数据文档 (仅管理员)
@@ -835,7 +835,7 @@ def cmd_help(chat_id):
 
 2️⃣ *深度分析*
 `/analyze 600519` - AI 深度分析（含 VPA 威科夫 & 剧本推演）
-`/run` - 自动扫描 Gmail 邮件获取情报并分析
+`/run` - 读取晚间解盘产出并生成股票分析
 
 3️⃣ *系统*
 `/market` - 行情与情绪扫描

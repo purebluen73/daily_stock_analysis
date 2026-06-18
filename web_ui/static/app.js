@@ -149,7 +149,7 @@ function renderAnalysis(data) {
   const first = candidates[0] || {};
   const portfolio = data.mq_portfolio || {};
   const report = data.report_context || {};
-  const latestEmail = report.latest?.email;
+  const latestEveningStock = report.latest?.evening_stock;
   const herd = data.quant_herd || {};
 
   $("analysisMetrics").innerHTML = [
@@ -173,8 +173,8 @@ function renderAnalysis(data) {
     ];
   }), "No MQ candidates.");
 
-  if (latestEmail) {
-    setText("headerSubtitle", `${latestEmail.report_name || "Latest report"} · ${latestEmail.trade_date || ""}`);
+  if (latestEveningStock) {
+    setText("headerSubtitle", `${latestEveningStock.report_name || "Latest report"} · ${latestEveningStock.trade_date || ""}`);
   }
 }
 
@@ -205,7 +205,7 @@ function renderReports(data) {
   setText("reportMeta", report.updated_at || evening.updated_at || "--");
   const concepts = Array.isArray(evening.concepts) ? evening.concepts.slice(0, 6) : [];
   $("reportBody").innerHTML = [
-    fact("Email report", latest.email ? `${latest.email.trade_date || "--"} · ${latest.email.report_name || "--"} · ${latest.email.status || "--"}` : "--"),
+    fact("Evening stock report", latest.evening_stock ? `${latest.evening_stock.trade_date || "--"} · ${latest.evening_stock.report_name || "--"} · ${latest.evening_stock.status || "--"}` : "--"),
     fact("Watchlist report", latest.watchlist ? `${latest.watchlist.trade_date || "--"} · ${latest.watchlist.report_name || "--"} · ${latest.watchlist.status || "--"}` : "--"),
     fact("Market breadth", evening.date ? `涨 ${formatNumber(evening.advancers)} / 跌 ${formatNumber(evening.decliners)} · 涨停 ${formatNumber(evening.limit_up)} / 跌停 ${formatNumber(evening.limit_down)}` : "--"),
     fact("Turnover", formatMoney(evening.turnover_total)),
