@@ -12,6 +12,15 @@ class IntradayPromptDisciplineTests(unittest.TestCase):
         self.assertIn("R 对齐与追高纠偏", source)
         self.assertIn("已远离确认价/追高性价比不足", source)
         self.assertIn("只写“量比放大/翻红/修复”不够", source)
+        self.assertNotIn("默认 WAIT/HOLD", source)
+
+    def test_intraday_prompt_rebalances_strong_mainline_confirmations(self) -> None:
+        source = (ROOT / "evolution_daemon.py").read_text(encoding="utf-8")
+
+        self.assertIn("主线强确认再评估", source)
+        self.assertIn("不能只用“远离确认价/乖离过大”一票否决", source)
+        self.assertIn("重新切到副剧本小仓 BUY", source)
+        self.assertIn("不能沿用早盘“首波探路不追”的理由全天 WAIT", source)
 
     def test_intraday_prompt_no_longer_blanket_downgrades_bias_for_non_main_stocks(self) -> None:
         source = (ROOT / "evolution_daemon.py").read_text(encoding="utf-8")
