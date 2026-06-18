@@ -161,15 +161,38 @@ def _build_hash(report_type, trade_date, valid_codes, stocks):
     return hashlib.md5(raw).hexdigest()[:8]
 
 
+def _report_freshness_key(report_type, report):
+    """Sort report contexts by freshness, with same-time watchlist taking precedence."""
+    if not isinstance(report, dict):
+        return ("", "", 0)
+    trade_date = str(report.get("trade_date") or "")
+    generated_at = str(report.get("generated_at") or "")
+    type_priority = 1 if report_type == "watchlist" else 0
+    return (trade_date, generated_at, type_priority)
+
+
 def get_report_context_for_stock(store, code):
     latest = (store or {}).get("latest", {}) or {}
     code = str(code).strip()
 
-    watchlist_ctx = ((latest.get("watchlist") or {}).get("stocks") or {}).get(code)
-    email_ctx = ((latest.get("email") or {}).get("stocks") or {}).get(code)
+    watchlist_report = latest.get("watchlist") or {}
+    email_report = latest.get("email") or {}
+    watchlist_ctx = (watchlist_report.get("stocks") or {}).get(code)
+    email_ctx = (email_report.get("stocks") or {}).get(code)
 
-    selected = watchlist_ctx or email_ctx or {}
-    selected_type = "watchlist" if watchlist_ctx else ("email" if email_ctx else "")
+    candidates = []
+    if email_ctx:
+        candidates.append(("email", email_report, email_ctx))
+    if watchlist_ctx:
+        candidates.append(("watchlist", watchlist_report, watchlist_ctx))
+
+    selected_type = ""
+    selected = {}
+    if candidates:
+        selected_type, _report, selected = max(
+            candidates,
+            key=lambda item: _report_freshness_key(item[0], item[1]),
+        )
 
     return {
         "selected_type": selected_type,
