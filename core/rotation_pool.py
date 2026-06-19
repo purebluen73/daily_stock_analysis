@@ -2,7 +2,7 @@
 Rotation pool builder for low-buy strategy.
 
 Input:
-- data/email_history.json
+- historical source history (legacy file: data/email_history.json)
 - data/stock_memory.json
 
 Output:
@@ -21,11 +21,10 @@ SGT = ZoneInfo("Asia/Singapore")
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 
-EMAIL_HISTORY_PATH = DATA_DIR / "email_history.json"
+SOURCE_HISTORY_PATH = DATA_DIR / "email_history.json"
 STOCK_MEMORY_PATH = DATA_DIR / "stock_memory.json"
 ROTATION_POOL_PATH = DATA_DIR / "rotation_pool.json"
 CONCEPT_DB_PATH = BASE_DIR / "concept_db.json"
-REPORT_CONTEXT_PATH = DATA_DIR / "report_strategy_context.json"
 
 # Wyckoff phase whitelist: C/D=low-buy, E=demon high-level pullback (R5.1)
 VALID_PHASES = {"C", "D", "E"}
@@ -43,12 +42,14 @@ TAG_BOOSTS: Dict[str, float] = {
 
 
 def _load_wyckoff_phases() -> Dict[str, str]:
-    """Load {code: wyckoff_phase} from latest report_strategy_context.json (R5.1)."""
+    """Load {code: wyckoff_phase} from active report context (R5.1)."""
     try:
-        ctx = json.loads(REPORT_CONTEXT_PATH.read_text(encoding="utf-8"))
+        from core.report_context_store import load_report_context
+
+        ctx = load_report_context()
         latest = ctx.get("latest", {})
         phases: Dict[str, str] = {}
-        for report_type in ("email", "watchlist"):
+        for report_type in ("evening_stock", "watchlist"):
             stocks = ((latest.get(report_type) or {}).get("stocks")) or {}
             for code, data in stocks.items():
                 phase = str(data.get("wyckoff_phase", "")).upper().strip()
@@ -88,7 +89,7 @@ def build_rotation_pool(
     if exclude_codes is None:
         exclude_codes = set()
 
-    history = _load_json(EMAIL_HISTORY_PATH, [])
+    history = _load_json(SOURCE_HISTORY_PATH, [])
     stock_memory = _load_json(STOCK_MEMORY_PATH, {})
     concept_db = _load_json(CONCEPT_DB_PATH, {})
 

@@ -71,7 +71,7 @@ class MQStockRanker:
 
     def rank(self, stocks: list, stock_data: dict,
              current_positions: dict, stock_memory: dict,
-             email_context: str, cycle_id: str = "open") -> Optional[dict]:
+             source_context: str, cycle_id: str = "open") -> Optional[dict]:
         """
         Full ranking pipeline: pre-filter → LLM rank → validate → cache.
         Returns rank_result dict or None on failure.
@@ -87,7 +87,7 @@ class MQStockRanker:
             # Step 2: LLM ranking
             result = self._llm_rank(
                 candidates, stock_data, current_positions,
-                stock_memory, email_context, cycle_id,
+                stock_memory, source_context, cycle_id,
             )
             if result is None:
                 logger.warning("[MQ-Rank] LLM ranking failed — degraded mode")
@@ -158,7 +158,7 @@ class MQStockRanker:
 
     def _llm_rank(self, candidates: list, stock_data: dict,
                   positions: dict, memory: dict,
-                  email_context: str, cycle_id: str) -> Optional[dict]:
+                  source_context: str, cycle_id: str) -> Optional[dict]:
         """Call LLM for portfolio ranking."""
         calibration = _load_calibration_stats(DATA_DIR / "llm_calibration.json")
         available_slots = self.max_positions - len(positions)
@@ -225,8 +225,8 @@ class MQStockRanker:
 {chr(10).join(cand_lines)}
 {herd_snippet}
 
-## 邮件作战方针
-{email_context[:500] if email_context else "无"}
+## 晚间解盘作战方针
+{source_context[:500] if source_context else "无"}
 
 ## LLM 校准统计（由 self_reflection.py 维护）
 - 全局 BUY 正确率: {calibration['buy_accuracy']}%
