@@ -21,6 +21,8 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from core.report_context_store import load_report_context
+
 BASE_DIR = Path("/opt/daily_stock_analysis")
 WEB_DIR = BASE_DIR / "web_ui"
 STATIC_DIR = WEB_DIR / "static"
@@ -30,6 +32,7 @@ TARGET_STOCKS = BASE_DIR / "target_stocks.json"
 TASK_RUNNER = BASE_DIR / "ops" / "task_runner.sh"
 WATCHLIST_LOCK = STATE_DIR / "watchlist.lock"
 TASK_LOCK = STATE_DIR / "task.lock"
+REPORT_CONTEXT_FILE = BASE_DIR / "data" / "report_strategy_context.json"
 CODE_RE = re.compile(r"^[0-9]{6}$")
 TASK_TIMEOUT_SEC = 1800
 ALLOWED_TASKS = {
@@ -44,7 +47,7 @@ DETAIL_SOURCES = {
     "mq_rank": BASE_DIR / "data" / "mq_rank_result.json",
     "mq_portfolio": BASE_DIR / "data" / "mq_portfolio_state.json",
     "quant_herd": BASE_DIR / "data" / "quant_herd_signal.json",
-    "report_context": BASE_DIR / "data" / "report_strategy_context.json",
+    "report_context": REPORT_CONTEXT_FILE,
     "evening_review": BASE_DIR / "data" / "evening_review_cache.json",
     "intraday": BASE_DIR / "data" / "intraday_simulation.json",
     "ops_metrics": BASE_DIR / "data" / "ops_metrics.json",
@@ -98,6 +101,14 @@ def load_json(path: Path, fallback: Any) -> dict[str, Any]:
         return {"ok": False, "status": "error", "meta": meta, "error": type(exc).__name__, "data": fallback}
 
 
+def load_active_report_context() -> dict[str, Any]:
+    meta = file_meta(REPORT_CONTEXT_FILE)
+    try:
+        return {"ok": True, "meta": meta, "data": load_report_context()}
+    except Exception as exc:
+        return {"ok": False, "status": "error", "meta": meta, "error": type(exc).__name__, "data": {}}
+
+
 def clamp_lines(lines: int) -> int:
     return max(1, min(LOG_LINE_MAX, int(lines)))
 
@@ -116,6 +127,15 @@ def detail_path(name: str) -> Path:
     if path is None:
         raise HTTPException(status_code=404, detail="Detail source is not allowed")
     return validate_fixed_file(path)
+
+
+def detail_payload(name: str) -> dict[str, Any]:
+    if name == "report_context":
+        payload = load_active_report_context()
+        return {"name": name, "ok": payload.get("ok"), "meta": payload.get("meta"), "data": payload.get("data")}
+    path = detail_path(name)
+    payload = load_json(path, {})
+    return {"name": name, "ok": payload.get("ok"), "meta": payload.get("meta"), "data": payload.get("data")}
 
 
 def safe_task_log_path(name: str) -> Path:
@@ -369,7 +389,7 @@ def dashboard(_: str = Depends(require_auth)) -> dict[str, Any]:
     mq_portfolio = load_json(BASE_DIR / "data" / "mq_portfolio_state.json", {})
     mq_rank = load_json(BASE_DIR / "data" / "mq_rank_result.json", {})
     quant_herd = load_json(BASE_DIR / "data" / "quant_herd_signal.json", {})
-    report_context = load_json(BASE_DIR / "data" / "report_strategy_context.json", {})
+    report_context = load_active_report_context()
     evening_review = load_json(BASE_DIR / "data" / "evening_review_cache.json", {})
     intraday = load_json(BASE_DIR / "data" / "intraday_simulation.json", [])
     return {
@@ -387,7 +407,7 @@ def dashboard(_: str = Depends(require_auth)) -> dict[str, Any]:
 
 @app.get("/api/watchlist")
 def get_watchlist(_: str = Depends(require_auth)) -> dict[str, Any]:
-    report_context = load_json(BASE_DIR / "data" / "report_strategy_context.json", {})
+    report_context = load_active_report_context()
     quant_herd = load_json(BASE_DIR / "data" / "quant_herd_signal.json", {})
     evening_review = load_json(BASE_DIR / "data" / "evening_review_cache.json", {})
     intraday = load_json(BASE_DIR / "data" / "intraday_simulation.json", [])
@@ -420,7 +440,7 @@ def reports(_: str = Depends(require_auth)) -> dict[str, Any]:
     except Exception:
         latest_quant = None
     return {
-        "report_context": summarize_report_context(load_json(BASE_DIR / "data" / "report_strategy_context.json", {})),
+        "report_context": summarize_report_context(load_active_report_context()),
         "evening_review": summarize_evening(load_json(BASE_DIR / "data" / "evening_review_cache.json", {})),
         "quant_herd_latest_markdown": latest_quant,
     }
@@ -428,9 +448,7 @@ def reports(_: str = Depends(require_auth)) -> dict[str, Any]:
 
 @app.get("/api/details/{name}")
 def detail(name: str, _: str = Depends(require_auth)) -> dict[str, Any]:
-    path = detail_path(name)
-    payload = load_json(path, {})
-    return {"name": name, "ok": payload.get("ok"), "meta": payload.get("meta"), "data": payload.get("data")}
+    return detail_payload(name)
 
 
 @app.get("/api/logs")
