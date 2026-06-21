@@ -53,6 +53,7 @@ class TrendAnalysisResult:
     is_shrink_drop: bool = False
     semantic_tags: Dict[str, Any] = field(default_factory=dict)  # [V7.0] 身份核验与博弈边界
     vwap_data: Dict[str, Any] = field(default_factory=dict)  # [V9.0] 多周期VWAP
+    technical_signals: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -76,6 +77,7 @@ class TrendAnalysisResult:
             'reasons': self.signal_reasons,
             'semantic_tags': self.semantic_tags,  # [V7.0] 身份核验与博弈边界
             'vwap_data': self.vwap_data,  # [V9.0]
+            'technical_signals': self.technical_signals,
         }
 
 class StockTrendAnalyzer:
@@ -474,4 +476,3 @@ class StockTrendAnalyzer:
                 return t - open_t - 90     # 下午: 减去90分钟午休
         except Exception:
             return 120  # 异常时返回半天
-

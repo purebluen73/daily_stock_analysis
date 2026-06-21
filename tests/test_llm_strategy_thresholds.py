@@ -91,6 +91,15 @@ class PromptDisciplineTests(unittest.TestCase):
         self.assertNotIn("Phase E + 妖股 = 锁仓 (HOLD)", prompt_source)
         self.assertNotIn("邮件股票分析", prompt_source)
 
+    def test_technical_signal_discipline_is_present(self) -> None:
+        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+
+        self.assertIn("1H技术信号证据层", prompt_source)
+        self.assertIn("1H双孕线上破 + 1H站上MA30", prompt_source)
+        self.assertIn("不得单独扣分、不得把股票机械降级为观望/趋势防守", prompt_source)
+        self.assertIn("不得新增操作风格枚举", prompt_source)
+        self.assertIn("市场regime必须作为先验", prompt_source)
+
 
 if __name__ == "__main__":
     unittest.main()

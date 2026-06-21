@@ -13,6 +13,7 @@ import time
 from concept_db import get_concept_tag
 from core.config_loader import load_runtime_config
 from core.risk_control import apply_risk_policy
+from core.technical_signals import collect_technical_signals
 from data_fetcher import get_500day_csv, get_market_summary, get_stock_news
 from llm_strategy import FusionStrategy
 from stock_analyzer import StockTrendAnalyzer
@@ -56,6 +57,42 @@ def _safe_first(value, default="N/A"):
     return default
 
 
+def _fmt_level(value):
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _technical_evidence_text(payload):
+    if not isinstance(payload, dict) or not payload:
+        return "1H技术指标: N/A"
+    if payload.get("status") != "ready":
+        return f"1H技术指标不可用({payload.get('reason', 'unknown')})，不作为扣分项"
+    di = payload.get("double_inside_1h") or {}
+    ma = payload.get("ma_1h") or {}
+    state = di.get("state", "none")
+    if state == "triggered":
+        di_text = "1H双孕线上破"
+    elif state == "active_setup":
+        di_text = "1H双孕线压缩中"
+    elif state == "failed":
+        di_text = "1H双孕线失败"
+    else:
+        di_text = "1H双孕线未触发"
+    above = "站上" if ma.get("close_above_ma30") else "未站上"
+    parts = [
+        di_text,
+        f"1H收盘{above}MA30(close={_fmt_level(ma.get('close'))}, MA30={_fmt_level(ma.get('ma30'))})",
+    ]
+    evidence = payload.get("evidence") or {}
+    if evidence.get("attack"):
+        parts.append("进攻证据: " + "、".join(str(x) for x in evidence.get("attack", [])[:3]))
+    if evidence.get("risk"):
+        parts.append("风险证据: " + "、".join(str(x) for x in evidence.get("risk", [])[:3]))
+    return "；".join(parts)
+
+
 def _build_report(code: str) -> tuple[str, pathlib.Path, int]:
     t0 = time.time()
     df, csv_text, name = get_500day_csv(code)
@@ -71,6 +108,7 @@ def _build_report(code: str) -> tuple[str, pathlib.Path, int]:
         market_summary = "### 📊 市场数据获取中..."
 
     quant = StockTrendAnalyzer().analyze(df, code)
+    quant.technical_signals = collect_technical_signals(code)
     q = quant.to_dict()
     wyckoff = FusionStrategy().analyze(code, name, q, csv_text, news, concepts, sentiment)
     wyckoff = apply_risk_policy(wyckoff, q, CFG)
@@ -87,6 +125,7 @@ def _build_report(code: str) -> tuple[str, pathlib.Path, int]:
     volume_ratio = q.get("volume_ratio", q.get("volume_ratio_5d", 1.0)) or 1.0
     demon_tag = "👹 **妖股认证 (6天4板)**" if q.get("is_demon") else ""
     news_text = (news or "无实时新闻").replace(chr(10), " ")[:200]
+    technical_text = _technical_evidence_text(q.get("technical_signals") or {})
 
     report_content = f"""# 📅 {name} ({code}) 威科夫深度分析报告
 日期: {datetime.date.today()}
@@ -129,6 +168,7 @@ def _build_report(code: str) -> tuple[str, pathlib.Path, int]:
 * **形态**: 连板数 {q.get("limit_up_count_6d", 0)} | 缩量急跌: {"YES" if q.get("is_shrink_drop") else "NO"}
 * **趋势**: {q.get("trend_status", "N/A")} | 量比 {float(volume_ratio):.2f}
 * **点位**: 🟢支撑 {support} | 🔴压力 {resistance}
+* **指标信号**: {technical_text}
 
 **4. 📰 情报回溯 (Intel)**
 > {news_text}...

@@ -11,6 +11,7 @@ def _item(
     scenarios=None,
     is_demon=False,
     limit_up_count=0,
+    technical_signals=None,
 ):
     if scenarios is None:
         scenarios = {
@@ -29,6 +30,7 @@ def _item(
             trend_status=SimpleNamespace(value="多头排列"),
             volume_ratio_5d=1.25,
             bias_ma5=6.2,
+            technical_signals=technical_signals or {},
         ),
         "wyckoff": {
             "final_decision": decision,
@@ -84,6 +86,29 @@ class NextDaySetupTests(unittest.TestCase):
         self.assertIn("次日进攻雷达", section)
         self.assertIn("样本股(000002)", section)
         self.assertIn("条件触发", section)
+
+    def test_technical_signal_adds_attack_basis_without_new_style(self):
+        setup = infer_next_day_setup(
+            _item(
+                technical_signals={
+                    "status": "ready",
+                    "triggered_above_ma30": True,
+                    "double_inside_1h": {"state": "triggered"},
+                    "evidence": {
+                        "attack": ["1H双孕线上破+站上MA30共振"],
+                        "trend": ["1H收盘站上MA30"],
+                        "risk": [],
+                        "neutral": [],
+                    },
+                }
+            ),
+            source_concepts=["科技抱团"],
+            sentiment="强修复，科技主线强化，条件做多",
+        )
+
+        self.assertIsNotNone(setup)
+        self.assertIn("1H双孕线上破+MA30", setup["basis"])
+        self.assertEqual(setup["trade_style"], "👀观望")
 
 
 if __name__ == "__main__":

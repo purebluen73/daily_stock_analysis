@@ -451,6 +451,34 @@ class FusionStrategy:
             return f"{v_str}  乖离 {b_str}  [{p}]"
         used_fallback_literal = "true" if dt_meta.get("used_fallback") else "false"
 
+        # [V10.1] 1H technical evidence. This is evidence, not a gate.
+        tech_d = quant_data.get("technical_signals")
+        tech_d = tech_d if isinstance(tech_d, dict) else {}
+        tech_status = tech_d.get("status", "unavailable")
+        tech_di = tech_d.get("double_inside_1h") if isinstance(tech_d.get("double_inside_1h"), dict) else {}
+        tech_ma = tech_d.get("ma_1h") if isinstance(tech_d.get("ma_1h"), dict) else {}
+        tech_ev = tech_d.get("evidence") if isinstance(tech_d.get("evidence"), dict) else {}
+
+        def _fmt_list(values):
+            values = values if isinstance(values, list) else []
+            return "、".join(str(x) for x in values[:4]) if values else "无"
+
+        tech_summary = (
+            f"status={tech_status}; "
+            f"double_inside_1h={tech_di.get('state', 'none')}; "
+            f"triggered_above_ma30={tech_d.get('triggered_above_ma30', False)}; "
+            f"close={tech_ma.get('close', 'N/A')}; ma30={tech_ma.get('ma30', 'N/A')}; "
+            f"above_ma30={tech_ma.get('close_above_ma30', False)}; "
+            f"ma30_slope={tech_ma.get('ma30_slope', 'N/A')}; "
+            f"score_hint={tech_d.get('score_hint', 0)}"
+        )
+        tech_evidence_text = (
+            f"进攻证据={_fmt_list(tech_ev.get('attack'))}; "
+            f"趋势证据={_fmt_list(tech_ev.get('trend'))}; "
+            f"风险证据={_fmt_list(tech_ev.get('risk'))}; "
+            f"中性说明={_fmt_list(tech_ev.get('neutral'))}"
+        )
+
         # [V8.0] 读取进化引擎记忆
         _evo_warning = ""
         _stock_memory_info = "无前科记录"
@@ -570,6 +598,19 @@ class FusionStrategy:
           * Phase D/SOS: 价格放量站上VWAP20 → 强度确认
           * Phase E: above_count等于有效周期数 → 多头成本结构完整
           * Distribution风险: VWAP60乖离>25% → 派发风险提示
+
+        **【第三层A+：1H技术信号证据层 (V10.1)】**
+        * 技术信号摘要: {tech_summary}
+        * 技术证据拆分: {tech_evidence_text}
+
+        **1H技术信号使用纪律（硬约束）**:
+        - 1H双孕线、1H MA30、VWAP、Wyckoff 是同一套风格判断的证据，不得新增操作风格枚举。
+        - `1H双孕线上破 + 1H站上MA30` 是正向进攻/延续证据：可提高 BUY 条件、主剧本概率、confidence 和 next-day trigger 权重。
+        - 缺少1H双孕线、1H技术指标不可用、或未站上MA30，只能表示“缺少该项增强”，**不得单独扣分、不得把股票机械降级为观望/趋势防守**。
+        - 只有明确失败证据（如1H双孕线上破后跌回母线区间、下破母线低点、上破后无法站稳MA30）才可作为风险证据。
+        - 市场regime必须作为先验：强修复/成交放大/科技主线强化/条件做多环境下，有 Wyckoff/VWAP/1H 技术共振的主线核心或强势股，不得只因“不能追高/缺少某单项信号”批量压成 WAIT/HOLD；若仍不BUY，必须写清等待的具体确认价、量价条件和失效条件。
+        - 弱市/退潮环境下，1H上破只能作为小仓或条件触发证据，不能无视VWAP失守、Wyckoff派发或主线退潮直接进攻。
+        - 主剧本/副剧本必须解释这些技术证据如何支持或反驳当前风格；reason 中必须至少点名一个支持主剧本的技术证据或说明“技术信号中性/不可用且未扣分”。
 
         **【第三层B：战法映射 (Logic Mapping)】**
         * 连板高度: 近6天 {quant_data['limit_up_count_6d']} 板

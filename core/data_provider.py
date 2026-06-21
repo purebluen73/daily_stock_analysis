@@ -7,6 +7,7 @@ external APIs directly from business modules.
 Methods:
   - get_spot_snapshot()       → full A-share realtime snapshot (Sina)
   - fetch_hist(symbol,s,e)    → K-line history (Sina primary → EM MCP fallback)
+  - fetch_intraday_minute(symbol,period) → intraday minute bars (Sina)
   - get_index_data()          → major index quotes (Sina spot → Sina daily fallback)
   - get_stock_t1(codes,date)  → T+1 individual stock data (EM MCP)
   - get_market_snapshot()     → full A-share quantitative snapshot (Sina HQNode)
@@ -71,6 +72,7 @@ class ProviderResult:
 
     data types per method:
       - fetch_hist       → pd.DataFrame
+      - fetch_intraday_minute → pd.DataFrame
       - get_spot_snapshot → pd.DataFrame
       - get_index_data   → list[dict]  ({name, close, change_pct})
       - get_stock_t1     → dict[str, dict]  ({code: {close, change_pct, volume}})
@@ -295,6 +297,87 @@ class DataProviderManager:
                     provider, symbol, code, elapsed,
                 )
         return err
+
+    # ── fetch_intraday_minute ──────────────────────────────────────────
+    def _fetch_intraday_minute_sina(
+        self,
+        symbol: str,
+        period: str = "60",
+        adjust: str = "qfq",
+    ) -> pd.DataFrame:
+        pref = "sh" if symbol.startswith("6") else "sz"
+        return _call_with_retry(
+            lambda: ak.stock_zh_a_minute(
+                symbol=f"{pref}{symbol}",
+                period=str(period),
+                adjust=adjust,
+            ),
+            retries=2,
+        )
+
+    def fetch_intraday_minute(
+        self,
+        symbol: str,
+        period: str = "60",
+        adjust: str = "qfq",
+    ) -> ProviderResult:
+        """Fetch A-share intraday minute bars from the unified data provider.
+
+        This is a non-blocking evidence source for report quality. Callers
+        should treat failures as indicator-unavailable, not as stock rejection.
+        """
+        period = str(period)
+        if not _validate_code(symbol):
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message=f"invalid symbol: {symbol}",
+            )
+        if period not in {"1", "5", "15", "30", "60"}:
+            return ProviderResult(
+                ok=False, data=None, provider="none",
+                error_code=DataErrorCode.INVALID_INPUT,
+                error_message=f"invalid period: {period}",
+            )
+
+        provider = "sina_minute"
+        br = self._breaker(f"fetch_intraday_minute_{period}", provider)
+        if not br.allow():
+            return ProviderResult(
+                ok=False, data=None, provider=provider,
+                error_code=DataErrorCode.ALL_BREAKERS_OPEN,
+                error_message=f"{provider} circuit-broken",
+                granularity=f"{period}m",
+            )
+
+        t0 = time.monotonic()
+        try:
+            df = self._fetch_intraday_minute_sina(symbol, period=period, adjust=adjust)
+            if df is None or df.empty:
+                raise ValueError("empty minute dataframe")
+            br.on_success()
+            elapsed = (time.monotonic() - t0) * 1000
+            logger.info(
+                "DP|fetch_intraday_minute|provider=%s|symbol=%s|period=%s|rows=%d|elapsed=%.0fms",
+                provider, symbol, period, len(df), elapsed,
+            )
+            return ProviderResult(
+                ok=True, data=df, provider=provider,
+                granularity=f"{period}m",
+            )
+        except Exception as e:
+            br.on_failure()
+            code = _normalize_error_code(e)
+            elapsed = (time.monotonic() - t0) * 1000
+            logger.warning(
+                "DP|fetch_intraday_minute|provider=%s|symbol=%s|period=%s|error=%s|elapsed=%.0fms",
+                provider, symbol, period, code, elapsed,
+            )
+            return ProviderResult(
+                ok=False, data=None, provider=provider,
+                error_code=code, error_message=_sanitize_error(e),
+                granularity=f"{period}m",
+            )
 
     # ── get_spot_snapshot ──────────────────────────────────────────────
     def get_spot_snapshot(self) -> ProviderResult:

@@ -19,6 +19,7 @@ from core.metrics import inc, observe_ms, mark_success
 from core.risk_control import apply_risk_policy
 from core.report_context_store import write_report_context
 from core.evening_stock_source import OUTPUT_PATH as EVENING_STOCK_SOURCE_PATH, write_evening_stock_source
+from core.technical_signals import collect_technical_signals
 
 # === Heartbeat for Watchdog ===
 HEARTBEAT_FILE = pathlib.Path(__file__).parent / ".heartbeat"
@@ -86,8 +87,10 @@ def process_single_stock(code, analyzer, brain, source_concepts, market_sentimen
 
         news = get_stock_news(code)
         quant = analyzer.analyze(df, code)
-        wyckoff = brain.analyze(code, name, quant.to_dict(), csv, news, source_concepts, market_sentiment)
-        wyckoff = apply_risk_policy(wyckoff, quant.to_dict(), CFG)
+        quant.technical_signals = collect_technical_signals(code)
+        quant_data = quant.to_dict()
+        wyckoff = brain.analyze(code, name, quant_data, csv, news, source_concepts, market_sentiment)
+        wyckoff = apply_risk_policy(wyckoff, quant_data, CFG)
         print(f"   ✅ 完成: {name}")
         return {
             "is_error": False,
@@ -163,6 +166,52 @@ def _fmt_level(value):
         return "N/A"
 
 
+def _technical_payload_from_quant(quant):
+    payload = _safe_quant_attr(quant, "technical_signals", {}) or {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _technical_evidence_text(payload):
+    if not payload:
+        return "1H技术指标: N/A"
+    status = payload.get("status", "unavailable")
+    if status != "ready":
+        return f"1H技术指标不可用({payload.get('reason', 'unknown')})，不作为扣分项"
+
+    parts = []
+    di = payload.get("double_inside_1h") or {}
+    ma = payload.get("ma_1h") or {}
+    state = di.get("state", "none")
+    if state == "triggered":
+        parts.append(
+            "1H双孕线上破"
+            + (f"({di.get('trigger_time')})" if di.get("trigger_time") else "")
+        )
+    elif state == "active_setup":
+        parts.append("1H双孕线压缩中")
+    elif state == "failed":
+        parts.append("1H双孕线失败")
+    else:
+        parts.append("1H双孕线未触发")
+
+    ma30 = ma.get("ma30")
+    close = ma.get("close")
+    above = "站上" if ma.get("close_above_ma30") else "未站上"
+    parts.append(f"1H收盘{above}MA30(close={_fmt_level(close)}, MA30={_fmt_level(ma30)})")
+    slope = ma.get("ma30_slope")
+    if slope:
+        parts.append(f"MA30斜率={slope}")
+
+    evidence = payload.get("evidence") or {}
+    attack = evidence.get("attack") or []
+    risk = evidence.get("risk") or []
+    if attack:
+        parts.append("进攻证据: " + "、".join(str(x) for x in attack[:3]))
+    if risk:
+        parts.append("风险证据: " + "、".join(str(x) for x in risk[:3]))
+    return "；".join(parts)
+
+
 def _contains_any(text, keywords):
     return any(k in text for k in keywords)
 
@@ -194,6 +243,7 @@ def infer_next_day_setup(item, source_concepts=None, sentiment=""):
     trend_status = _value_text(_safe_quant_attr(q, "trend_status", ""))
     volume_ratio = _safe_quant_attr(q, "volume_ratio_5d", None)
     bias_ma5 = _safe_quant_attr(q, "bias_ma5", None)
+    tech = _technical_payload_from_quant(q)
 
     core_keywords = (
         "钦定真龙", "野龙", "容量核心", "核心趋势", "情绪龙", "连板高度",
@@ -231,6 +281,10 @@ def infer_next_day_setup(item, source_concepts=None, sentiment=""):
         score += 1
     if "多头" in trend_status:
         score += 1
+    if tech.get("triggered_above_ma30"):
+        score += 4
+    elif (tech.get("double_inside_1h") or {}).get("state") == "triggered":
+        score += 2
     try:
         if volume_ratio is not None and float(volume_ratio) >= 1.1:
             score += 1
@@ -272,6 +326,10 @@ def infer_next_day_setup(item, source_concepts=None, sentiment=""):
         basis.append("命中解盘主线")
     if "多头" in trend_status:
         basis.append(trend_status)
+    if tech.get("triggered_above_ma30"):
+        basis.append("1H双孕线上破+MA30")
+    elif (tech.get("double_inside_1h") or {}).get("state") == "triggered":
+        basis.append("1H双孕线上破")
     if volume_ratio is not None:
         try:
             basis.append(f"量比{float(volume_ratio):.2f}")
@@ -375,6 +433,7 @@ def generate_report(results, market_sum, duration, sentiment, source_concepts=No
         q = item["quant"]
         w = item["wyckoff"]
         scenarios = w.get("scenarios", {})
+        technical_text = _technical_evidence_text(_technical_payload_from_quant(q))
 
         icon = "⚪"
         dec = w.get("final_decision", "WAIT")
@@ -419,6 +478,7 @@ def generate_report(results, market_sum, duration, sentiment, source_concepts=No
 * **形态**: 连板数 {q.limit_up_count_6d} | 缩量急跌: {'YES' if q.is_shrink_drop else 'NO'}
 * **趋势**: {q.trend_status.value} | 量比 {q.volume_ratio_5d:.2f}
 * **点位**: 🟢支撑 {q.support_levels[0]:.2f} | 🔴压力 {q.resistance_levels[0]:.2f}
+* **指标信号**: {technical_text}
 
 **4. 📰 情报回溯 (Intel)**
 > {item['news'].replace(chr(10), ' ')[:200]}...
