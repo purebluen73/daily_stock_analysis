@@ -53,6 +53,22 @@ def latest_evening_review_path(reports_dir: Path = REPORTS_DIR) -> Path:
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
+def _today_str() -> str:
+    return datetime.now(SGT).strftime("%Y-%m-%d")
+
+
+def _assert_source_date(report: dict[str, Any], report_path: Path, expected_date: str | None) -> None:
+    if not expected_date:
+        return
+    source_date = str(report.get("date") or "").strip()
+    if source_date != expected_date:
+        raise ValueError(
+            "evening_review source_date mismatch: "
+            f"expected={expected_date} actual={source_date or 'UNKNOWN'} "
+            f"source={report_path}; current evening review is not ready"
+        )
+
+
 def _mainline_book(report: dict[str, Any]) -> dict[str, Any]:
     meta = report.get("meta") if isinstance(report.get("meta"), dict) else {}
     market_data = report.get("market_data") if isinstance(report.get("market_data"), dict) else {}
@@ -125,9 +141,16 @@ def _stock_role_items(report: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def build_evening_stock_source(report_path: Path | None = None) -> dict[str, Any]:
+def build_evening_stock_source(
+    report_path: Path | None = None,
+    expected_date: str | None = None,
+) -> dict[str, Any]:
+    auto_latest = report_path is None
     report_path = report_path or latest_evening_review_path()
     report = _load_json(report_path)
+    if expected_date is None and auto_latest:
+        expected_date = _today_str()
+    _assert_source_date(report, report_path, expected_date)
     concepts = _market_concepts(report)
     rotation_directions = _rotation_directions(report)
 
@@ -196,8 +219,12 @@ def build_evening_stock_source(report_path: Path | None = None) -> dict[str, Any
     }
 
 
-def write_evening_stock_source(report_path: Path | None = None, output_path: Path = OUTPUT_PATH) -> dict[str, Any]:
-    payload = build_evening_stock_source(report_path)
+def write_evening_stock_source(
+    report_path: Path | None = None,
+    output_path: Path = OUTPUT_PATH,
+    expected_date: str | None = None,
+) -> dict[str, Any]:
+    payload = build_evening_stock_source(report_path, expected_date=expected_date)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=f".{output_path.name}.", suffix=".tmp", dir=str(output_path.parent))
     try:

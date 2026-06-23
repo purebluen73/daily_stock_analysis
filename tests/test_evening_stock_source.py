@@ -58,6 +58,30 @@ class EveningStockSourceTests(unittest.TestCase):
         self.assertEqual(result["stock_roles"]["000001"]["role_label"], "情绪龙")
         self.assertIn("晚间解盘：强修分歧", result["market_sentiment"])
 
+    def test_rejects_stale_source_when_expected_date_is_required(self):
+        payload = {
+            "date": "2026-06-22",
+            "generated_at": "2026-06-22 21:04:00",
+            "meta": {"title": "旧解盘"},
+            "market_data": {
+                "concepts": [{"name": "旧主线"}],
+                "mainline_candidate_book": {
+                    "all_stock_roles": {
+                        "capacity_core": [
+                            {"code": "600487", "name": "亨通光电", "theme": "旧主线"}
+                        ]
+                    }
+                },
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-06-22.json"
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "source_date mismatch"):
+                build_evening_stock_source(path, expected_date="2026-06-23")
+
 
 if __name__ == "__main__":
     unittest.main()
