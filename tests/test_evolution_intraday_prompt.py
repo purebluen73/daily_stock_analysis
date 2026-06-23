@@ -32,6 +32,12 @@ class IntradayPromptDisciplineTests(unittest.TestCase):
         self.assertIn("非主线杂毛（不含妖股/情绪龙/连板高度票）", source)
         self.assertIn("高乖离、急拉、量比回落时继续 WAIT", source)
 
+    def test_intraday_daemon_exits_at_market_close_boundary(self) -> None:
+        source = (ROOT / "evolution_daemon.py").read_text(encoding="utf-8")
+
+        self.assertIn("if t >= 15 * 60:", source)
+        self.assertNotIn("if t > 15 * 60:", source)
+
 
 if __name__ == "__main__":
     unittest.main()

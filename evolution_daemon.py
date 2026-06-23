@@ -1091,8 +1091,8 @@ def run_daemon():
         now = datetime.now()
         t = now.hour * 60 + now.minute
         
-        if t > 15 * 60:
-            logger.info("🛑 15:00 已过，今日盘中模拟结束")
+        if t >= 15 * 60:
+            logger.info("🛑 15:00 已到，今日盘中模拟结束")
             break
             
         if not is_trading_time():
