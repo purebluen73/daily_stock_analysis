@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -30,11 +31,14 @@ ROLE_LABELS = {
     "second_wave": "二波/补涨",
     "catalyst": "催化跟踪",
     "emotion_dragon": "情绪龙",
+    "avoid_late_stage": "正文观察",
 }
 
 
 def normalize_code(value: Any) -> str:
-    code = str(value or "").strip()
+    code = str(value or "").strip().lower()
+    if code.startswith(("sh", "sz", "bj")):
+        code = code[2:]
     return code if len(code) == 6 and code.isdigit() else ""
 
 
@@ -116,6 +120,7 @@ def _battle_plan(report: dict[str, Any], concepts: list[str]) -> str:
 
 
 def _stock_role_items(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Legacy fallback: use candidate-book roles when final stock_roles is absent."""
     book = _mainline_book(report)
     all_roles = book.get("all_stock_roles") if isinstance(book.get("all_stock_roles"), dict) else {}
     items: list[dict[str, Any]] = []
@@ -141,6 +146,122 @@ def _stock_role_items(report: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
+def _stock_name(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _candidate_lookup(report: dict[str, Any]) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Build lookup from the large candidate book without expanding the analysis universe."""
+    by_role_name: dict[tuple[str, str], dict[str, Any]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
+
+    for item in _stock_role_items(report):
+        name = _stock_name(item.get("name"))
+        role = str(item.get("role") or "").strip()
+        if not name:
+            continue
+        by_name.setdefault(name, item)
+        if role:
+            by_role_name.setdefault((role, name), item)
+    return by_role_name, by_name
+
+
+@lru_cache(maxsize=1)
+def _spot_name_lookup() -> dict[str, dict[str, Any]]:
+    """Resolve final article stock names through the shared market data provider."""
+    try:
+        from core.data_provider import get_provider
+
+        result = get_provider().get_spot_snapshot()
+        df = result.data if result.ok else None
+    except Exception:
+        return {}
+    if df is None or getattr(df, "empty", True):
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for row in df.to_dict("records"):
+        name = _stock_name(row.get("name") or row.get("名称") or row.get("股票名称"))
+        code = normalize_code(row.get("code") or row.get("代码") or row.get("symbol"))
+        if name and code:
+            out.setdefault(name, {"code": code, "name": name})
+    return out
+
+
+def _merge_selected_role_item(raw: Any, role: str, lookup: dict[tuple[str, str], dict[str, Any]], by_name: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Resolve one final evening-review stock role into a code-bearing item."""
+    if isinstance(raw, dict):
+        item = dict(raw)
+        name = _stock_name(item.get("name"))
+    else:
+        name = _stock_name(raw)
+        item = {"name": name}
+
+    if not name:
+        return None
+
+    matched = lookup.get((role, name)) or by_name.get(name) or {}
+    merged = dict(matched)
+    merged.update({k: v for k, v in item.items() if v not in (None, "", [], {})})
+    merged.setdefault("name", name)
+    merged["role"] = role
+    if not merged.get("theme"):
+        merged["theme"] = merged.get("concept")
+    return merged
+
+
+def _article_stock_items(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract every A-share stock name that appears in the visible article text."""
+    article = str(report.get("article") or "")
+    if not article.strip():
+        return []
+
+    lookup = _spot_name_lookup()
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    matches = []
+    for name, entry in lookup.items():
+        if not name or len(name) < 2:
+            continue
+        pos = article.find(name)
+        if pos >= 0:
+            matches.append((pos, -len(name), name, entry))
+    matches.sort()
+
+    for _, _, name, entry in matches:
+        code = normalize_code(entry.get("code"))
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        items.append({
+            "code": code,
+            "name": name,
+            "role": "article_mention",
+            "role_label": "正文提及",
+            "theme": "晚间解盘正文",
+        })
+
+    return items
+
+
+def _final_stock_role_items(report: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """Use the final article stock mentions as the stock-analysis universe."""
+    meta = report.get("meta") if isinstance(report.get("meta"), dict) else {}
+    lookup, by_name = _candidate_lookup(report)
+    items: list[dict[str, Any]] = []
+    article_items = _article_stock_items(report)
+    if not article_items:
+        return [], False
+
+    for raw in article_items:
+        role = str(raw.get("role") or "").strip()
+        item = _merge_selected_role_item(raw, role, lookup, by_name)
+        if item:
+            items.append(item)
+
+    return items, bool(items)
+
+
 def build_evening_stock_source(
     report_path: Path | None = None,
     expected_date: str | None = None,
@@ -159,12 +280,24 @@ def build_evening_stock_source(
     stock_roles: dict[str, dict[str, Any]] = {}
     role_seen: set[tuple[str, str]] = set()
 
-    for item in _stock_role_items(report):
+    selected_items, has_final_roles = _final_stock_role_items(report)
+    source_scope = "article_text_mentions" if has_final_roles else "candidate_book_fallback"
+    if not selected_items and not has_final_roles:
+        selected_items = _stock_role_items(report)
+
+    unresolved_count = 0
+    for item in selected_items:
         code = normalize_code(item.get("code"))
+        if not code and source_scope == "article_text_mentions":
+            resolved = _spot_name_lookup().get(_stock_name(item.get("name")))
+            if resolved:
+                code = normalize_code(resolved.get("code"))
+                item.setdefault("code", code)
         if not code:
+            unresolved_count += 1
             continue
         role = str(item.get("role") or "").strip()
-        if role == "avoid_late_stage":
+        if role == "avoid_late_stage" and source_scope != "article_text_mentions":
             continue
         key = (code, role)
         if key in role_seen:
@@ -178,7 +311,7 @@ def build_evening_stock_source(
                 "name": str(item.get("name") or "").strip(),
                 "theme": theme,
                 "role": role,
-                "role_label": ROLE_LABELS.get(role, role),
+                "role_label": str(item.get("role_label") or ROLE_LABELS.get(role, role)),
                 "features": item.get("features") if isinstance(item.get("features"), dict) else {},
                 "reasons": item.get("reasons") if isinstance(item.get("reasons"), list) else [],
                 "source_branches": item.get("source_branches") if isinstance(item.get("source_branches"), list) else [],
@@ -189,7 +322,7 @@ def build_evening_stock_source(
             existing.setdefault("additional_roles", []).append(
                 {
                     "role": role,
-                    "role_label": ROLE_LABELS.get(role, role),
+                    "role_label": str(item.get("role_label") or ROLE_LABELS.get(role, role)),
                     "theme": str(item.get("theme") or item.get("concept") or "").strip(),
                 }
             )
@@ -200,6 +333,7 @@ def build_evening_stock_source(
         "source_type": "evening_review",
         "source_file": str(report_path),
         "source_date": source_date,
+        "source_article": str(report.get("article") or ""),
         "generated_at": datetime.now(SGT).strftime("%Y-%m-%d %H:%M:%S"),
         "evening_review_generated_at": report.get("generated_at"),
         "codes": code_order,
@@ -215,6 +349,8 @@ def build_evening_stock_source(
             "bias": (report.get("meta") or {}).get("bias") if isinstance(report.get("meta"), dict) else None,
             "position_pct": (report.get("meta") or {}).get("position_pct") if isinstance(report.get("meta"), dict) else None,
             "candidate_count": len(code_order),
+            "candidate_scope": source_scope,
+            "unresolved_selected_count": unresolved_count,
         },
     }
 

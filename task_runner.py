@@ -60,14 +60,7 @@ TASK_REGISTRY: dict[str, dict] = {
         "requires_trading_day": False,
         "allow_force": False,
         "script": "main_fusion.py",
-        "default_args": ["--mode", "evening_review"],
-        "pre_steps": [
-            {
-                "script": "evening_stock_feed.py",
-                "args": [],
-                "fail_fatal": True,
-            },
-        ],
+        "default_args": ["--mode", "evening_review", "--source-file", "evening_review_stocks.json"],
     },
     "watchlist_fusion_manual": {
         "requires_trading_day": False,

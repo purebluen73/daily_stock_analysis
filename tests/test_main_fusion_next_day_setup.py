@@ -1,7 +1,8 @@
 import unittest
+import datetime
 from types import SimpleNamespace
 
-from main_fusion import build_next_day_setup_section, generate_report, infer_next_day_setup
+from main_fusion import build_next_day_setup_section, generate_report, infer_next_day_setup, _resolve_report_day
 
 
 def _item(
@@ -56,6 +57,18 @@ def _item(
 
 
 class NextDaySetupTests(unittest.TestCase):
+    def test_report_day_uses_evening_stock_source_date(self):
+        self.assertEqual(
+            _resolve_report_day({"source_date": "2026-06-24"}),
+            datetime.date(2026, 6, 24),
+        )
+
+    def test_explicit_report_date_overrides_source_date(self):
+        self.assertEqual(
+            _resolve_report_day({"source_date": "2026-06-24"}, "2026-06-23"),
+            datetime.date(2026, 6, 23),
+        )
+
     def test_waiting_mainline_core_still_surfaces_as_conditional_attack(self):
         setup = infer_next_day_setup(
             _item(),

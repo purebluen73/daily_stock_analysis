@@ -81,11 +81,127 @@ class TrendAnalysisResult:
         }
 
 class StockTrendAnalyzer:
+    def _safe_float(self, value, default: float = 0.0) -> float:
+        try:
+            number = float(value)
+            return number if np.isfinite(number) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _tail_mean(self, series: pd.Series, window: int, default: float) -> float:
+        numeric = pd.to_numeric(series, errors='coerce').dropna()
+        if numeric.empty:
+            return default
+        value = numeric.tail(min(window, len(numeric))).mean()
+        return self._safe_float(value, default)
+
+    def _ensure_price_levels(self, result: TrendAnalysisResult, df: pd.DataFrame | None = None) -> TrendAnalysisResult:
+        price = self._safe_float(result.current_price, 0.0)
+        if price <= 0 and df is not None and 'close' in df.columns and len(df) > 0:
+            price = self._safe_float(pd.to_numeric(df['close'], errors='coerce').dropna().iloc[-1], 0.0)
+            result.current_price = price
+        if price <= 0:
+            return result
+
+        def _valid_levels(levels):
+            out = []
+            for level in levels or []:
+                value = self._safe_float(level, 0.0)
+                if value > 0:
+                    out.append(round(value, 2))
+            return out
+
+        supports = _valid_levels(result.support_levels)
+        resistances = _valid_levels(result.resistance_levels)
+
+        if not supports:
+            supports = [round(price * 0.95, 2)]
+        if not resistances:
+            resistances = [round(price * 1.05, 2)]
+
+        result.support_levels = supports
+        result.resistance_levels = resistances
+        return result
+
+    def _analyze_short_history(self, df: pd.DataFrame, code: str, result: TrendAnalysisResult) -> TrendAnalysisResult:
+        """Produce stable technical levels for new/short-history stocks."""
+        df = df.copy()
+        for col in ('close', 'high', 'low', 'volume', 'pct_chg'):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+
+        close = pd.to_numeric(df.get('close'), errors='coerce').dropna()
+        if close.empty:
+            return result
+
+        latest = df.iloc[-1]
+        prev = df.iloc[-2] if len(df) > 1 else latest
+        result.current_price = self._safe_float(latest.get('close'), float(close.iloc[-1]))
+        result.ma5 = self._tail_mean(df['close'], 5, result.current_price)
+        result.ma10 = self._tail_mean(df['close'], 10, result.ma5)
+        result.ma20 = self._tail_mean(df['close'], 20, result.ma10)
+        result.ma_alignment = f"短历史不足20日({len(df)}日)，仅作近端结构判断"
+        if result.ma5 > 0:
+            result.bias_ma5 = (result.current_price - result.ma5) / result.ma5 * 100
+
+        if 'pct_chg' in df.columns:
+            pct_chg = df['pct_chg'].copy()
+        else:
+            pct_chg = df['close'].pct_change() * 100
+        limit_threshold = 19.5 if (code.startswith('30') or code.startswith('68')) else 9.5
+        result.limit_up_count_6d = int((pct_chg.tail(6) > limit_threshold).sum())
+        result.is_demon = bool(result.limit_up_count_6d >= 4)
+
+        if 'volume' in df.columns:
+            vol = pd.to_numeric(df['volume'], errors='coerce').dropna()
+            if len(vol) >= 2:
+                base = vol.iloc[:-1].tail(5).mean()
+                result.volume_ratio_5d = self._safe_float(vol.iloc[-1] / base if base > 0 else 1.0, 1.0)
+            else:
+                result.volume_ratio_5d = 1.0
+        else:
+            result.volume_ratio_5d = 1.0
+        if result.volume_ratio_5d > 1.5:
+            result.volume_status = VolumeStatus.HEAVY_VOLUME_UP
+        elif result.volume_ratio_5d < 0.8:
+            result.volume_status = VolumeStatus.SHRINK_VOLUME_DOWN
+
+        lows = pd.to_numeric(df.get('low', df['close']), errors='coerce').dropna().tail(min(10, len(df)))
+        highs = pd.to_numeric(df.get('high', df['close']), errors='coerce').dropna().tail(min(10, len(df)))
+        below = lows[lows < result.current_price]
+        above = highs[highs > result.current_price]
+        support = self._safe_float(below.max() if not below.empty else None, result.current_price * 0.95)
+        resistance = self._safe_float(above.min() if not above.empty else None, result.current_price * 1.05)
+        result.support_levels = [round(support, 2)]
+        result.resistance_levels = [round(resistance, 2)]
+
+        prev_close = self._safe_float(prev.get('close'), result.current_price)
+        result.semantic_tags = {
+            'data_history': {'status': 'short_history', 'bars': int(len(df))},
+            'turn_red_price': round(prev_close, 2),
+            'platform_pad': round(float(close.tail(min(5, len(close))).min()), 2),
+            'stop_loss_price': round(result.support_levels[0], 2),
+            'prev_status': 'SHORT_HISTORY (短历史样本)',
+        }
+        result.vwap_data = {
+            'role': 'insufficient_history',
+            'role_reason': '日线历史不足20日，VWAP/中周期均线不作为约束',
+            'available_periods': [],
+            'alignment': 'insufficient_data',
+            'vwap_error': 'short_history',
+        }
+        result.signal_reasons.append(f"短历史样本({len(df)}日)，已使用近端高低点生成支撑/压力")
+        return self._ensure_price_levels(result, df)
+
     def analyze(self, df: pd.DataFrame, code: str) -> TrendAnalysisResult:
         result = TrendAnalysisResult(code=code)
-        if df is None or len(df) < 20: return result
-        
+        if df is None or len(df) == 0:
+            return result
+
         df = df.sort_values('date')
+        if len(df) < 20:
+            return self._analyze_short_history(df, code, result)
+
         if 'pct_chg' not in df.columns:
             df['pct_chg'] = df['close'].pct_change() * 100
         
@@ -411,7 +527,7 @@ class StockTrendAnalyzer:
         }
         # ==================== [V7.0 增量结束] ====================
         
-        return result
+        return self._ensure_price_levels(result, df)
 
     # ==================== [V8.0 新增] 盘中实时指标计算 ====================
 

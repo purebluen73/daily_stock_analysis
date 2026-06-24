@@ -416,7 +416,17 @@ class FusionStrategy:
             one_word_days=one_word_days,
         )
 
-    def analyze(self, symbol, name, quant_data, history_csv, news, source_concepts, market_sentiment="无"):
+    def analyze(
+        self,
+        symbol,
+        name,
+        quant_data,
+        history_csv,
+        news,
+        source_concepts,
+        market_sentiment="无",
+        evening_article="",
+    ):
         try:
             # 兼容带有头行或者单纯数据的 CSV (寻找倒数第一个有内容的行，以逗号分割取第一列的前 10 位)
             lines = [line for line in history_csv.strip().split("\n") if line.strip()]
@@ -538,6 +548,10 @@ class FusionStrategy:
         except Exception:
             pass
 
+        evening_article = str(evening_article or "").strip()
+        if len(evening_article) > 12000:
+            evening_article = evening_article[:12000] + "\n...[truncated]"
+
         prompt = f"""
         **Role**: 顶级游资操盘手 & 威科夫大师 (A股实战模式)。
         **Target**: 分析 {name} ({symbol})。
@@ -551,6 +565,14 @@ class FusionStrategy:
         
         **【第一层：最高指令 (Supreme Command)】**
         今日晚间解盘作战方针：**"{market_sentiment}"**
+        **完整晚间解盘正文（最高语义事实）**:
+        ```markdown
+        {evening_article if evening_article else "N/A"}
+        ```
+        * **正文优先纪律**：
+          1. 分析当前股票时，必须先在完整晚间解盘正文中定位该股及其上下文；若正文写了角色、观察点、风险/熔断、晋级/降级条件，reason、主剧本或副剧本必须引用这些事实。
+          2. `source_concepts`、结构化候选书、历史记忆只能辅助，不得覆盖正文语义；正文没有把某股定义为回避/风险时，不得凭隐藏字段或候选书角色给它贴回避标签。
+          3. 若正文只把该股列为观察/备选/补位，不代表剔除；应结合技术位、Wyckoff、VWAP 和市场 regime 给出可执行的观察触发或放弃条件。
         * **情绪否决权 (Veto Power)**：
           1. 若方针提示"风险/量化砸盘/不接力"，且该股非【妖股】(is_demon=False)，严禁建议高位接力，必须降级为观望(WAIT)。
           2. 若方针提示"低吸"，且该股符合"缩量急跌"，请给予共振加强评级。

@@ -100,6 +100,14 @@ class PromptDisciplineTests(unittest.TestCase):
         self.assertIn("不得新增操作风格枚举", prompt_source)
         self.assertIn("市场regime必须作为先验", prompt_source)
 
+    def test_evening_review_article_is_primary_prompt_context(self) -> None:
+        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+
+        self.assertIn("evening_article", prompt_source)
+        self.assertIn("完整晚间解盘正文（最高语义事实）", prompt_source)
+        self.assertIn("必须先在完整晚间解盘正文中定位该股及其上下文", prompt_source)
+        self.assertIn("不得凭隐藏字段或候选书角色给它贴回避标签", prompt_source)
+
 
 if __name__ == "__main__":
     unittest.main()

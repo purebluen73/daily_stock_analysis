@@ -6,7 +6,6 @@ import os
 import datetime
 import math
 import time
-from datetime import datetime as dt
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -37,17 +36,21 @@ CFG = load_runtime_config()
 SGT = ZoneInfo("Asia/Singapore")
 
 
-def push_telegram(file_path):
+def push_telegram(file_path, report_date=None):
     token = CFG.get("TG_BOT_TOKEN")
     chat_id = CFG.get("TG_CHAT_ID")
     if not token or not chat_id:
         return
+    if isinstance(report_date, datetime.date):
+        date_text = report_date.isoformat()
+    else:
+        date_text = datetime.date.today().isoformat()
 
     msg_result = post_form_with_retry(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data={
             "chat_id": chat_id,
-            "text": f"📅 A股威科夫战法日报 ({datetime.date.today()})\n包含分时实战剧本 👇",
+            "text": f"📅 A股威科夫战法日报 ({date_text})\n包含分时实战剧本 👇",
         },
         timeout=(5, 12),
         max_retries=2,
@@ -79,7 +82,7 @@ def push_telegram(file_path):
         )
 
 
-def process_single_stock(code, analyzer, brain, source_concepts, market_sentiment):
+def process_single_stock(code, analyzer, brain, source_concepts, market_sentiment, evening_article=""):
     try:
         df, csv, name = get_500day_csv(code)
         if df is None:
@@ -90,7 +93,16 @@ def process_single_stock(code, analyzer, brain, source_concepts, market_sentimen
         quant = analyzer.analyze(df, code)
         quant.technical_signals = collect_technical_signals(code)
         quant_data = quant.to_dict()
-        wyckoff = brain.analyze(code, name, quant_data, csv, news, source_concepts, market_sentiment)
+        wyckoff = brain.analyze(
+            code,
+            name,
+            quant_data,
+            csv,
+            news,
+            source_concepts,
+            market_sentiment,
+            evening_article=evening_article,
+        )
         wyckoff = apply_risk_policy(wyckoff, quant_data, CFG)
         print(f"   ✅ 完成: {name}")
         return {
@@ -174,6 +186,19 @@ def _first_level_text(levels):
     if isinstance(levels, (list, tuple)) and levels:
         return _fmt_level(levels[0])
     return "N/A"
+
+
+def _resolve_report_day(source_payload=None, explicit_report_date=None):
+    if explicit_report_date:
+        return datetime.date.fromisoformat(str(explicit_report_date))
+    if isinstance(source_payload, dict):
+        source_date = str(source_payload.get("source_date") or "").strip()
+        if source_date:
+            try:
+                return datetime.date.fromisoformat(source_date)
+            except ValueError:
+                pass
+    return datetime.date.today()
 
 
 def _technical_payload_from_quant(quant):
@@ -502,7 +527,12 @@ def generate_report(results, market_sum, duration, sentiment, source_concepts=No
     return "\n".join(md)
 
 
-def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
+def run(
+    file_path=str(EVENING_STOCK_SOURCE_PATH),
+    report_type="evening_stock",
+    regenerate_source=True,
+    report_date=None,
+):
     """
     运行分析
     report_type:
@@ -514,18 +544,22 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
     run_t0 = time.time()
     inc("fusion.run.total")
 
-    if report_type == "evening_stock":
+    source_payload = {}
+    if report_type == "evening_stock" and regenerate_source:
         try:
-            payload = write_evening_stock_source(output_path=pathlib.Path(file_path))
+            source_payload = write_evening_stock_source(output_path=pathlib.Path(file_path))
             print(
                 "🌙 晚间解盘股票源已生成: "
-                f"{payload.get('source_file')} | candidates={len(payload.get('codes') or [])}"
+                f"{source_payload.get('source_file')} | candidates={len(source_payload.get('codes') or [])}"
             )
         except Exception as exc:
             print(f"❌ 晚间解盘股票源生成失败: {exc}")
             raise
+    elif report_type == "evening_stock":
+        print(f"🌙 使用已物化晚间解盘股票源: {file_path}")
 
     codes, concepts, sentiment = [], [], "无"
+    evening_article = ""
     stock_concepts = {}
     if os.path.exists(file_path):
         try:
@@ -534,9 +568,11 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
                 if isinstance(data, list):
                     codes = [str(x).strip() for x in data if str(x).strip()]
                 elif isinstance(data, dict):
+                    source_payload = data
                     codes = [str(x).strip() for x in data.get("codes", []) if str(x).strip()]
                     concepts = data.get("source_concepts", [])
                     sentiment = data.get("market_sentiment", "无")
+                    evening_article = str(data.get("source_article") or "")
                     stock_concepts = data.get("stock_concepts", {}) or {}
         except Exception:
             pass
@@ -574,7 +610,10 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
     update_heartbeat()
     print(f"⚡ 5线程并发执行，总标的: {len(codes)}")
     with ThreadPoolExecutor(max_workers=5) as ex:
-        futures = {ex.submit(process_single_stock, c, analyzer, brain, concepts, sentiment): c for c in codes}
+        futures = {
+            ex.submit(process_single_stock, c, analyzer, brain, concepts, sentiment, evening_article): c
+            for c in codes
+        }
         for f in as_completed(futures):
             update_heartbeat()
             res = f.result()
@@ -594,7 +633,7 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
 
         code_to_item = {r.get("code"): r for r in results}
         for code in bad_codes:
-            retry_item = process_single_stock(code, analyzer, brain, concepts, sentiment)
+            retry_item = process_single_stock(code, analyzer, brain, concepts, sentiment, evening_article)
             retry_item["source"] = source_map.get(str(code), default_source)
             code_to_item[code] = retry_item
             update_heartbeat()
@@ -631,11 +670,11 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
 
     duration = time.time() - start_time
 
-    today = datetime.date.today()
+    report_day = _resolve_report_day(source_payload, report_date)
     if report_type == "watchlist":
-        report_name = f"{today.month}月{today.day}日自选股报告.md"
+        report_name = f"{report_day.month}月{report_day.day}日自选股报告.md"
     else:
-        report_name = f"{today.month}月{today.day}日分析.md"
+        report_name = f"{report_day.month}月{report_day.day}日分析.md"
 
     report = generate_report(
         results,
@@ -661,7 +700,7 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
             market_sentiment=sentiment,
             source_concepts=concepts,
             report_name=report_name,
-            trade_date=dt.now(SGT).strftime("%Y-%m-%d"),
+            trade_date=report_day.strftime("%Y-%m-%d"),
             quality_passed=quality_passed,
         )
         print(
@@ -676,7 +715,7 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock"):
 
     observe_ms("fusion.run.ms", (time.time() - run_t0) * 1000)
     mark_success("fusion.run")
-    push_telegram(report_name)
+    push_telegram(report_name, report_day)
     return report_name
 
 
@@ -688,12 +727,20 @@ def run_watchlist():
 def main():
     parser = argparse.ArgumentParser(description="Daily stock analysis report runner.")
     parser.add_argument("--mode", choices=("evening_review", "watchlist"), default="evening_review")
+    parser.add_argument("--source-file", default="", help="Use an existing materialized stock source instead of regenerating.")
+    parser.add_argument("--report-date", default="", help="Override report date as YYYY-MM-DD.")
     args, unknown = parser.parse_known_args()
     if unknown:
         logging.getLogger(__name__).debug("Ignored %d unknown arg(s).", len(unknown))
     if args.mode == "watchlist":
         return run_watchlist()
-    return run()
+    source_file = args.source_file or str(EVENING_STOCK_SOURCE_PATH)
+    return run(
+        file_path=source_file,
+        report_type="evening_stock",
+        regenerate_source=not bool(args.source_file),
+        report_date=args.report_date or None,
+    )
 
 
 if __name__ == "__main__":
