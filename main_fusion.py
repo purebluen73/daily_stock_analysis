@@ -4,6 +4,7 @@ import pathlib
 import json
 import os
 import datetime
+import math
 import time
 from datetime import datetime as dt
 from zoneinfo import ZoneInfo
@@ -161,9 +162,18 @@ def _value_text(value):
 
 def _fmt_level(value):
     try:
-        return f"{float(value):.2f}"
+        number = float(value)
+        if not math.isfinite(number):
+            return "N/A"
+        return f"{number:.2f}"
     except (TypeError, ValueError):
         return "N/A"
+
+
+def _first_level_text(levels):
+    if isinstance(levels, (list, tuple)) and levels:
+        return _fmt_level(levels[0])
+    return "N/A"
 
 
 def _technical_payload_from_quant(quant):
@@ -452,6 +462,9 @@ def generate_report(results, market_sum, duration, sentiment, source_concepts=No
 
         demon_tag = "👹 **妖股认证 (6天4板)**" if q.is_demon else ""
 
+        support_text = _first_level_text(getattr(q, "support_levels", []))
+        resistance_text = _first_level_text(getattr(q, "resistance_levels", []))
+
         card = f"""
 ## {icon} {item['name']} ({item['code']}) {get_concept_tag(item['code'])} {demon_tag}
 
@@ -477,7 +490,7 @@ def generate_report(results, market_sum, duration, sentiment, source_concepts=No
 * **阶段**: `{w.get('wyckoff_phase')}`
 * **形态**: 连板数 {q.limit_up_count_6d} | 缩量急跌: {'YES' if q.is_shrink_drop else 'NO'}
 * **趋势**: {q.trend_status.value} | 量比 {q.volume_ratio_5d:.2f}
-* **点位**: 🟢支撑 {q.support_levels[0]:.2f} | 🔴压力 {q.resistance_levels[0]:.2f}
+* **点位**: 🟢支撑 {support_text} | 🔴压力 {resistance_text}
 * **指标信号**: {technical_text}
 
 **4. 📰 情报回溯 (Intel)**

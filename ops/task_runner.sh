@@ -35,7 +35,7 @@ case "${TASK_NAME}" in
   mq_data_push)     LEGACY_TIMEOUT="${MQ_DATA_PUSH_TIMEOUT_SEC:-}" ;;
   # quant_herd wrapper hardcodes 1800s; preserve that default here.
   quant_herd)       LEGACY_TIMEOUT="${QUANT_HERD_MAX_RUNTIME_SEC:-1800}" ;;
-  evolution_daemon) LEGACY_TIMEOUT="${EVOLUTION_MAX_RUNTIME_SEC:-20400}" ;;
+  evolution_daemon) LEGACY_TIMEOUT="${EVOLUTION_MAX_RUNTIME_SEC:-51000}" ;;
   *)                LEGACY_TIMEOUT="" ;;
 esac
 
@@ -46,8 +46,13 @@ else
   TIMEOUT_SEC="${!TIMEOUT_ENV_KEY:-5400}"
 fi
 
-# Validate timeout is a positive integer in [60, 21600].
-if ! echo "${TIMEOUT_SEC}" | grep -qE '^[0-9]+$' || [ "${TIMEOUT_SEC}" -lt 60 ] || [ "${TIMEOUT_SEC}" -gt 21600 ]; then
+# Validate timeout is a positive integer. Most tasks cap at 21600s; the intraday
+# daemon runs from 09:25 to the 15:00 close, so it gets a wider cap.
+MAX_TIMEOUT_SEC=21600
+if [ "${TASK_NAME}" = "evolution_daemon" ]; then
+  MAX_TIMEOUT_SEC=54000
+fi
+if ! echo "${TIMEOUT_SEC}" | grep -qE '^[0-9]+$' || [ "${TIMEOUT_SEC}" -lt 60 ] || [ "${TIMEOUT_SEC}" -gt "${MAX_TIMEOUT_SEC}" ]; then
   echo "[$(date '+%F %T %z')] WARN task=${TASK_NAME} invalid_timeout=${TIMEOUT_SEC} using_default=5400" >> "${RUNNER_LOG}"
   TIMEOUT_SEC=5400
 fi

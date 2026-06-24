@@ -37,6 +37,8 @@ class IntradayPromptDisciplineTests(unittest.TestCase):
 
         self.assertIn("if t >= 15 * 60:", source)
         self.assertNotIn("if t > 15 * 60:", source)
+        self.assertIn("seconds_to_close", source)
+        self.assertIn("Do not sleep past the market close boundary", source)
 
 
 if __name__ == "__main__":

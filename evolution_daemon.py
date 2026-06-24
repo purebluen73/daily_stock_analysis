@@ -855,7 +855,13 @@ def get_polling_interval(evo_config):
         base = sleep_cfg.get("base_interval", 300)
 
     jitter_range = sleep_cfg.get("jitter_range", [2, 5])
-    return base + random.uniform(*jitter_range)
+    interval = base + random.uniform(*jitter_range)
+    close_min = 15 * 60
+    if t_min < close_min:
+        seconds_to_close = close_min * 60 - (now.hour * 3600 + now.minute * 60 + now.second)
+        # Do not sleep past the market close boundary; the main loop exits at 15:00.
+        interval = min(interval, max(1.0, seconds_to_close))
+    return interval
 
 
 def _as_bool(value, default=False):

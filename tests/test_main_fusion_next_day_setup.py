@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from main_fusion import build_next_day_setup_section, infer_next_day_setup
+from main_fusion import build_next_day_setup_section, generate_report, infer_next_day_setup
 
 
 def _item(
@@ -30,6 +30,9 @@ def _item(
             trend_status=SimpleNamespace(value="多头排列"),
             volume_ratio_5d=1.25,
             bias_ma5=6.2,
+            support_levels=[10.8],
+            resistance_levels=[12.8],
+            is_shrink_drop=False,
             technical_signals=technical_signals or {},
         ),
         "wyckoff": {
@@ -37,6 +40,10 @@ def _item(
             "trade_style": "👀观望",
             "reason": reason,
             "wyckoff_phase": "Phase E",
+            "main_force_analysis": "主力承接正常",
+            "vpa_analysis": "量价结构正常",
+            "support_resistance_analysis": "支撑压力清晰",
+            "stop_loss_price": 10.80,
             "dynamic_thresholds": {
                 "reclaim_price": 12.10,
                 "breakout_confirm_price": 12.80,
@@ -44,6 +51,7 @@ def _item(
             },
             "scenarios": scenarios,
         },
+        "news": "样本新闻",
     }
 
 
@@ -109,6 +117,22 @@ class NextDaySetupTests(unittest.TestCase):
         self.assertIsNotNone(setup)
         self.assertIn("1H双孕线上破+MA30", setup["basis"])
         self.assertEqual(setup["trade_style"], "👀观望")
+
+    def test_report_generation_tolerates_missing_support_resistance_levels(self):
+        item = _item()
+        item["quant"].support_levels = []
+        item["quant"].resistance_levels = []
+
+        report = generate_report(
+            [item],
+            market_sum="市场摘要",
+            duration=1.2,
+            sentiment="强分歧，轻仓参与强方向",
+            source_concepts=["科技抱团"],
+        )
+
+        self.assertIn("样本股 (000001)", report)
+        self.assertIn("* **点位**: 🟢支撑 N/A | 🔴压力 N/A", report)
 
 
 if __name__ == "__main__":
