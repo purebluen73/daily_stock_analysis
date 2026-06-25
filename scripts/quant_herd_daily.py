@@ -1349,6 +1349,8 @@ def determine_signal(
 
     if status == "chaos" and int(uni.get("passed_count", 0) or 0) >= CHAOS_MIN_COUNT:
         if holding:
+            if prev_signal == "EXIT_WARNING":
+                return "EXIT_ALL", []
             return "EXIT_WARNING", holding
         return "WAIT", []
 
@@ -1787,7 +1789,7 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
     return signal_data
 
 
-def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
+def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, Any]:
     if snapshot_type not in {"preview", "final"}:
         raise ValueError(f"invalid snapshot_type={snapshot_type}")
     cfg = load_runtime_config()
@@ -1797,7 +1799,7 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
         fcntl.flock(lk, fcntl.LOCK_EX)
 
         state = load_state_from_snapshot()
-        if snapshot_type == "final" and state.get("last_updated") == today and SIGNAL_PATH.exists():
+        if snapshot_type == "final" and not force and state.get("last_updated") == today and SIGNAL_PATH.exists():
             return _safe_read_json(SIGNAL_PATH, {})
 
         holding = list(state.get("holding", [])) if isinstance(state.get("holding"), list) else []
@@ -2012,6 +2014,11 @@ def run_daily(snapshot_type: str = "final") -> dict[str, Any]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Quant Herd daily signal generation.")
     parser.add_argument("--snapshot-type", choices=["preview", "final"], default="final")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Recompute today's final snapshot even when the cached signal already exists.",
+    )
     return parser.parse_args()
 
 
@@ -2021,7 +2028,7 @@ if __name__ == "__main__":
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     args = parse_args()
     try:
-        result = run_daily(snapshot_type=args.snapshot_type)
+        result = run_daily(snapshot_type=args.snapshot_type, force=args.force)
         print("Snapshot: %s | Signal: %s | Holding: %s | L2: %d" % (result.get("snapshot_type", args.snapshot_type), result.get("signal", "WAIT"), result.get("holding", []), len(result.get("layer2_candidates", []))))
         raise SystemExit(0)
     except Exception as exc:
