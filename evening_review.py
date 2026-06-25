@@ -43,10 +43,10 @@ GEM_ANCHOR_EXPLAIN_THRESHOLD = 0.3  # min contribution pct to display  # DATA-BA
 
 MARKET_TZ = dt.timezone(dt.timedelta(hours=8))
 TELEGRAM_CHAR_LIMIT = 3500
-LLM_MAX_RETRIES = 3
+LLM_MAX_RETRIES = 2
 TELEGRAM_MAX_RETRIES = 3
 TELEGRAM_DOC_CAPTION_LIMIT = 1024
-LLM_REQUEST_TIMEOUT_SECONDS = 180.0
+LLM_REQUEST_TIMEOUT_SECONDS = 900.0
 AK_MAX_RETRIES = 2
 AK_RETRY_BASE_SECONDS = 1.2
 MIN_SPOT_TOTAL = 1000
@@ -3217,7 +3217,12 @@ def main() -> int:
         user_prompt, concept_names = build_user_prompt(market_data, review_boost_context=review_boost_context, spot_lookup=spot_lookup, logger=logger)
         validate_prompt_quality(user_prompt)
 
-        client = OpenAI(base_url=llm_base_url, api_key=llm_api_key, timeout=LLM_REQUEST_TIMEOUT_SECONDS)
+        client = OpenAI(
+            base_url=llm_base_url,
+            api_key=llm_api_key,
+            timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+            max_retries=0,
+        )
         raw_response = call_llm(client, llm_model, user_prompt, logger)
 
         meta, article = extract_response_parts(raw_response)
