@@ -3,6 +3,7 @@ import logging
 import pathlib
 import json
 import os
+import sys
 import datetime
 import math
 import time
@@ -20,6 +21,24 @@ from core.risk_control import apply_risk_policy
 from core.report_context_store import write_report_context
 from core.evening_stock_source import OUTPUT_PATH as EVENING_STOCK_SOURCE_PATH, write_evening_stock_source
 from core.technical_signals import collect_technical_signals
+
+
+_raw_print = print
+
+
+def _safe_print(*args, **kwargs):
+    try:
+        _raw_print(*args, **kwargs)
+    except BrokenPipeError:
+        stream = kwargs.get("file") or sys.stdout
+        if stream is sys.stdout:
+            try:
+                sys.stdout = open(os.devnull, "w", encoding="utf-8")
+            except Exception:
+                pass
+
+
+print = _safe_print
 
 # === Heartbeat for Watchdog ===
 HEARTBEAT_FILE = pathlib.Path(__file__).parent / ".heartbeat"
