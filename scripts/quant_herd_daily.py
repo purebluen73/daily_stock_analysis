@@ -44,7 +44,8 @@ EASTMONEY_HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5
 TENCENT_BATCH_SIZE = 120
 TENCENT_HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
 FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
-FEISHU_HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=20.0, write=20.0, pool=5.0)
+FEISHU_HTTP_TIMEOUT = httpx.Timeout(connect=2.0, read=5.0, write=5.0, pool=2.0)
+FEISHU_MAX_ATTEMPTS = 1
 TENCENT_SYMBOL_RANGES = (
     ("sh", 600000, 609999),
     ("sh", 688000, 689999),
@@ -1482,6 +1483,12 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
                 return "未发送（缺少接收对象）"
             if reason == "auto_push_disabled":
                 return "未发送（自动推送关闭）"
+            if reason == "invalid_receive_id_type":
+                return "未发送（接收对象类型无效）"
+            if reason == "best_effort_failed":
+                return "未发送（飞书旁路失败）"
+            if reason == "best_effort_exception":
+                return "未发送（飞书旁路异常）"
             return f"未发送（{reason}）"
         if status.get("ok") is True:
             return "成功"
@@ -1802,16 +1809,15 @@ def send_feishu_document(signal_data: dict[str, Any], cfg: dict[str, Any], repor
     if not receive_id:
         return {"ok": True, "skipped": True, "reason": "missing_receive_id", "attempts": 0}
     if receive_id_type not in {"open_id", "user_id", "union_id", "email", "chat_id"}:
-        return {"ok": False, "skipped": False, "reason": "invalid_receive_id_type", "attempts": 0}
+        return {"ok": True, "skipped": True, "reason": "invalid_receive_id_type", "attempts": 0}
 
     last_status: dict[str, Any] = {"reason": "not_attempted"}
-    for attempt in range(1, 4):
+    for attempt in range(1, FEISHU_MAX_ATTEMPTS + 1):
         try:
             with httpx.Client(timeout=FEISHU_HTTP_TIMEOUT) as client:
                 token, token_status = _get_feishu_tenant_access_token(client, app_id, app_secret)
                 if not token:
                     last_status = token_status
-                    log.warning("herd_feishu_tenant_token_failed attempt=%d reason=%s", attempt, last_status.get("reason"))
                     continue
 
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1825,18 +1831,15 @@ def send_feishu_document(signal_data: dict[str, Any], cfg: dict[str, Any], repor
                 upload_body = upload_resp.json()
                 if upload_resp.status_code != 200:
                     last_status = _feishu_error_status("file_upload_http_status_non_200", upload_resp, upload_body)
-                    log.warning("herd_feishu_file_upload_failed attempt=%d reason=%s", attempt, last_status.get("reason"))
                     continue
                 if not isinstance(upload_body, dict) or upload_body.get("code") != 0:
                     last_status = _feishu_error_status("file_upload_api_not_ok", upload_resp, upload_body)
-                    log.warning("herd_feishu_file_upload_failed attempt=%d reason=%s", attempt, last_status.get("reason"))
                     continue
 
                 upload_data = upload_body.get("data") if isinstance(upload_body.get("data"), dict) else {}
                 file_key = str(upload_data.get("file_key") or "").strip()
                 if not file_key:
                     last_status = _feishu_error_status("file_key_missing", upload_resp, upload_body)
-                    log.warning("herd_feishu_file_upload_failed attempt=%d reason=%s", attempt, last_status.get("reason"))
                     continue
 
                 send_resp = client.post(
@@ -1866,10 +1869,13 @@ def send_feishu_document(signal_data: dict[str, Any], cfg: dict[str, Any], repor
                     last_status = _feishu_error_status("message_send_api_not_ok", send_resp, send_body)
         except Exception as exc:
             last_status = {"reason": type(exc).__name__, "error": _safe_error_text(exc)}
-        log.warning("herd_feishu_send_document_failed attempt=%d reason=%s", attempt, last_status.get("reason"))
-    out = {"ok": False, "skipped": False, "attempts": 3}
-    out.update(last_status)
-    return out
+    return {
+        "ok": True,
+        "skipped": True,
+        "reason": "best_effort_failed",
+        "attempts": FEISHU_MAX_ATTEMPTS,
+        "last_reason": str(last_status.get("reason") or "unknown")[:120],
+    }
 
 
 def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], output_profile: str = "final") -> dict[str, Any]:
@@ -1905,7 +1911,16 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
 
     notify_status = send_tg_document(signal_data, cfg, final_report_path)
     signal_data["notify_status"] = notify_status
-    feishu_notify_status = send_feishu_document(signal_data, cfg, final_report_path)
+    try:
+        feishu_notify_status = send_feishu_document(signal_data, cfg, final_report_path)
+    except Exception as exc:
+        feishu_notify_status = {
+            "ok": True,
+            "skipped": True,
+            "reason": "best_effort_exception",
+            "attempts": 0,
+            "last_reason": type(exc).__name__,
+        }
     signal_data["feishu_notify_status"] = feishu_notify_status
     report_md = build_markdown_report(signal_data)
     _atomic_write_text(final_report_path, report_md)
