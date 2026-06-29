@@ -103,7 +103,7 @@ class QuantHerdSignalTests(unittest.TestCase):
         self.assertEqual(status["attempts"], 1)
         warning.assert_not_called()
 
-    def test_markdown_report_includes_feishu_status(self):
+    def test_markdown_report_hides_feishu_status(self):
         md = build_markdown_report(
             {
                 "date": "2026-06-29",
@@ -115,7 +115,8 @@ class QuantHerdSignalTests(unittest.TestCase):
         )
 
         self.assertIn("Telegram发送状态: 成功", md)
-        self.assertIn("Feishu发送状态: 未发送（缺少接收对象）", md)
+        self.assertNotIn("Feishu发送状态", md)
+        self.assertNotIn("缺少接收对象", md)
 
 
 if __name__ == "__main__":

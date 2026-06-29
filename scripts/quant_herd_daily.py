@@ -1483,12 +1483,6 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
                 return "未发送（缺少接收对象）"
             if reason == "auto_push_disabled":
                 return "未发送（自动推送关闭）"
-            if reason == "invalid_receive_id_type":
-                return "未发送（接收对象类型无效）"
-            if reason == "best_effort_failed":
-                return "未发送（飞书旁路失败）"
-            if reason == "best_effort_exception":
-                return "未发送（飞书旁路异常）"
             return f"未发送（{reason}）"
         if status.get("ok") is True:
             return "成功"
@@ -1652,7 +1646,6 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     lines.append(f"- latest JSON路径: {signal_data.get('latest_json_path', '')}")
     lines.append(f"- latest 报告路径: {signal_data.get('latest_report_path', '')}")
     lines.append(f"- Telegram发送状态: {_zh_notify_status(signal_data.get('notify_status'))}")
-    lines.append(f"- Feishu发送状态: {_zh_notify_status(signal_data.get('feishu_notify_status'))}")
 
     return "\n".join(lines).strip() + "\n"
 
@@ -1912,16 +1905,9 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
     notify_status = send_tg_document(signal_data, cfg, final_report_path)
     signal_data["notify_status"] = notify_status
     try:
-        feishu_notify_status = send_feishu_document(signal_data, cfg, final_report_path)
-    except Exception as exc:
-        feishu_notify_status = {
-            "ok": True,
-            "skipped": True,
-            "reason": "best_effort_exception",
-            "attempts": 0,
-            "last_reason": type(exc).__name__,
-        }
-    signal_data["feishu_notify_status"] = feishu_notify_status
+        send_feishu_document(signal_data, cfg, final_report_path)
+    except Exception:
+        pass
     report_md = build_markdown_report(signal_data)
     _atomic_write_text(final_report_path, report_md)
 
@@ -2155,7 +2141,6 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             "market_context": market_context,
             "data_quality": data_quality,
             "notify_status": {"ok": False, "skipped": False, "reason": "not_sent_yet"},
-            "feishu_notify_status": {"ok": False, "skipped": False, "reason": "not_sent_yet"},
         }
 
         return _finalize_signal_outputs(signal_data, cfg, output_profile=snapshot_type)
