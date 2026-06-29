@@ -27,6 +27,17 @@ _MQ_KEYS = [
     "MQ_PROBE_RATIO",
     "MQ_RANK_EXEMPT_CONFIDENCE",
 ]
+_HERD_NOTIFY_KEYS = [
+    "HERD_FEISHU_AUTO_PUSH",
+    "HERD_FEISHU_RECEIVE_ID",
+    "HERD_FEISHU_RECEIVE_ID_TYPE",
+    "FEISHU_APP_ID",
+    "FEISHU_APP_SECRET",
+    "FEISHU_RECEIVE_ID",
+    "FEISHU_RECEIVE_ID_TYPE",
+    "LARK_APP_ID",
+    "LARK_APP_SECRET",
+]
 
 def _as_bool(value, default: bool) -> bool:
     if isinstance(value, bool):
@@ -82,7 +93,7 @@ def load_runtime_config(env_name: str = "") -> Dict[str, str]:
     if final_env:
         cfg.update(_read_file(BASE_DIR / "config" / f"{final_env}.toml"))
 
-    env_keys = set(list(cfg.keys()) + _REQUIRED_KEYS + _MQ_KEYS + ["APP_ENV"])
+    env_keys = set(list(cfg.keys()) + _REQUIRED_KEYS + _MQ_KEYS + _HERD_NOTIFY_KEYS + ["APP_ENV"])
     for k in env_keys:
         env_v = os.getenv(k)
         if env_v is not None:
@@ -119,6 +130,15 @@ def load_runtime_config(env_name: str = "") -> Dict[str, str]:
     cfg.setdefault("MQ_MAX_HOLD_DAYS", "5")
     cfg.setdefault("MQ_PROBE_RATIO", "0.5")
     cfg.setdefault("MQ_RANK_EXEMPT_CONFIDENCE", "85")
+    cfg.setdefault("HERD_FEISHU_AUTO_PUSH", "true")
+    cfg.setdefault("HERD_FEISHU_RECEIVE_ID", "")
+    cfg.setdefault("HERD_FEISHU_RECEIVE_ID_TYPE", "chat_id")
+    cfg.setdefault("FEISHU_APP_ID", "")
+    cfg.setdefault("FEISHU_APP_SECRET", "")
+    cfg.setdefault("FEISHU_RECEIVE_ID", "")
+    cfg.setdefault("FEISHU_RECEIVE_ID_TYPE", "chat_id")
+    cfg.setdefault("LARK_APP_ID", "")
+    cfg.setdefault("LARK_APP_SECRET", "")
 
     cfg["ENABLE_REPORT_CONTEXT_FOR_INTRADAY"] = _as_bool(
         cfg.get("ENABLE_REPORT_CONTEXT_FOR_INTRADAY", True),

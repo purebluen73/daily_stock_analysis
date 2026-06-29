@@ -1,6 +1,8 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from scripts.quant_herd_daily import determine_signal
+from scripts.quant_herd_daily import build_markdown_report, determine_signal, send_feishu_document
 
 
 class QuantHerdSignalTests(unittest.TestCase):
@@ -63,6 +65,34 @@ class QuantHerdSignalTests(unittest.TestCase):
 
         self.assertEqual(signal, "WAIT")
         self.assertEqual(holding, [])
+
+    def test_feishu_document_skips_without_receive_id(self):
+        with TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "herd.md"
+            report_path.write_text("# herd\n", encoding="utf-8")
+            status = send_feishu_document(
+                {"signal": "WAIT"},
+                {"FEISHU_APP_ID": "cli_test", "FEISHU_APP_SECRET": "secret"},
+                report_path,
+            )
+
+        self.assertTrue(status["ok"])
+        self.assertTrue(status["skipped"])
+        self.assertEqual(status["reason"], "missing_receive_id")
+
+    def test_markdown_report_includes_feishu_status(self):
+        md = build_markdown_report(
+            {
+                "date": "2026-06-29",
+                "signal": "WAIT",
+                "holding": [],
+                "notify_status": {"ok": True, "skipped": False, "reason": "sent_document"},
+                "feishu_notify_status": {"ok": True, "skipped": True, "reason": "missing_receive_id"},
+            }
+        )
+
+        self.assertIn("Telegram发送状态: 成功", md)
+        self.assertIn("Feishu发送状态: 未发送（缺少接收对象）", md)
 
 
 if __name__ == "__main__":
