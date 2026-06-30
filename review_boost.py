@@ -498,6 +498,11 @@ Your evaluation MUST cover these dimensions:
 4. **Missed Opportunities**: What were the strongest themes/stocks on T+1 that were NOT mentioned in the prediction? Why might they have been missed?
 5. **Judgment Bias Patterns**: Summarize the top 1-3 recurring bias patterns across all evaluated days.
 
+Limit-up normalization is mandatory:
+- A 10% main-board limit-up is full same-day limit strength. A 20cm-capable stock rising 10-15% but not near its own limit is not automatically stronger than a 10% limit-up / multi-board / trend-core stock.
+- When judging stock misses or bias patterns, compare strength by normalized limit progress (`actual change / stock-specific limit-up pct`), limit-up/board status, theme role, volume/capacity, trend position, and next-day tradability, not by absolute percent change alone.
+- Explicitly flag a bias if the prediction or your evaluation overweights 20cm absolute gains while ignoring 10cm limit-up, multi-board, or trend-core stocks.
+
 Output format — respond with a JSON block followed by a markdown narrative:
 
 ```json
@@ -523,6 +528,8 @@ Then write a Chinese markdown narrative with these sections:
 ## 三、个股推荐复盘
 ## 四、遗漏机会分析
 ## 五、判断偏差总结与改进建议
+
+In section 五, include a short check named `涨停制度归一化偏差` and state whether the reviewed evening report over-favored 20cm absolute gains or under-mentioned 10cm limit-up / trend-core stocks.
 
 Be specific, use actual numbers. Never be vague."""
 
@@ -590,7 +597,13 @@ Article excerpt:
 {missed_str}
 """)
 
-    return f"Evaluate the following {len(pairs)} prediction-vs-actual pairs:\n" + "\n".join(sections)
+    return (
+        f"Evaluate the following {len(pairs)} prediction-vs-actual pairs.\n"
+        "Hard rule: do not rank stock strength by absolute涨跌幅 alone. Normalize by each stock's limit-up regime; "
+        "10cm大涨/涨停/连板/趋势核心 must be treated as at least comparable to 20cm stocks that rose >10% but were farther from their own limit. "
+        "This is a continuous comparison signal, not a fixed 10cm-first or 20cm-first rule.\n"
+        + "\n".join(sections)
+    )
 
 
 # === Output Validation ===

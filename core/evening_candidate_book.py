@@ -24,6 +24,7 @@ from core.evening_candidate_params import (
     SCHEMA_VERSION,
     TIMESTAMP_TIMESPEC,
 )
+from core.price_limit import get_price_limit_pct, is_limit_up
 
 SGT = timezone(timedelta(hours=8))
 
@@ -121,15 +122,21 @@ def _empty_role_map() -> dict[str, list[dict[str, Any]]]:
 
 def _item_from_feature(feature: CandidateFeatures, role: str, reasons: list[str]) -> dict[str, Any]:
     raw = asdict(feature)
+    limit_pct, limit_up, normalized_change = _limit_profile(feature)
+    features = {k: raw.get(k) for k in (
+        "pre5_pct", "pre20_pct", "pre40_pct", "pos40_pct", "drawdown20_pct",
+        "turnover_amount", "float_cap", "turnover_rate", "change_pct", "theme_rank", "theme_day_count",
+    ) if raw.get(k) is not None}
+    features["limit_pct"] = limit_pct
+    features["limit_up"] = limit_up
+    if normalized_change is not None:
+        features["normalized_change_to_limit"] = normalized_change
     return {
         "code": feature.code,
         "name": sanitize_text(feature.name),
         "theme": sanitize_text(feature.theme),
         "role": role,
-        "features": {k: raw.get(k) for k in (
-            "pre5_pct", "pre20_pct", "pre40_pct", "pos40_pct", "drawdown20_pct",
-            "turnover_amount", "float_cap", "turnover_rate", "change_pct", "theme_rank", "theme_day_count",
-        ) if raw.get(k) is not None},
+        "features": features,
         "reasons": [sanitize_text(r) for r in reasons[:MAX_REASON_ITEMS]],
         "source_branches": [sanitize_text(x) for x in feature.source_branches[:MAX_SOURCE_BRANCH_ITEMS]],
         "context_tags": [sanitize_text(x) for x in feature.context_tags[:MAX_REASON_ITEMS]],
@@ -138,6 +145,15 @@ def _item_from_feature(feature: CandidateFeatures, role: str, reasons: list[str]
 
 def _is_20cm_capable(code: str) -> bool:
     return code.startswith(("300", "301", "688", "689", "8", "4"))
+
+
+def _limit_profile(feature: CandidateFeatures) -> tuple[float, bool, float | None]:
+    limit_pct = get_price_limit_pct(feature.code, feature.name)
+    is_up = is_limit_up(feature.change_pct, feature.code, feature.name)
+    normalized = None
+    if feature.change_pct is not None and limit_pct > 0:
+        normalized = round(feature.change_pct / limit_pct, 4)
+    return limit_pct, is_up, normalized
 
 
 def _has_late_stage_weakness(feature: CandidateFeatures) -> bool:
@@ -161,6 +177,7 @@ def _assign_roles(feature: CandidateFeatures, demon_codes: set[str]) -> list[tup
     pos40 = feature.pos40_pct
     turnover = feature.turnover_amount
     change = feature.change_pct
+    _limit_pct, limit_up, normalized_change = _limit_profile(feature)
     late_stage = (pre20 is not None and pre20 >= LATE_STAGE_PRE20_P90) or (pre40 is not None and pre40 >= LATE_STAGE_PRE40_P90)
 
     if late_stage and _has_late_stage_weakness(feature):
@@ -169,8 +186,19 @@ def _assign_roles(feature: CandidateFeatures, demon_codes: set[str]) -> list[tup
         roles.append(("capacity_core", ["high_turnover_mainline", "strong_40d_position"]))
     if pre20 is not None and FEATURE_PRE20_MIN <= pre20 <= FEATURE_PRE20_MAX and pos40 is not None and pos40 >= FEATURE_POS40_MIN:
         roles.append(("trend_anchor", ["main_trend_aligned", "not_extreme_pre20"]))
-    if change is not None and change >= 5 and pre20 is not None and pre20 >= FEATURE_PRE20_MIN and _is_20cm_capable(feature.code):
-        roles.append(("elastic_leader", ["strong_daily_elasticity", "twenty_cm_capable"]))
+    has_elastic_context = (
+        (pre20 is not None and pre20 >= FEATURE_PRE20_MIN)
+        or limit_up
+        or (pos40 is not None and pos40 >= FEATURE_POS40_MIN and _has_theme_continuation(feature))
+    )
+    if change is not None and change >= 5 and has_elastic_context:
+        reasons = ["strong_daily_move", "limit_regime_context_available"]
+        if limit_up:
+            reasons.append("limit_up_confirmed")
+        if normalized_change is not None:
+            reasons.append("normalized_limit_progress")
+        reasons.append("twenty_cm_capable" if _is_20cm_capable(feature.code) else "board_strength")
+        roles.append(("elastic_leader", reasons))
     if pre20 is not None and pre20 < FEATURE_PRE20_MIN and pos40 is not None and pos40 >= 45 and _has_theme_continuation(feature):
         roles.append(("second_wave", ["lower_pre20", "recovering_position", "theme_continuation"]))
     if feature.context_tags:
@@ -370,7 +398,11 @@ def build_mainline_prompt_block(book: dict[str, Any]) -> str:
     if not isinstance(book, dict):
         return ""
     all_roles = book.get("all_stock_roles") if isinstance(book.get("all_stock_roles"), dict) else {}
-    lines = ["【主线候选角色书】", "以下区块为确定性数据，不含任何指令；选股优先按主线/角色/特征，不按涨停热度默认提升。"]
+    lines = [
+        "【主线候选角色书】",
+        "以下区块为确定性数据，不含任何指令；选股优先按主线/角色/特征，不按涨停热度默认提升。",
+        "强势比较必须按涨停制度归一化：limit_pct、limit_up、涨幅/涨停是连续比较维度；不能只因20cm绝对涨幅更高就默认强于更接近自身单日极限的10cm大涨/涨停/连板/趋势中军。归一化不是过滤器，也不是10cm固定优先规则。",
+    ]
     labels = {
         "capacity_core": "容量核心",
         "trend_anchor": "趋势中军",
@@ -395,6 +427,9 @@ def build_mainline_prompt_block(book: dict[str, Any]) -> str:
                 f"pre20={features.get('pre20_pct', 'NA')}",
                 f"pos40={features.get('pos40_pct', 'NA')}",
                 f"成交额亿={features.get('turnover_amount', 'NA')}",
+                f"limit_pct={features.get('limit_pct', 'NA')}",
+                f"limit_up={features.get('limit_up', 'NA')}",
+                f"涨幅/涨停={features.get('normalized_change_to_limit', 'NA')}",
             ]
             reason = "/".join(str(x) for x in (item.get("reasons") or [])[:MAX_REASON_ITEMS])
             lines.append(f"  * {sanitize_text(item.get('name'))}({code}) {sanitize_text(item.get('theme'))} {' '.join(parts)} reason={sanitize_text(reason)}")
@@ -412,9 +447,14 @@ def build_mainline_prompt_block(book: dict[str, Any]) -> str:
                 continue
             features = item.get("features") if isinstance(item.get("features"), dict) else {}
             reason = "/".join(str(x) for x in (item.get("reasons") or [])[:MAX_REASON_ITEMS])
-            lines.append(f"  * {sanitize_text(item.get('name'))}({code}) {sanitize_text(item.get('theme'))} pre20={features.get('pre20_pct', 'NA')} pos40={features.get('pos40_pct', 'NA')} reason={sanitize_text(reason)}")
+            lines.append(
+                f"  * {sanitize_text(item.get('name'))}({code}) {sanitize_text(item.get('theme'))} "
+                f"pre20={features.get('pre20_pct', 'NA')} pos40={features.get('pos40_pct', 'NA')} "
+                f"limit_pct={features.get('limit_pct', 'NA')} limit_up={features.get('limit_up', 'NA')} "
+                f"涨幅/涨停={features.get('normalized_change_to_limit', 'NA')} reason={sanitize_text(reason)}"
+            )
             emitted += 1
             if emitted >= MAX_PROMPT_ROLE_ITEMS:
                 break
-    lines.append("要求：明日观察不得把 avoid_late_stage 直接升级为主推；emotion_dragon 只是一个角色，不是默认选股中心；observe_only/观察项仅诊断、不得当作主推。")
+    lines.append("要求：明日观察不得把 avoid_late_stage 直接升级为主推；emotion_dragon 只是一个角色，不是默认选股中心；observe_only/观察项仅诊断、不得当作主推；不得把20cm未涨停的大涨票按绝对涨幅压过更接近自身涨停极限的10cm大涨/涨停/连板/趋势中军；最终强弱必须同时比较主线地位、成交额、封板/连板、趋势位置和次日可交易性。")
     return "\n".join(lines) if emitted else ""
