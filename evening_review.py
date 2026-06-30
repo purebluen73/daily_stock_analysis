@@ -49,6 +49,15 @@ TELEGRAM_DOC_CAPTION_LIMIT = 1024
 LLM_REQUEST_TIMEOUT_SECONDS = 900.0
 AK_MAX_RETRIES = 2
 AK_RETRY_BASE_SECONDS = 1.2
+AK_SOURCE_TIMEOUT_SECONDS = 45.0
+AK_SOURCE_TIMEOUT_OVERRIDES: dict[str, float] = {
+    "index_sina": 45.0,
+    "spot_provider": 45.0,
+    "spot_em": 30.0,
+    "concept_em": 30.0,
+    "industry_summary_ths": 30.0,
+    "stock_board_concept_name_ths": 45.0,
+}
 MIN_SPOT_TOTAL = 1000
 MIN_CONCEPT_COUNT = 10
 MX_CONCEPT_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
@@ -453,30 +462,38 @@ def retry_fetch(
     logger: logging.Logger,
     fetcher: Callable[[], Any],
     retries: int = AK_MAX_RETRIES,
+    timeout_seconds: float | int | None = None,
 ) -> Any:
     last_error: Exception | None = None
+    source_timeout_seconds = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else float(AK_SOURCE_TIMEOUT_OVERRIDES.get(source, AK_SOURCE_TIMEOUT_SECONDS))
+    )
 
     for attempt in range(1, retries + 1):
         started_at = time.monotonic()
         try:
-            result = fetcher()
+            result = run_with_timeout(source, source_timeout_seconds, fetcher)
             logger.info(
-                "%s source=%s attempt=%s/%s success in %.2fs",
+                "%s source=%s attempt=%s/%s timeout=%.1fs success in %.2fs",
                 step,
                 source,
                 attempt,
                 retries,
+                source_timeout_seconds,
                 time.monotonic() - started_at,
             )
             return result
         except Exception as exc:
             last_error = exc
             logger.warning(
-                "%s source=%s attempt=%s/%s failed in %.2fs: %s",
+                "%s source=%s attempt=%s/%s timeout=%.1fs failed in %.2fs: %s",
                 step,
                 source,
                 attempt,
                 retries,
+                source_timeout_seconds,
                 time.monotonic() - started_at,
                 exc,
             )
@@ -485,10 +502,13 @@ def retry_fetch(
             sleep_seconds = min((AK_RETRY_BASE_SECONDS * attempt) + random.uniform(0.2, 0.8), 8.0)
             time.sleep(sleep_seconds)
 
-    raise RuntimeError(f"{step} source={source} failed after {retries} attempts: {last_error}") from last_error
+    raise RuntimeError(
+        f"{step} source={source} failed after {retries} attempts "
+        f"(timeout={source_timeout_seconds:.1f}s): {last_error}"
+    ) from last_error
 
 
-def run_with_timeout(source: str, timeout_seconds: int, fetcher: Callable[[], Any]) -> Any:
+def run_with_timeout(source: str, timeout_seconds: float | int, fetcher: Callable[[], Any]) -> Any:
     if timeout_seconds <= 0:
         return fetcher()
 
