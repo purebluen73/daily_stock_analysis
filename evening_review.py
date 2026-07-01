@@ -51,6 +51,7 @@ AK_MAX_RETRIES = 2
 AK_RETRY_BASE_SECONDS = 1.2
 AK_SOURCE_TIMEOUT_SECONDS = 45.0
 AK_SOURCE_TIMEOUT_OVERRIDES: dict[str, float] = {
+    "index_em": 30.0,
     "index_sina": 45.0,
     "spot_provider": 45.0,
     "spot_em": 30.0,
@@ -1076,10 +1077,9 @@ def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = N
             return cached
         return {"indices": {}, "turnover_total": None}
 
-    def _run() -> dict[str, Any]:
-        df = retry_fetch("index_data", "index_sina", logger, ak.stock_zh_index_spot_sina)
+    def _parse_index_dataframe(df: Any, source: str) -> dict[str, Any]:
         if df is None or df.empty:
-            raise RuntimeError("index_sina returned empty dataframe")
+            raise RuntimeError(f"{source} returned empty dataframe")
 
         code_col = pick_column(df, ["代码", "symbol", "指数代码"])
         name_col = pick_column(df, ["名称", "name", "指数名称"])
@@ -1145,7 +1145,38 @@ def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = N
         if turnover_total is None and isinstance(cached, dict):
             turnover_total = to_float(cached.get("turnover_total"))
 
-        return {"indices": indices, "turnover_total": turnover_total, "source": "index_sina"}
+        return {"indices": indices, "turnover_total": turnover_total, "source": source}
+
+    def _run() -> dict[str, Any]:
+        sources: list[tuple[str, Callable[[], Any]]] = [
+            ("index_sina", ak.stock_zh_index_spot_sina),
+            ("index_em", ak.stock_zh_index_spot_em),
+        ]
+
+        errors: list[str] = []
+        for source, fetcher in sources:
+            try:
+                df = retry_fetch("index_data", source, logger, fetcher)
+                parsed = _parse_index_dataframe(df, source)
+                logger.info(
+                    "index_data selected source=%s priced_count=%s turnover_total=%s",
+                    source,
+                    sum(
+                        1
+                        for code in TARGET_INDICES
+                        if isinstance(parsed.get("indices", {}).get(code, {}).get("price"), (int, float))
+                    ),
+                    parsed.get("turnover_total"),
+                )
+                return parsed
+            except Exception as exc:
+                errors.append(f"{source}: {exc}")
+                logger.warning("index_data source %s failed: %s", source, exc)
+
+        if isinstance(cached, dict) and cached.get("indices"):
+            logger.warning("All live index sources failed; fallback to cache")
+            return cached
+        raise RuntimeError(f"index_data all sources failed: {' | '.join(errors)}")
 
     return safe_collect("index_data", logger, _run, _fallback)
 

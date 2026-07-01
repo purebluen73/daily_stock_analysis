@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 BASE_DIR = Path("/opt/daily_stock_analysis")
@@ -48,6 +50,9 @@ TASK_REGISTRY: dict[str, dict] = {
         "allow_force": False,
         "script": "main_fusion.py",
         "default_args": ["--mode", "evening_review"],
+        "max_attempts": 2,
+        "retry_delay_sec": 30,
+        "post_run_check": "evening_stock_report",
         "pre_steps": [
             {
                 "script": "evening_stock_feed.py",
@@ -84,6 +89,9 @@ TASK_REGISTRY: dict[str, dict] = {
         "requires_trading_day": True,
         "allow_force": False,
         "script": "evening_review.py",
+        "max_attempts": 2,
+        "retry_delay_sec": 60,
+        "post_run_check": "evening_review_report",
         # --quality-gate-mode mirrors EVENING_QUALITY_GATE_MODE env var (default A).
         # Read from env at runtime so ops can override without touching this file.
         "default_args_from_env": [
@@ -95,6 +103,9 @@ TASK_REGISTRY: dict[str, dict] = {
         "requires_trading_day": True,
         "allow_force": False,
         "script": "review_boost.py",
+        "max_attempts": 2,
+        "retry_delay_sec": 30,
+        "post_run_check": "review_boost_report",
         "default_args": [],
     },
     "self_reflection": {
@@ -102,6 +113,9 @@ TASK_REGISTRY: dict[str, dict] = {
         "allow_force": False,
         "script": "self_reflection.py",
         "default_args": [],
+        "max_attempts": 2,
+        "retry_delay_sec": 30,
+        "post_run_check": "training_report",
         # Mirror run_reflection.sh: enrich MQ data first (venv/bin/python3, same as wrapper),
         # then run self_reflection. enrich failure is non-fatal.
         "pre_steps": [
@@ -133,6 +147,9 @@ TASK_REGISTRY: dict[str, dict] = {
         "allow_force": False,
         # Actual script on VPS is mq_data_report.py (not mq_data_push.py).
         "script": "mq_data_report.py",
+        "max_attempts": 2,
+        "retry_delay_sec": 30,
+        "post_run_check": "mq_data_report",
         "default_args": [],
     },
 }
@@ -217,7 +234,137 @@ def build_default_args(task_cfg: dict) -> list[str]:
     return args
 
 
-def run_task(task_name: str, task_cfg: dict, extra_args: list[str]) -> int:
+def _arg_value(args: list[str], flag: str) -> str:
+    prefix = f"{flag}="
+    for idx, arg in enumerate(args):
+        if arg == flag and idx + 1 < len(args):
+            return args[idx + 1]
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+    return ""
+
+
+def _expected_market_date(extra_args: list[str]) -> str:
+    from core.trading_calendar import MARKET_TZ
+
+    override = _arg_value(extra_args, "--date").strip()
+    if override:
+        return override
+    return dt.datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
+
+
+def _analysis_report_name(trade_date: str) -> str:
+    day = dt.date.fromisoformat(trade_date)
+    return f"{day.month}月{day.day}日分析.md"
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"{path} is not readable JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path} is not a JSON object")
+    return data
+
+
+def check_evening_review_report(extra_args: list[str]) -> tuple[bool, str]:
+    trade_date = _expected_market_date(extra_args)
+    json_path = BASE_DIR / "reports" / "evening_review" / f"{trade_date}.json"
+    md_path = BASE_DIR / "reports" / "evening_review" / f"evening_review_{trade_date}.md"
+
+    if not json_path.exists():
+        return False, f"missing {json_path}"
+    payload = _load_json(json_path)
+    actual_date = str(payload.get("date") or "").strip()
+    if actual_date != trade_date:
+        return False, f"{json_path} date={actual_date!r}, expected={trade_date!r}"
+    if not md_path.exists():
+        return False, f"missing {md_path}"
+    if md_path.stat().st_size < 200:
+        return False, f"{md_path} too small ({md_path.stat().st_size} bytes)"
+    return True, f"verified evening_review artifacts for {trade_date}"
+
+
+def check_evening_stock_report(extra_args: list[str]) -> tuple[bool, str]:
+    source_file_arg = _arg_value(extra_args, "--source-file").strip() or "evening_review_stocks.json"
+    source_path = Path(source_file_arg)
+    if not source_path.is_absolute():
+        source_path = BASE_DIR / source_path
+    if not source_path.exists():
+        return False, f"missing {source_path}"
+
+    source_payload = _load_json(source_path)
+    trade_date = str(source_payload.get("source_date") or source_payload.get("trade_date") or "").strip()
+    if not trade_date:
+        trade_date = _expected_market_date(extra_args)
+    expected_date = _expected_market_date(extra_args)
+    if trade_date != expected_date:
+        return False, f"{source_path} source_date={trade_date!r}, expected={expected_date!r}"
+
+    codes = source_payload.get("codes") or []
+    if not isinstance(codes, list) or not codes:
+        return False, f"{source_path} has no codes"
+
+    report_path = BASE_DIR / _analysis_report_name(trade_date)
+    if not report_path.exists():
+        return False, f"missing {report_path}"
+    if report_path.stat().st_size < 500:
+        return False, f"{report_path} too small ({report_path.stat().st_size} bytes)"
+    return True, f"verified evening_stock_analysis artifacts for {trade_date}, codes={len(codes)}"
+
+
+def check_review_boost_report(extra_args: list[str]) -> tuple[bool, str]:
+    trade_date = _expected_market_date(extra_args)
+    json_path = BASE_DIR / "reports" / "review_boost" / f"{trade_date}.json"
+    md_path = BASE_DIR / "reports" / "review_boost" / f"review_boost_{trade_date}.md"
+
+    if not json_path.exists():
+        return False, f"missing {json_path}"
+    payload = _load_json(json_path)
+    actual_date = str(payload.get("date") or payload.get("target_date") or "").strip()
+    if actual_date and actual_date != trade_date:
+        return False, f"{json_path} date={actual_date!r}, expected={trade_date!r}"
+    if not md_path.exists():
+        return False, f"missing {md_path}"
+    if md_path.stat().st_size < 200:
+        return False, f"{md_path} too small ({md_path.stat().st_size} bytes)"
+    return True, f"verified review_boost artifacts for {trade_date}"
+
+
+def check_training_report(extra_args: list[str]) -> tuple[bool, str]:
+    trade_date = _expected_market_date(extra_args)
+    md_path = BASE_DIR / "reports" / "training_report" / f"training_report_{trade_date}.md"
+    if not md_path.exists():
+        return False, f"missing {md_path}"
+    if md_path.stat().st_size < 50:
+        return False, f"{md_path} too small ({md_path.stat().st_size} bytes)"
+    return True, f"verified training_report artifact for {trade_date}"
+
+
+def check_mq_data_report(extra_args: list[str]) -> tuple[bool, str]:
+    trade_date = _expected_market_date(extra_args)
+    compact_date = trade_date.replace("-", "")
+    report_dir = BASE_DIR / "reports" / "mq_data"
+    matches = sorted(report_dir.glob(f"mq_data_report_{compact_date}_*.md"))
+    if not matches:
+        return False, f"missing mq_data_report for {trade_date} in {report_dir}"
+    latest = matches[-1]
+    if latest.stat().st_size < 100:
+        return False, f"{latest} too small ({latest.stat().st_size} bytes)"
+    return True, f"verified mq_data report artifact for {trade_date}: {latest.name}"
+
+
+POST_RUN_CHECKS = {
+    "evening_review_report": check_evening_review_report,
+    "evening_stock_report": check_evening_stock_report,
+    "mq_data_report": check_mq_data_report,
+    "review_boost_report": check_review_boost_report,
+    "training_report": check_training_report,
+}
+
+
+def run_task_once(task_name: str, task_cfg: dict, extra_args: list[str]) -> int:
     """Invoke the task's Python script via subprocess."""
     script = BASE_DIR / task_cfg["script"]
     if not script.exists():
@@ -244,6 +391,48 @@ def run_task(task_name: str, task_cfg: dict, extra_args: list[str]) -> int:
     result = subprocess.run(cmd, cwd=str(BASE_DIR), env=env)
     logger.info("[%s] Exited with code %d.", task_name, result.returncode)
     return result.returncode
+
+
+def run_post_check(task_name: str, task_cfg: dict, extra_args: list[str]) -> tuple[bool, str]:
+    check_name = task_cfg.get("post_run_check", "")
+    if not check_name:
+        return True, "no post-run check configured"
+    checker = POST_RUN_CHECKS.get(check_name)
+    if checker is None:
+        return False, f"unknown post-run check {check_name!r}"
+    try:
+        return checker(extra_args)
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_task(task_name: str, task_cfg: dict, extra_args: list[str]) -> int:
+    max_attempts = max(1, int(task_cfg.get("max_attempts", 1) or 1))
+    retry_delay_sec = max(0, int(task_cfg.get("retry_delay_sec", 0) or 0))
+    last_rc = 1
+
+    for attempt in range(1, max_attempts + 1):
+        if max_attempts > 1:
+            logger.info("[%s] Attempt %d/%d started.", task_name, attempt, max_attempts)
+
+        rc = run_task_once(task_name, task_cfg, extra_args)
+        last_rc = rc
+        check_ok, check_msg = run_post_check(task_name, task_cfg, extra_args)
+        if rc == 0 and check_ok:
+            logger.info("[%s] Post-run check passed: %s", task_name, check_msg)
+            return 0
+
+        if rc == 0:
+            last_rc = 1
+            logger.error("[%s] Post-run check failed after rc=0: %s", task_name, check_msg)
+        else:
+            logger.error("[%s] Attempt %d/%d failed rc=%d; post_check=%s", task_name, attempt, max_attempts, rc, check_msg)
+
+        if attempt < max_attempts:
+            logger.warning("[%s] Retrying after %ss.", task_name, retry_delay_sec)
+            time.sleep(retry_delay_sec)
+
+    return last_rc
 
 
 def main() -> int:
