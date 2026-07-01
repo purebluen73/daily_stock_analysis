@@ -53,6 +53,7 @@ AK_SOURCE_TIMEOUT_SECONDS = 45.0
 AK_SOURCE_TIMEOUT_OVERRIDES: dict[str, float] = {
     "index_em": 30.0,
     "index_sina": 45.0,
+    "index_tencent": 12.0,
     "spot_provider": 45.0,
     "spot_em": 30.0,
     "concept_em": 30.0,
@@ -249,6 +250,12 @@ TARGET_INDICES = {
     "SZ399001": {"name": "深证成指", "aliases": {"SZ399001", "399001", "深证成指", "sz399001"}},
     "SZ399006": {"name": "创业板指", "aliases": {"SZ399006", "399006", "创业板指", "sz399006"}},
 }
+TENCENT_INDEX_SYMBOLS = {
+    "SH000001": "s_sh000001",
+    "SZ399001": "s_sz399001",
+    "SZ399006": "s_sz399006",
+}
+TENCENT_INDEX_URL = "https://qt.gtimg.cn/q={symbols}"
 
 SYSTEM_PROMPT = (
     "你是一个A股晚间解盘分析师，风格参考向北（邢者团队晚间解盘）。\n\n"
@@ -1077,6 +1084,19 @@ def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = N
             return cached
         return {"indices": {}, "turnover_total": None}
 
+    def _validate_index_payload(payload: dict[str, Any], source: str) -> dict[str, Any]:
+        indices = payload.get("indices")
+        if not isinstance(indices, dict):
+            raise RuntimeError(f"{source} returned invalid indices")
+        priced_count = sum(
+            1
+            for code in TARGET_INDICES
+            if isinstance(indices.get(code, {}).get("price"), (int, float))
+        )
+        if priced_count < 2:
+            raise RuntimeError(f"{source} quality too low: priced_count={priced_count}")
+        return payload
+
     def _parse_index_dataframe(df: Any, source: str) -> dict[str, Any]:
         if df is None or df.empty:
             raise RuntimeError(f"{source} returned empty dataframe")
@@ -1145,19 +1165,85 @@ def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = N
         if turnover_total is None and isinstance(cached, dict):
             turnover_total = to_float(cached.get("turnover_total"))
 
-        return {"indices": indices, "turnover_total": turnover_total, "source": source}
+        return _validate_index_payload({"indices": indices, "turnover_total": turnover_total, "source": source}, source)
+
+    def _parse_tencent_index_text(text: str) -> dict[str, Any]:
+        reverse_symbols = {symbol: code for code, symbol in TENCENT_INDEX_SYMBOLS.items()}
+        indices: dict[str, dict[str, Any]] = {}
+
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or "=\"" not in line:
+                continue
+            raw_symbol = line.split("=", 1)[0].strip()
+            symbol = raw_symbol.removeprefix("v_")
+            matched = reverse_symbols.get(symbol)
+            if not matched:
+                continue
+            payload = line.split("\"", 2)[1]
+            fields = payload.split("~")
+            if len(fields) < 8:
+                continue
+
+            amount_wan = to_float(fields[7])
+            amount = amount_wan * 1e4 if amount_wan is not None else None
+            indices[matched] = {
+                "name": TARGET_INDICES[matched]["name"],
+                "price": to_float(fields[3]),
+                "change": to_float(fields[4]),
+                "change_pct": to_float(fields[5]),
+                "amount": amount,
+            }
+
+        turnover_values = [
+            indices.get("SH000001", {}).get("amount"),
+            indices.get("SZ399001", {}).get("amount"),
+        ]
+        valid_turnover = [v for v in turnover_values if isinstance(v, (int, float))]
+        turnover_total = sum(valid_turnover) if valid_turnover else None
+        return _validate_index_payload(
+            {"indices": indices, "turnover_total": turnover_total, "source": "index_tencent"},
+            "index_tencent",
+        )
+
+    def _fetch_tencent_index_data() -> dict[str, Any]:
+        symbols = ",".join(TENCENT_INDEX_SYMBOLS.values())
+        url = TENCENT_INDEX_URL.format(symbols=symbols)
+        response = httpx.get(
+            url,
+            timeout=8.0,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        response.raise_for_status()
+        text = response.content.decode("gb18030", errors="replace")
+        return _parse_tencent_index_text(text)
 
     def _run() -> dict[str, Any]:
-        sources: list[tuple[str, Callable[[], Any]]] = [
-            ("index_sina", ak.stock_zh_index_spot_sina),
-            ("index_em", ak.stock_zh_index_spot_em),
+        sources: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+            (
+                "index_sina",
+                lambda: _parse_index_dataframe(
+                    retry_fetch("index_data", "index_sina", logger, ak.stock_zh_index_spot_sina),
+                    "index_sina",
+                ),
+            ),
+            (
+                "index_tencent",
+                lambda: retry_fetch("index_data", "index_tencent", logger, _fetch_tencent_index_data),
+            ),
+            (
+                "index_em",
+                lambda: _parse_index_dataframe(
+                    retry_fetch("index_data", "index_em", logger, ak.stock_zh_index_spot_em),
+                    "index_em",
+                ),
+            ),
         ]
 
         errors: list[str] = []
-        for source, fetcher in sources:
+        for source, collect in sources:
             try:
-                df = retry_fetch("index_data", source, logger, fetcher)
-                parsed = _parse_index_dataframe(df, source)
+                parsed = collect()
                 logger.info(
                     "index_data selected source=%s priced_count=%s turnover_total=%s",
                     source,
