@@ -22,6 +22,7 @@ import akshare as ak
 from core.data_provider import get_provider
 from core.evening_candidate_book import build_mainline_candidate_book, build_mainline_prompt_block
 import httpx
+import pandas as pd
 from openai import OpenAI
 
 from core.config_loader import load_runtime_config
@@ -56,6 +57,7 @@ AK_SOURCE_TIMEOUT_OVERRIDES: dict[str, float] = {
     "index_tencent": 12.0,
     "spot_provider": 45.0,
     "spot_em": 30.0,
+    "spot_tencent": 30.0,
     "concept_em": 30.0,
     "industry_summary_ths": 30.0,
     "stock_board_concept_name_ths": 45.0,
@@ -256,6 +258,9 @@ TENCENT_INDEX_SYMBOLS = {
     "SZ399006": "s_sz399006",
 }
 TENCENT_INDEX_URL = "https://qt.gtimg.cn/q={symbols}"
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q={symbols}"
+TENCENT_SPOT_CHUNK_SIZE = 180
+MIN_TENCENT_SPOT_COVERAGE = 0.9
 
 SYSTEM_PROMPT = (
     "你是一个A股晚间解盘分析师，风格参考向北（邢者团队晚间解盘）。\n\n"
@@ -1327,6 +1332,93 @@ def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
     }
 
 
+def tencent_symbol_from_code(code: Any) -> str:
+    raw = str(code or "").strip().upper()
+    digits = re.sub(r"[^0-9]", "", raw)
+    if len(digits) < 6:
+        raise ValueError(f"invalid Tencent quote code: {code!r}")
+    six = digits[:6]
+    if raw.startswith("BJ") or six.startswith(("4", "8", "9")):
+        return f"bj{six}"
+    if six.startswith("6"):
+        return f"sh{six}"
+    return f"sz{six}"
+
+
+def parse_tencent_quote_line(line: str) -> dict[str, Any] | None:
+    line = line.strip()
+    if not line or "=\"" not in line:
+        return None
+    symbol = line.split("=", 1)[0].strip().removeprefix("v_")
+    payload = line.split("\"", 2)[1]
+    fields = payload.split("~")
+    if len(fields) < 33:
+        return None
+    code = norm_code(fields[2])
+    if not code:
+        return None
+    return {
+        "symbol": symbol,
+        "代码": code,
+        "名称": str(fields[1] or "").strip(),
+        "最新价": to_float(fields[3]),
+        "涨跌额": to_float(fields[31]),
+        "涨跌幅": to_float(fields[32]),
+    }
+
+
+def fetch_tencent_spot_snapshot(cached_spot: dict[str, Any]) -> tuple[pd.DataFrame, str]:
+    spot_lookup = cached_spot.get("spot_lookup") if isinstance(cached_spot, dict) else {}
+    if not isinstance(spot_lookup, dict) or not spot_lookup:
+        raise RuntimeError("spot_tencent requires cached spot universe")
+
+    code_items: list[tuple[str, str]] = []
+    seen_symbols: set[str] = set()
+    for code, item in spot_lookup.items():
+        try:
+            symbol = tencent_symbol_from_code(code)
+        except ValueError:
+            continue
+        if symbol in seen_symbols:
+            continue
+        seen_symbols.add(symbol)
+        name = str((item or {}).get("name") or "").strip() if isinstance(item, dict) else ""
+        code_items.append((symbol, name))
+
+    if len(code_items) < MIN_SPOT_TOTAL:
+        raise RuntimeError(f"spot_tencent cached universe too small: {len(code_items)}")
+
+    parsed_by_symbol: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(code_items), TENCENT_SPOT_CHUNK_SIZE):
+        chunk_symbols = [symbol for symbol, _name in code_items[start : start + TENCENT_SPOT_CHUNK_SIZE]]
+        url = TENCENT_QUOTE_URL.format(symbols=",".join(chunk_symbols))
+        response = httpx.get(url, timeout=8.0, headers={"User-Agent": "Mozilla/5.0"})
+        response.raise_for_status()
+        text = response.content.decode("gb18030", errors="replace")
+        for line in text.splitlines():
+            row = parse_tencent_quote_line(line)
+            if row is not None:
+                parsed_by_symbol[row["symbol"]] = row
+
+    records: list[dict[str, Any]] = []
+    for symbol, cached_name in code_items:
+        row = parsed_by_symbol.get(symbol)
+        if not row:
+            continue
+        if not row.get("名称") and cached_name:
+            row["名称"] = cached_name
+        if row.get("涨跌幅") is None:
+            continue
+        records.append(row)
+
+    coverage = len(records) / len(code_items)
+    if coverage < MIN_TENCENT_SPOT_COVERAGE:
+        raise RuntimeError(
+            f"spot_tencent coverage too low: rows={len(records)} universe={len(code_items)} coverage={coverage:.2%}"
+        )
+    return pd.DataFrame(records), "spot_tencent"
+
+
 def fetch_provider_spot_snapshot() -> tuple[Any, str]:
     result = get_provider().get_spot_snapshot()
     if not result.ok or result.data is None or getattr(result.data, "empty", True):
@@ -1350,6 +1442,7 @@ def collect_spot_data(logger: logging.Logger, cached: dict[str, Any] | None = No
     def _run() -> dict[str, Any]:
         sources: list[tuple[str, Callable[[], Any], str | None]] = [
             ("spot_provider", fetch_provider_spot_snapshot, None),
+            ("spot_tencent", lambda: fetch_tencent_spot_snapshot(cached_spot), None),
             ("spot_em", ak.stock_zh_a_spot_em, "spot_em"),
         ]
 

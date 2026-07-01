@@ -8,6 +8,17 @@ import evening_review
 
 
 class EveningReviewIndexFallbackTests(unittest.TestCase):
+    @staticmethod
+    def _tencent_quote_line(symbol: str, name: str, code: str, price: float, change: float, change_pct: float) -> str:
+        fields = [""] * 33
+        fields[0] = "51"
+        fields[1] = name
+        fields[2] = code
+        fields[3] = str(price)
+        fields[31] = str(change)
+        fields[32] = str(change_pct)
+        return f'v_{symbol}="' + "~".join(fields) + '";\n'
+
     def test_collect_index_data_switches_to_tencent_before_em_after_sina_failure(self) -> None:
         calls: list[str] = []
         tencent_text = (
@@ -65,6 +76,50 @@ class EveningReviewIndexFallbackTests(unittest.TestCase):
         self.assertEqual(result["source"], "index_em")
         self.assertEqual(result["indices"]["SH000001"]["price"], 3000.0)
         self.assertEqual(result["turnover_total"], 10000.0)
+
+    def test_collect_spot_data_switches_to_tencent_before_em_after_provider_failure(self) -> None:
+        calls: list[str] = []
+        tencent_text = (
+            self._tencent_quote_line("sz000001", "平安银行", "000001", 10.14, 0.09, 0.90)
+            + self._tencent_quote_line("sh600000", "浦发银行", "600000", 8.73, -0.12, -1.39)
+        )
+        cached = {
+            "total": 2,
+            "spot_lookup": {
+                "000001": {"code": "000001", "name": "平安银行", "change_pct": 0.0},
+                "600000": {"code": "600000", "name": "浦发银行", "change_pct": 0.0},
+            },
+        }
+
+        class FakeResponse:
+            def __init__(self, text: str) -> None:
+                self.content = text.encode("gb18030")
+
+            def raise_for_status(self) -> None:
+                return None
+
+        def fake_retry_fetch(step, source, logger, fetcher, retries=2, timeout_seconds=None):
+            calls.append(source)
+            if source == "spot_provider":
+                raise RuntimeError("provider unavailable")
+            if source == "spot_em":
+                raise AssertionError("Eastmoney should not be used when Tencent spot works")
+            return fetcher()
+
+        with (
+            patch.object(evening_review, "MIN_SPOT_TOTAL", 2),
+            patch.object(evening_review, "MIN_TENCENT_SPOT_COVERAGE", 1.0),
+            patch.object(evening_review, "retry_fetch", side_effect=fake_retry_fetch),
+            patch.object(evening_review.httpx, "get", return_value=FakeResponse(tencent_text)),
+        ):
+            result = evening_review.collect_spot_data(logging.getLogger("test_spot_fallback"), cached=cached)
+
+        self.assertEqual(calls, ["spot_provider", "spot_tencent"])
+        self.assertEqual(result["source"], "spot_tencent")
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["advancers"], 1)
+        self.assertEqual(result["decliners"], 1)
+        self.assertEqual(result["spot_lookup"]["000001"]["change_pct"], 0.9)
 
 
 if __name__ == "__main__":
