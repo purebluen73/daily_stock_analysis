@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
+import time
 from typing import Any
 
 from core.evening_candidate_params import (
@@ -27,6 +28,7 @@ from core.evening_candidate_params import (
 from core.price_limit import get_price_limit_pct, is_limit_up
 
 SGT = timezone(timedelta(hours=8))
+DEFAULT_HISTORY_ENRICHMENT_BUDGET_SEC = 180.0
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,16 @@ def _to_float(value: Any) -> float | None:
     if parsed != parsed or parsed in (float("inf"), float("-inf")):
         return None
     return parsed
+
+
+def _cfg_float(runtime_cfg: dict[str, Any] | None, key: str, default: float) -> float:
+    if not isinstance(runtime_cfg, dict):
+        return default
+    try:
+        value = float(runtime_cfg.get(key) or default)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if value > 0 else default
 
 
 def _pct_change(now: float | None, before: float | None) -> float | None:
@@ -245,18 +257,27 @@ def build_mainline_candidate_book(
     provider: Any,
     runtime_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    del runtime_cfg
+    history_budget_sec = _cfg_float(
+        runtime_cfg,
+        "EVENING_CANDIDATE_HISTORY_BUDGET_SEC",
+        DEFAULT_HISTORY_ENRICHMENT_BUDGET_SEC,
+    )
+    history_deadline = time.monotonic() + history_budget_sec
     theme_registry = _theme_registry_lookup(logger)
-    market_result = provider.get_market_snapshot()
-    snapshot_rows = market_result.data if getattr(market_result, "ok", False) and isinstance(market_result.data, list) else []
-    market_lookup = {normalize_code(row.get("code")): row for row in snapshot_rows if isinstance(row, dict) and normalize_code(row.get("code"))}
-    if logger and not snapshot_rows:
-        logger.warning("mainline_candidate_book market snapshot unavailable; using concept/spot data only")
+    market_lookup = {
+        normalize_code(row.get("code")): row
+        for row in (spot_lookup or {}).values()
+        if isinstance(row, dict) and normalize_code(row.get("code"))
+    }
 
     demon_codes = {normalize_code(item.get("code")) for item in demon_stocks if isinstance(item, dict)}
     demon_codes.discard("")
     candidates: dict[str, CandidateFeatures] = {}
     source_by_code: dict[str, set[str]] = {}
+    history_attempt_count = 0
+    history_success_count = 0
+    history_error_count = 0
+    history_budget_exhausted = False
     today = date.fromisoformat(market_date)
     start = (today - timedelta(days=LOOKBACK_DAYS)).isoformat()
 
@@ -271,6 +292,9 @@ def build_mainline_candidate_book(
             code = normalize_code(stock.get("code"))
             if not code or len(candidates) >= MAX_HISTORY_CODES:
                 continue
+            if code in candidates:
+                source_by_code.setdefault(code, set()).add("concept_top_gainer")
+                continue
             market_item = market_lookup.get(code, {})
             spot_item = spot_lookup.get(code, {}) if isinstance(spot_lookup, dict) else {}
             name = sanitize_text(stock.get("name") or market_item.get("name") or spot_item.get("name") or code)
@@ -278,13 +302,22 @@ def build_mainline_candidate_book(
             if change_pct is None:
                 change_pct = _to_float(market_item.get("change_pct") or spot_item.get("change_pct"))
             hist = {}
-            try:
-                hist_result = provider.fetch_hist(code, start, market_date)
-                if getattr(hist_result, "ok", False):
-                    hist = _history_features(hist_result.data)
-            except Exception as exc:
-                if logger:
-                    logger.debug("mainline_candidate_book history unavailable code=%s err=%s", code, exc)
+            if time.monotonic() >= history_deadline:
+                history_budget_exhausted = True
+            if not history_budget_exhausted:
+                history_attempt_count += 1
+                try:
+                    hist_result = provider.fetch_hist(code, start, market_date)
+                    if getattr(hist_result, "ok", False):
+                        hist = _history_features(hist_result.data)
+                        if hist:
+                            history_success_count += 1
+                    else:
+                        history_error_count += 1
+                except Exception as exc:
+                    history_error_count += 1
+                    if logger:
+                        logger.debug("mainline_candidate_book history unavailable code=%s err=%s", code, exc)
             candidates[code] = CandidateFeatures(
                 code=code,
                 name=name,
@@ -383,7 +416,13 @@ def build_mainline_candidate_book(
         "calibration": {"source": "historical_quantiles", "as_of": "2026-05-08"},
         "diagnostics": {
             "candidate_count": len(candidates),
-            "market_snapshot_rows": len(snapshot_rows),
+            "market_snapshot_rows": len(market_lookup),
+            "market_snapshot_source": "spot_lookup",
+            "history_budget_sec": history_budget_sec,
+            "history_attempt_count": history_attempt_count,
+            "history_success_count": history_success_count,
+            "history_error_count": history_error_count,
+            "history_budget_exhausted": history_budget_exhausted,
             "demon_count": len(compatibility_demons),
             "observe_only_count": len(observe_only),
         },

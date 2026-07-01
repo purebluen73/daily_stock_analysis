@@ -1279,6 +1279,9 @@ def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
     code_col = pick_column(df, ["代码", "symbol", "证券代码"])
     name_col = pick_column(df, ["名称", "name", "证券简称"])
     change_pct_col = pick_column(df, ["涨跌幅", "涨跌幅%", "涨跌幅(%)"])
+    turnover_amount_col = pick_column(df, ["成交额", "turnover_amount", "amount"])
+    turnover_rate_col = pick_column(df, ["换手率", "turnover_rate", "换手率%"])
+    float_cap_col = pick_column(df, ["流通市值", "float_cap", "流通市值(亿)"])
 
     if not code_col or not change_pct_col:
         raise KeyError(f"{source} missing required columns: {list(df.columns)}")
@@ -1314,7 +1317,14 @@ def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
             if change_pct <= -9.8:
                 limit_down += 1
 
-        spot_lookup[code] = {"code": code, "name": name or None, "change_pct": change_pct}
+        item = {"code": code, "name": name or None, "change_pct": change_pct}
+        if turnover_amount_col:
+            item["turnover_amount"] = to_float(row.get(turnover_amount_col))
+        if turnover_rate_col:
+            item["turnover_rate"] = to_float(row.get(turnover_rate_col))
+        if float_cap_col:
+            item["float_cap"] = to_float(row.get(float_cap_col))
+        spot_lookup[code] = item
 
     total = len(records)
     if total < MIN_SPOT_TOTAL:
@@ -1357,6 +1367,7 @@ def parse_tencent_quote_line(line: str) -> dict[str, Any] | None:
     code = norm_code(fields[2])
     if not code:
         return None
+    turnover_amount_wan = to_float(fields[37]) if len(fields) > 37 else None
     return {
         "symbol": symbol,
         "代码": code,
@@ -1364,6 +1375,9 @@ def parse_tencent_quote_line(line: str) -> dict[str, Any] | None:
         "最新价": to_float(fields[3]),
         "涨跌额": to_float(fields[31]),
         "涨跌幅": to_float(fields[32]),
+        "成交额": round(turnover_amount_wan / 10000.0, 4) if turnover_amount_wan is not None else None,
+        "换手率": to_float(fields[38]) if len(fields) > 38 else None,
+        "流通市值": to_float(fields[44]) if len(fields) > 44 else None,
     }
 
 

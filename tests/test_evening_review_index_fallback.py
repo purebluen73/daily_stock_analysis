@@ -10,13 +10,16 @@ import evening_review
 class EveningReviewIndexFallbackTests(unittest.TestCase):
     @staticmethod
     def _tencent_quote_line(symbol: str, name: str, code: str, price: float, change: float, change_pct: float) -> str:
-        fields = [""] * 33
+        fields = [""] * 45
         fields[0] = "51"
         fields[1] = name
         fields[2] = code
         fields[3] = str(price)
         fields[31] = str(change)
         fields[32] = str(change_pct)
+        fields[37] = "123456"
+        fields[38] = "6.78"
+        fields[44] = "456.7"
         return f'v_{symbol}="' + "~".join(fields) + '";\n'
 
     def test_collect_index_data_switches_to_tencent_before_em_after_sina_failure(self) -> None:
@@ -120,6 +123,9 @@ class EveningReviewIndexFallbackTests(unittest.TestCase):
         self.assertEqual(result["advancers"], 1)
         self.assertEqual(result["decliners"], 1)
         self.assertEqual(result["spot_lookup"]["000001"]["change_pct"], 0.9)
+        self.assertEqual(result["spot_lookup"]["000001"]["turnover_amount"], 12.3456)
+        self.assertEqual(result["spot_lookup"]["000001"]["turnover_rate"], 6.78)
+        self.assertEqual(result["spot_lookup"]["000001"]["float_cap"], 456.7)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import logging
 import os
 import random
 import re
+import signal
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -29,9 +30,10 @@ logger = logging.getLogger(__name__)
 # ── Constants ──────────────────────────────────────────────────────────────
 SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
 EM_MCP_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
+TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 
 # Validation
-_CODE_RE = re.compile(r"^[036]\d{5}$")
+_CODE_RE = re.compile(r"^[034689]\d{5}$")
 _DATE_COL_NAMES = {"date", "日期"}
 _SENSITIVE_RE = re.compile(
     r"(token|key|password|secret|bearer|authorization|/root/|/home/|sk-)[\w=.-]*",
@@ -40,6 +42,11 @@ _SENSITIVE_RE = re.compile(
 
 # Limits
 GLOBAL_TIMEOUT_SEC = 300
+FETCH_HIST_PROVIDER_TIMEOUT_SEC = {
+    "tencent": 8.0,
+    "sina": 12.0,
+    "eastmoney": 12.0,
+}
 MAX_CODES_PER_REQUEST = 100
 MIN_COVERAGE = 0.5
 SPOT_CACHE_MAX_AGE_SEC = 300
@@ -148,6 +155,37 @@ def _call_with_retry(fn: Callable[[], Any], retries: int = 3) -> Any:
     raise last if last else RuntimeError("unknown data error")
 
 
+def _call_with_timeout(label: str, timeout_seconds: float, fn: Callable[[], Any]) -> Any:
+    """Bound blocking provider calls while preserving any existing alarm."""
+    timeout_seconds = float(timeout_seconds or 0)
+    if timeout_seconds <= 0 or not hasattr(signal, "SIGALRM"):
+        return fn()
+
+    try:
+        previous_handler = signal.getsignal(signal.SIGALRM)
+        previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    except (AttributeError, ValueError):
+        return fn()
+
+    started = time.monotonic()
+
+    def _raise_timeout(_signum, _frame):
+        raise TimeoutError(f"{label} timed out after {timeout_seconds:.1f}s")
+
+    try:
+        signal.signal(signal.SIGALRM, _raise_timeout)
+        signal.setitimer(signal.ITIMER_REAL, timeout_seconds)
+        return fn()
+    finally:
+        elapsed = time.monotonic() - started
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        previous_delay, previous_interval = previous_timer
+        if previous_delay > 0:
+            remaining = max(0.001, previous_delay - elapsed)
+            signal.setitimer(signal.ITIMER_REAL, remaining, previous_interval)
+
+
 # ── Circuit Breaker ────────────────────────────────────────────────────────
 class CircuitBreaker:
     def __init__(self, failure_threshold: int = 3, recovery_seconds: int = 60):
@@ -212,8 +250,42 @@ class DataProviderManager:
             retries=3,
         )
 
+    def _fetch_hist_tencent(self, symbol: str, start: str, end: str) -> pd.DataFrame:
+        prefix = "sh" if symbol.startswith("6") else "sz"
+        if symbol.startswith(("4", "8", "9")):
+            prefix = "bj"
+
+        ts_start = pd.Timestamp(start)
+        ts_end = pd.Timestamp(end)
+        kline_count = max(80, min(260, int((ts_end - ts_start).days) + 30))
+        qt_symbol = f"{prefix}{symbol}"
+        params = {"param": f"{qt_symbol},day,,,{kline_count},qfq"}
+        response = httpx.get(
+            TENCENT_KLINE_URL,
+            params=params,
+            timeout=httpx.Timeout(connect=3.0, read=8.0, write=3.0, pool=3.0),
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        node = data.get(qt_symbol) if isinstance(data, dict) else {}
+        rows = node.get("qfqday") if isinstance(node, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("empty Tencent qfqday")
+
+        normalized_rows = [row[:6] for row in rows if isinstance(row, list) and len(row) >= 6]
+        df = pd.DataFrame(normalized_rows, columns=["date", "open", "close", "high", "low", "volume"])
+        if df.empty:
+            raise ValueError("empty Tencent qfq dataframe")
+        df["date"] = pd.to_datetime(df["date"])
+        for col in ("open", "close", "high", "low", "volume"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df = df.loc[(df["date"] >= ts_start) & (df["date"] <= ts_end)].reset_index(drop=True)
+        return df
+
     def fetch_hist(self, symbol: str, start: str, end: str) -> ProviderResult:
-        """Fetch K-line history. Primary: Sina (truncated). Fallback: EM akshare hist.
+        """Fetch K-line history. Primary: Tencent qfq daily. Fallback: Sina/EM.
 
         Returns ProviderResult with data=pd.DataFrame.
         """
@@ -244,15 +316,30 @@ class DataProviderManager:
             error_code=DataErrorCode.ALL_BREAKERS_OPEN,
             error_message="all providers circuit-broken",
         )
-        chain = [self.primary, self.fallback]
+        preferred_providers = ("tencent",) if symbol.startswith(("4", "8", "9")) else ("tencent", self.primary, self.fallback)
+        chain: List[str] = []
+        for provider_name in preferred_providers:
+            if provider_name and provider_name not in chain:
+                chain.append(provider_name)
         for provider in chain:
             br = self._breaker("fetch_hist", provider)
             if not br.allow():
                 continue
             t0 = time.monotonic()
             try:
-                if provider == "sina":
-                    df = self._fetch_hist_sina(symbol)
+                timeout_sec = FETCH_HIST_PROVIDER_TIMEOUT_SEC.get(provider, 12.0)
+                if provider == "tencent":
+                    df = _call_with_timeout(
+                        f"fetch_hist.tencent.{symbol}",
+                        timeout_sec,
+                        lambda: self._fetch_hist_tencent(symbol, start, end),
+                    )
+                elif provider == "sina":
+                    df = _call_with_timeout(
+                        f"fetch_hist.sina.{symbol}",
+                        timeout_sec,
+                        lambda: self._fetch_hist_sina(symbol),
+                    )
                     # Truncate Sina full history to [start, end]
                     if df is not None and not df.empty:
                         date_col = _find_date_col(df)
@@ -262,8 +349,14 @@ class DataProviderManager:
                         df = df.loc[
                             (df[date_col] >= ts_start) & (df[date_col] <= ts_end)
                         ].reset_index(drop=True)
+                elif provider == "eastmoney":
+                    df = _call_with_timeout(
+                        f"fetch_hist.eastmoney.{symbol}",
+                        timeout_sec,
+                        lambda: self._fetch_hist_eastmoney(symbol, start, end),
+                    )
                 else:
-                    df = self._fetch_hist_eastmoney(symbol, start, end)
+                    raise ValueError(f"unsupported fetch_hist provider: {provider}")
 
                 if df is None or df.empty:
                     raise ValueError("empty dataframe after filtering")
@@ -292,7 +385,8 @@ class DataProviderManager:
                     error_code=code, error_message=_sanitize_error(e),
                 )
                 elapsed = (time.monotonic() - t0) * 1000
-                logger.warning(
+                log_fn = logger.warning if provider == chain[-1] else logger.info
+                log_fn(
                     "DP|fetch_hist|provider=%s|symbol=%s|error=%s|elapsed=%.0fms",
                     provider, symbol, code, elapsed,
                 )
