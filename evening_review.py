@@ -64,6 +64,8 @@ AK_SOURCE_TIMEOUT_OVERRIDES: dict[str, float] = {
 }
 MIN_SPOT_TOTAL = 1000
 MIN_CONCEPT_COUNT = 10
+CONCEPT_FINAL_LIMIT = 15
+CONCEPT_CANDIDATE_POOL_SIZE = CONCEPT_FINAL_LIMIT
 MX_CONCEPT_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
 MX_CONCEPT_QUERY = "今日涨幅前30概念板块及其领涨股"
 MX_CONCEPT_STOCK_TOP_N = 5
@@ -1538,7 +1540,49 @@ def collect_concept_constituents(
     return ranked[:5]
 
 
-def parse_concepts_from_em(df: Any, spot_lookup: dict[str, Any], logger: logging.Logger) -> list[dict[str, Any]]:
+def rank_concepts_for_review(
+    concepts_raw: list[dict[str, Any]],
+    theme_registry_snapshot: dict[str, Any] | None,
+    market_date: str = "",
+    logger: logging.Logger | None = None,
+    limit: int = CONCEPT_FINAL_LIMIT,
+) -> list[dict[str, Any]]:
+    try:
+        from core import theme_registry as _theme_registry
+
+        ranked = _theme_registry.rank_concepts_by_theme_heat(
+            concepts_raw,
+            theme_registry_snapshot or {},
+            today_str=market_date or "",
+            limit=limit,
+            candidate_pool_size=CONCEPT_CANDIDATE_POOL_SIZE,
+        )
+        if logger and ranked:
+            promoted = [
+                f"{item.get('name')}#{item.get('source_rank')}->{idx}"
+                for idx, item in enumerate(ranked, start=1)
+                if int(item.get("source_rank") or idx) != idx
+            ][:5]
+            logger.info(
+                "concept theme_heat ranking applied: candidates=%s selected=%s promoted=%s",
+                min(len(concepts_raw), CONCEPT_CANDIDATE_POOL_SIZE),
+                len(ranked),
+                ",".join(promoted) if promoted else "none",
+            )
+        return ranked
+    except Exception as exc:
+        if logger:
+            logger.warning("concept theme_heat ranking failed; using raw change order: %s", exc)
+        return [{**item, "source_rank": idx} for idx, item in enumerate(concepts_raw[:limit], start=1)]
+
+
+def parse_concepts_from_em(
+    df: Any,
+    spot_lookup: dict[str, Any],
+    logger: logging.Logger,
+    theme_registry_snapshot: dict[str, Any] | None = None,
+    market_date: str = "",
+) -> list[dict[str, Any]]:
     if df is None or df.empty:
         raise RuntimeError("concept_em returned empty dataframe")
 
@@ -1569,8 +1613,10 @@ def parse_concepts_from_em(df: Any, spot_lookup: dict[str, Any], logger: logging
         reverse=True,
     )
 
+    ranked_concepts = rank_concepts_for_review(concepts_raw, theme_registry_snapshot, market_date, logger)
+
     concepts: list[dict[str, Any]] = []
-    for concept in concepts_raw[:15]:
+    for concept in ranked_concepts:
         top_gainers = collect_concept_constituents(concept["name"], spot_lookup, logger)
         if not top_gainers and concept.get("leader_name"):
             top_gainers = [
@@ -1595,6 +1641,8 @@ def parse_concepts_from_em(df: Any, spot_lookup: dict[str, Any], logger: logging
                 "change_pct": concept["change_pct"],
                 "top_gainers": top_gainers,
                 "source": "concept_em",
+                "source_rank": concept.get("source_rank"),
+                "theme_heat": concept.get("theme_heat"),
             }
         )
 
@@ -1610,13 +1658,22 @@ def parse_concepts_from_mx(
     logger: logging.Logger | None = None,
     em_api_key: str = "",
     mx_concept_stock_total_budget_seconds: float = MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS,
+    theme_registry_snapshot: dict[str, Any] | None = None,
+    market_date: str = "",
 ) -> list[dict[str, Any]]:
     if not isinstance(rows, list) or not rows:
         raise RuntimeError("mx_concept_boards returned empty payload")
 
     concepts: list[dict[str, Any]] = []
+    ranked_rows = rank_concepts_for_review(
+        [row for row in rows if isinstance(row, dict)],
+        theme_registry_snapshot,
+        market_date,
+        logger,
+    )
+
     mx_fetch_started = time.monotonic()
-    for row in rows[:15]:
+    for row in ranked_rows:
         if not isinstance(row, dict):
             continue
         name = str(row.get("name") or "").strip()
@@ -1673,6 +1730,8 @@ def parse_concepts_from_mx(
                 "change_pct": change_pct,
                 "top_gainers": top_gainers,
                 "source": "mx_concept_boards",
+                "source_rank": row.get("source_rank"),
+                "theme_heat": row.get("theme_heat"),
             }
         )
 
@@ -1699,7 +1758,12 @@ def parse_concepts_from_mx(
     return concepts
 
 
-def parse_concepts_from_ths(df: Any) -> list[dict[str, Any]]:
+def parse_concepts_from_ths(
+    df: Any,
+    theme_registry_snapshot: dict[str, Any] | None = None,
+    market_date: str = "",
+    logger: logging.Logger | None = None,
+) -> list[dict[str, Any]]:
     if df is None or df.empty:
         raise RuntimeError("stock_board_concept_name_ths returned empty dataframe")
 
@@ -1747,7 +1811,8 @@ def parse_concepts_from_ths(df: Any) -> list[dict[str, Any]]:
         key=lambda item: item["change_pct"] if item["change_pct"] is not None else -float("inf"),
         reverse=True,
     )
-    concepts = [{**item, "source": "stock_board_concept_name_ths"} for item in concepts_raw[:15]]
+    ranked_concepts = rank_concepts_for_review(concepts_raw, theme_registry_snapshot, market_date, logger)
+    concepts = [{**item, "source": "stock_board_concept_name_ths"} for item in ranked_concepts]
 
     valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
     if valid_change_count < MIN_CONCEPT_COUNT:
@@ -1755,7 +1820,12 @@ def parse_concepts_from_ths(df: Any) -> list[dict[str, Any]]:
     return concepts
 
 
-def parse_concepts_from_industry_summary(df: Any) -> list[dict[str, Any]]:
+def parse_concepts_from_industry_summary(
+    df: Any,
+    theme_registry_snapshot: dict[str, Any] | None = None,
+    market_date: str = "",
+    logger: logging.Logger | None = None,
+) -> list[dict[str, Any]]:
     if df is None or df.empty:
         raise RuntimeError("industry_summary_ths returned empty dataframe")
 
@@ -1803,7 +1873,8 @@ def parse_concepts_from_industry_summary(df: Any) -> list[dict[str, Any]]:
         key=lambda item: item["change_pct"] if item["change_pct"] is not None else -float("inf"),
         reverse=True,
     )
-    concepts = [{**item, "source": "industry_summary_ths"} for item in concepts_raw[:15]]
+    ranked_concepts = rank_concepts_for_review(concepts_raw, theme_registry_snapshot, market_date, logger)
+    concepts = [{**item, "source": "industry_summary_ths"} for item in ranked_concepts]
 
     valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
     if valid_change_count < MIN_CONCEPT_COUNT:
@@ -1818,13 +1889,21 @@ def collect_concepts(
     em_api_key: str = "",
     mx_concept_stock_total_budget_seconds: float = MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS,
     ths_source_timeout_seconds: int = DEFAULT_EVENING_MAX_RUNTIME_SEC,
+    market_date: str = "",
 ) -> list[dict[str, Any]]:
     cached_concepts = cached if isinstance(cached, list) else []
+    theme_registry_snapshot: dict[str, Any] | None = None
+    try:
+        from core import theme_registry as _theme_registry
+
+        theme_registry_snapshot = _theme_registry.load(logger=logger)
+    except Exception as exc:
+        logger.warning("theme_registry load for concept ranking failed (non-fatal): %s", exc)
 
     def _fallback() -> list[dict[str, Any]]:
         if cached_concepts:
             logger.warning("Using cached concept_data fallback")
-            return cached_concepts
+            return rank_concepts_for_review(cached_concepts, theme_registry_snapshot, market_date, logger)
         return []
 
     def _run() -> list[dict[str, Any]]:
@@ -1844,12 +1923,20 @@ def collect_concepts(
                     logger=logger,
                     em_api_key=em_api_key,
                     mx_concept_stock_total_budget_seconds=mx_concept_stock_total_budget_seconds,
+                    theme_registry_snapshot=theme_registry_snapshot,
+                    market_date=market_date,
                 ),
             ),
             (
                 "concept_em",
                 lambda: retry_fetch("concept_data", "concept_em", logger, ak.stock_board_concept_name_em),
-                lambda df: parse_concepts_from_em(df, spot_lookup, logger),
+                lambda df: parse_concepts_from_em(
+                    df,
+                    spot_lookup,
+                    logger,
+                    theme_registry_snapshot=theme_registry_snapshot,
+                    market_date=market_date,
+                ),
             ),
             (
                 "stock_board_concept_name_ths",
@@ -1864,7 +1951,12 @@ def collect_concepts(
                     ),
                     retries=1,
                 ),
-                parse_concepts_from_ths,
+                lambda df: parse_concepts_from_ths(
+                    df,
+                    theme_registry_snapshot=theme_registry_snapshot,
+                    market_date=market_date,
+                    logger=logger,
+                ),
             ),
             (
                 "industry_summary_ths",
@@ -1874,7 +1966,12 @@ def collect_concepts(
                     logger,
                     ak.stock_board_industry_summary_ths,
                 ),
-                parse_concepts_from_industry_summary,
+                lambda df: parse_concepts_from_industry_summary(
+                    df,
+                    theme_registry_snapshot=theme_registry_snapshot,
+                    market_date=market_date,
+                    logger=logger,
+                ),
             ),
         ]
 
@@ -2148,6 +2245,16 @@ def build_user_prompt(
     else:
         for idx, concept in enumerate(concepts, start=1):
             concept_pct = format_float(concept.get("change_pct"))
+            heat = concept.get("theme_heat") if isinstance(concept.get("theme_heat"), dict) else {}
+            heat_text = ""
+            if heat:
+                bonus = to_float(heat.get("continuity_bonus"))
+                adjusted = to_float(heat.get("adjusted_change_pct"))
+                source_rank = concept.get("source_rank")
+                bonus_text = f"+{bonus * 100:.1f}%" if bonus is not None else "--"
+                adjusted_text = f"{adjusted:.2f}%" if adjusted is not None else "--"
+                source_rank_text = f"，涨幅原始排名={source_rank}" if source_rank else ""
+                heat_text = f"持续热度加权={bonus_text}，加权强度={adjusted_text}{source_rank_text}，"
             top_gainers = concept.get("top_gainers", []) or []
             stock_parts: list[str] = []
             for item in top_gainers:
@@ -2160,6 +2267,7 @@ def build_user_prompt(
             lines.append(
                 f"{idx}. {concept.get('name', '未知板块')}："
                 f"板块涨跌幅={concept_pct}%，"
+                f"{heat_text}"
                 f"板块内强势股={stocks or '数据源未提供'}"
             )
 
@@ -3427,6 +3535,7 @@ def main() -> int:
             em_api_key=em_api_key,
             mx_concept_stock_total_budget_seconds=float(evening_max_runtime_sec),
             ths_source_timeout_seconds=evening_max_runtime_sec,
+            market_date=market_date,
         )
 
         # Fetch demon stocks via dual-branch MX query

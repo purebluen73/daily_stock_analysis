@@ -213,6 +213,7 @@ def _load_same_day_market_data_with_evening_sources(
             logger=logger,
             cached=None,
             em_api_key=em_api_key,
+            market_date=next_date_str,
         )
         spot_data = {k: v for k, v in (spot_full or {}).items() if k != "spot_lookup"}
         market_data = {
