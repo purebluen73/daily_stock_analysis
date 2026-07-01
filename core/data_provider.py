@@ -17,7 +17,10 @@ import os
 import random
 import re
 import signal
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+from concurrent.futures import TimeoutError as _FutureTimeoutError
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -160,6 +163,16 @@ def _call_with_timeout(label: str, timeout_seconds: float, fn: Callable[[], Any]
     timeout_seconds = float(timeout_seconds or 0)
     if timeout_seconds <= 0 or not hasattr(signal, "SIGALRM"):
         return fn()
+    if threading.current_thread() is not threading.main_thread():
+        executor = _ThreadPoolExecutor(max_workers=1, thread_name_prefix="provider-timeout")
+        future = executor.submit(fn)
+        try:
+            return future.result(timeout=timeout_seconds)
+        except _FutureTimeoutError as exc:
+            future.cancel()
+            raise TimeoutError(f"{label} timed out after {timeout_seconds:.1f}s") from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     try:
         previous_handler = signal.getsignal(signal.SIGALRM)

@@ -734,7 +734,10 @@ def run(
 
     observe_ms("fusion.run.ms", (time.time() - run_t0) * 1000)
     mark_success("fusion.run")
-    push_telegram(report_name, report_day)
+    if quality_passed:
+        push_telegram(report_name, report_day)
+    else:
+        print("⚠️ 报告质量审核未通过，跳过 TG 推送，等待统一 runner 重试")
     return report_name
 
 

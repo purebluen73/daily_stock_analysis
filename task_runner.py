@@ -311,6 +311,32 @@ def check_evening_stock_report(extra_args: list[str]) -> tuple[bool, str]:
         return False, f"missing {report_path}"
     if report_path.stat().st_size < 500:
         return False, f"{report_path} too small ({report_path.stat().st_size} bytes)"
+
+    text = report_path.read_text(encoding="utf-8", errors="replace")
+    failure_cards = max(text.count("质量审核失败"), text.count("\n## ❌"))
+    if failure_cards:
+        return False, f"{report_path} contains failed stock cards ({failure_cards}/{len(codes)})"
+
+    stock_sections = text.count("\n## ")
+    if stock_sections < len(codes):
+        return False, f"{report_path} has {stock_sections} stock sections, expected at least {len(codes)}"
+
+    strategy_context = BASE_DIR / "data" / "report_strategy_context.json"
+    if strategy_context.exists():
+        context = _load_json(strategy_context)
+        latest_entry = ((context.get("latest") or {}).get("evening_stock") or {})
+        if not isinstance(latest_entry, dict):
+            return False, f"{strategy_context} latest evening_stock is missing"
+        latest_date = str(latest_entry.get("trade_date") or "").strip()
+        if latest_date != trade_date:
+            return False, f"{strategy_context} latest evening_stock trade_date={latest_date!r}, expected={trade_date!r}"
+        status = str(latest_entry.get("status") or "").strip()
+        if status != "valid":
+            return False, f"{strategy_context} latest evening_stock status={status!r}"
+        valid_count = len(latest_entry.get("stocks") or [])
+        if valid_count < len(codes):
+            return False, f"{strategy_context} valid_stock_count={valid_count}, expected={len(codes)}"
+
     return True, f"verified evening_stock_analysis artifacts for {trade_date}, codes={len(codes)}"
 
 
