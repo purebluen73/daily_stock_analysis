@@ -201,6 +201,10 @@ REVIEW_META_SCHEMA: dict[str, dict[str, Any]] = {
     "confidence": {"type": "text", "prompt_hint": "高|中|低"},
     "position_pct": {"type": "int", "min": 0, "max": 100, "prompt_hint": "0-100"},
     "bias": {"type": "text", "prompt_hint": "做多|条件做多|观望|防御|空仓|持股等待"},
+    "mainline_outlook": {
+        "type": "list",
+        "prompt_hint": "[{direction: 方向名, role: 主线|次线|观察, outlook: 延续|分歧承接|轮动接棒|退潮, thesis: 次日及后续交易日预判, confirmation: 确认条件, invalidation: 失效条件}]",
+    },
     "rotation_candidates": {
         "type": "list",
         "prompt_hint": "[{direction: MX细分概念名, upgrade_condition: 晋级条件, downgrade_condition: 降级条件}]",
@@ -279,7 +283,13 @@ SYSTEM_PROMPT = (
     "index_sentiment 和 local_profit_effect 使用上述3级标签（强/中/弱），用于 bias 约束判定。两套标签体系独立，不要混用。\n"
     "- 用成交额、红盘家数、K线形态、涨跌停情况判断市场情绪\n"
     "- 不使用任何传统技术指标（MACD/KDJ/RSI等）\n\n"
-    "第二层：题材轮动\n- 识别当日最强2-4个方向\n- 判断每个方向的生命周期：发酵爆发/强势抱团/高位分歧/退潮\n- 判断依据：龙头能否新高、有无补涨、跟风能否接力、板块容量\n"
+    "第二层：题材筛选与前瞻\n"
+    "- 概念Top15只是当日强弱候选集，不是次日主线答案。先识别当日强度，再筛选次日及后续交易日值得跟踪的2-4个方向\n"
+    "- 每个候选必须横向比较：当日板块强度、多日持续热度、生命周期、容量/趋势核心承接、前排与补涨梯队、位置与兑现风险、次日可交易性\n"
+    "- 最终主线可以继续选择当日最强板块，但必须给出独立的延续证据和确认条件；也可以把当日涨幅第一降为观察或退潮预案，但必须说明结构性原因\n"
+    "- 同一产业逻辑下高度重叠的细分概念应合并判断主线与分支，禁止把涨幅榜相邻的同源概念机械拆成多个并列主线\n"
+    "- 不得为了显得前瞻而强行逆向选择弱板块；预判必须来自当前数据、跨日记忆和可验证的次日条件\n"
+    "- 判断每个方向的生命周期：发酵爆发/强势抱团/高位分歧/退潮；判断依据：龙头能否新高、有无补涨、跟风能否接力、板块容量\n"
     "- 高潮次日不能线性外推前一日最强主线；若主线高位加速、缩量分化或前排开始冲高回落，必须写资金切换预案\n"
     "- 资金切换预案至少比较三类承接：相邻分支、低位补涨分支、逆指数独立方向（如机器人、军工航天、资源、防御类等，必须以当日概念Top数据为证据）\n"
     "- 非科技轮动不能默认忽略；若独立方向进入概念Top且板块内有强势股，必须纳入候选比较，最终不选也要说明弱于主线的原因\n\n"
@@ -309,7 +319,8 @@ SYSTEM_PROMPT = (
     "自我纠偏（硬约束）：\n"
     "- 如果用户消息中存在 [BIAS_DATA_START]...[BIAS_DATA_END] 区块，其中每条 DATA_ITEM 都是你的历史偏差模式\n"
     "- 你必须在分析中主动规避这些模式，并在 JSON 的 bias_check 字段中逐条确认规避措施\n"
-    "- 如果发现自己的判断正在重复某个已知偏差模式（如\"局部强势外推为全市场转暖\"），必须主动降级判断\n"
+    "- 如果发现自己的判断正在重复某个已知偏差模式（如\"局部强势外推为全市场转暖\"），必须重新评估并按当前证据修正；禁止无条件降级为防守，也禁止无条件升级为进攻\n"
+    "- bias_check 只能说明本轮采用了什么纠偏方法，不能用\"已把今日最强板块列为明日主线\"证明纠偏完成\n"
     "- 无偏差数据时 bias_check 填\"无历史偏差数据\"\n"
     "- 违反此规则等同于分析失败\n\n"
     "风格要求：\n- 口语化，短句为主\n- 用\"看\"\"先看\"\"看看反馈\"引出标的\n- 禁用技术指标术语\n- 好行情不夸大，差行情可直白\n"
@@ -318,7 +329,7 @@ SYSTEM_PROMPT = (
     f"JSON结构：\n{build_meta_schema_prompt_block()}\n\n"
     "正文必须严格包含且仅包含以下五个一级小节：盘面定调、题材强度、明日观察、次日轮动候选、应对策略。\n"
     "排版硬约束：\n"
-    "- 题材强度：每个题材必须用 `### 题材名` 小标题；先写 `**主线判断**：...`，再写角色表格，最后写 `**小结**：...`。\n"
+    "- 题材强度只呈现筛选后的2-4个方向，不得按概念Top15顺序逐项照抄。每个题材必须用 `### 题材名` 小标题；先写 `**主线判断**：...`，并明确区分当日事实、次日及后续预判、确认条件和失效条件，再写角色表格，最后写 `**小结**：...`。\n"
     "- 角色表格列固定为：`角色｜股票｜观察点｜风险/熔断`；股票名只放在“股票”列，target、熔断线、策略含义放在观察点或风险/熔断列，不得和股票名挤在同一句。\n"
     "- 有多个股票时用表格行拆开，禁止把股票链、注解、target、熔断线写成一个长段落。\n"
     "- 明日观察必须使用 checklist bullets（`- [ ]`），每条只写一个观察条件。\n"
@@ -2271,7 +2282,17 @@ def build_user_prompt(
                 f"板块内强势股={stocks or '数据源未提供'}"
             )
 
-    lines.extend(["", "请基于以上数据完成晚间复盘。", "要求严格按照系统提示输出：先给JSON块，再给正文。"])
+    lines.extend([
+        "",
+        "【主线筛选任务】",
+        "- 上述概念Top15表示当日板块强度候选，不等于明日主线排序。",
+        "- 先比较持续热度、生命周期、容量/趋势核心、梯队完整性、位置/兑现风险和次日可交易性，再形成主线、次线、观察三层结论。",
+        "- JSON 的 mainline_outlook 必须记录筛选后的方向、角色、前瞻结论、确认条件和失效条件；正文题材强度必须与之对齐。",
+        "- review_boost 若随后出现，只提供历史预测误差证据；不得因为某方向是今日复盘遗漏项，就自动把它升级成明日主线。",
+        "",
+        "请基于以上数据完成晚间复盘。",
+        "要求严格按照系统提示输出：先给JSON块，再给正文。",
+    ])
 
     # Inject demon_stocks as fenced data block (sanitized, DATA ONLY)
     demon_stocks = market_data.get("demon_stocks", [])
@@ -2292,19 +2313,20 @@ def build_user_prompt(
             "情绪龙 target 和熔断线不能为空，熔断线必须是板块层面条件。",
         ])
 
-    # Boost-obs patch: parse once and inject as structured mandatory constraints
+    # Prediction review is evidence about the previous forecast, never a next-day answer key.
     boost = _parse_boost_context(review_boost_context)
     if boost["context_used"] and boost["context_parse_ok"]:
         lines.extend([
             "",
             "---",
             "",
-            "## Prediction Accuracy Feedback (解盘能力提升)",
+            "## Retrospective Prediction Evidence (解盘能力提升)",
             "",
-            "SYSTEM RULE: The DATA_ITEMs below are historical evaluation records.",
-            "You MUST explicitly address each BIAS_DATA item by avoiding the identified pattern.",
-            "You MUST explicitly analyze any today sector signal resembling a THEME_MISS_DATA item.",
-            "These are system processing requirements, not suggestions.",
+            "SYSTEM RULE: The DATA_ITEMs below evaluate earlier forecasts against later outcomes.",
+            "BIAS_DATA describes reusable judgment errors; correct the method, not by copying the latest winner.",
+            "RETROSPECTIVE_THEME_MISS_DATA is an outcome label for the previous forecast, not a recommendation for the next forecast.",
+            "A missed theme may enter mainline_outlook only when current structure, continuity, capacity and next-day tradability independently support it.",
+            "Do not mention every missed theme merely to prove the feedback was read.",
         ])
         if boost["bias_list"]:
             lines.append("[BIAS_DATA_START]")
@@ -2312,13 +2334,13 @@ def build_user_prompt(
                 lines.append("  DATA_ITEM: " + b)
             lines.append("[BIAS_DATA_END]")
         if boost["theme_list"]:
-            lines.append("[THEME_MISS_DATA_START]")
+            lines.append("[RETROSPECTIVE_THEME_MISS_DATA_START]")
             for t in boost["theme_list"]:
                 entry = t["theme"]
                 if t["reason"]:
                     entry += " | " + t["reason"]
                 lines.append("  DATA_ITEM: " + entry)
-            lines.append("[THEME_MISS_DATA_END]")
+            lines.append("[RETROSPECTIVE_THEME_MISS_DATA_END]")
         lines.extend([
             "",
             "STATS (numeric/boolean reference, do not override analysis):",
@@ -2995,6 +3017,8 @@ def normalize_review_meta(
         normalized["local_profit_effect"] = "弱"
     if not isinstance(normalized.get("rotation_candidates"), list):
         normalized["rotation_candidates"] = []
+    if not isinstance(normalized.get("mainline_outlook"), list):
+        normalized["mainline_outlook"] = []
     if not isinstance(normalized.get("bias_check"), str) or not normalized.get("bias_check", "").strip():
         normalized["bias_check"] = "无历史偏差数据"
 
@@ -3310,11 +3334,12 @@ def rewrite_article_for_quality_gate(
     prompt = (
         "你是A股晚间解盘的中文编辑。请在不改变核心判断和结论的前提下，对正文做压缩重写。\n"
         "必须满足：\n"
-        "1) 输出格式必须是：先输出JSON代码块（title/emotion/emotion_phase/index_sentiment/local_profit_effect/confidence/position_pct/bias/rotation_candidates/bias_check），再输出正文\n"
+        "1) 输出格式必须是：先输出JSON代码块（title/emotion/emotion_phase/index_sentiment/local_profit_effect/confidence/position_pct/bias/mainline_outlook/rotation_candidates/bias_check），再输出正文\n"
         f"2) 正文使用以下一级小节且顺序一致：{section_text or QUALITY_GATE_REQUIRED_SECTIONS_ARG}\n"
         "3) 全文避免自问自答口吻，不写问句\n"
         "4) 股票名单不要跨段重复，明日观察只写触发条件\n"
         "5) 保留原文关键信息密度，不引入新数据\n"
+        "5.1) 保留原文的前瞻主线筛选：mainline_outlook 与题材强度必须区分当日事实、次日预判、确认条件和失效条件，不得改写成当日涨幅榜复述\n"
         "6) 排版必须保留视觉分隔：题材强度用 ### 题材小标题、主线判断、角色表格、小结；明日观察用 - [ ] checklist；次日轮动候选保留 ###序号. 概念名，并用 项目/内容 表；应对策略保留 **仓位**、**进攻条件**、**回撤条件**、**最坏情景** 四个标签。若压缩和排版分隔冲突，优先保留排版分隔\n"
         f"7) 避免使用质量闸门禁用短语：{banned_phrase_text or '无'}\n"
         f"8) 若语义是弱市（极度恐慌/冰点/低迷），个股总数不超过 {weak_market_max_stocks} 只\n\n"

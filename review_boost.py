@@ -499,6 +499,11 @@ Your evaluation MUST cover these dimensions:
 4. **Missed Opportunities**: What were the strongest themes/stocks on T+1 that were NOT mentioned in the prediction? Why might they have been missed?
 5. **Judgment Bias Patterns**: Summarize the top 1-3 recurring bias patterns across all evaluated days.
 
+The review is retrospective, not a recommendation engine:
+- `theme_misses` and `stock_misses` label what the earlier forecast missed on T+1. They MUST NOT be framed as automatic recommendations for T+2.
+- `bias_patterns` must describe reusable judgment-process errors (for example linear extrapolation, failure to distinguish continuation from exhaustion, or missing capacity confirmation), not instruct the next report to copy the latest strongest theme.
+- A theme being strongest on T+1 is evidence to investigate, not proof that it remains the mainline on the following trading day.
+
 Limit-up normalization is mandatory:
 - A 10% main-board limit-up is full same-day limit strength. A 20cm-capable stock rising 10-15% but not near its own limit is not automatically stronger than a 10% limit-up / multi-board / trend-core stock.
 - When judging stock misses or bias patterns, compare strength by normalized limit progress (`actual change / stock-specific limit-up pct`), limit-up/board status, theme role, volume/capacity, trend position, and next-day tradability, not by absolute percent change alone.
@@ -600,6 +605,8 @@ Article excerpt:
 
     return (
         f"Evaluate the following {len(pairs)} prediction-vs-actual pairs.\n"
+        "Retrospective boundary: T+1 strongest themes are outcome labels for evaluating the T forecast, not direct T+2 recommendations. "
+        "Write reusable process lessons and preserve the next evening review's independent continuation/rotation judgment.\n"
         "Hard rule: do not rank stock strength by absolute涨跌幅 alone. Normalize by each stock's limit-up regime; "
         "10cm大涨/涨停/连板/趋势核心 must be treated as at least comparable to 20cm stocks that rose >10% but were farther from their own limit. "
         "This is a continuous comparison signal, not a fixed 10cm-first or 20cm-first rule.\n"
