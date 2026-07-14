@@ -6,7 +6,6 @@ import json
 import os
 import tempfile
 from datetime import datetime
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -166,26 +165,32 @@ def _candidate_lookup(report: dict[str, Any]) -> tuple[dict[tuple[str, str], dic
     return by_role_name, by_name
 
 
-@lru_cache(maxsize=1)
-def _spot_name_lookup() -> dict[str, dict[str, Any]]:
-    """Resolve final article stock names through the shared market data provider."""
-    try:
-        from core.data_provider import get_provider
-
-        result = get_provider().get_spot_snapshot()
-        df = result.data if result.ok else None
-    except Exception:
-        return {}
-    if df is None or getattr(df, "empty", True):
-        return {}
-
+def _report_spot_name_lookup(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Resolve exact table-cell names from the report's own market snapshot."""
+    market_data = report.get("market_data") if isinstance(report.get("market_data"), dict) else {}
+    spot_data = market_data.get("spot_data") if isinstance(market_data.get("spot_data"), dict) else {}
+    spot_lookup = spot_data.get("spot_lookup") if isinstance(spot_data.get("spot_lookup"), dict) else {}
     out: dict[str, dict[str, Any]] = {}
-    for row in df.to_dict("records"):
-        name = _stock_name(row.get("name") or row.get("名称") or row.get("股票名称"))
-        code = normalize_code(row.get("code") or row.get("代码") or row.get("symbol"))
+    for raw_code, raw in spot_lookup.items():
+        row = raw if isinstance(raw, dict) else {}
+        name = _stock_name(row.get("name") or row.get("名称"))
+        code = normalize_code(row.get("code") or raw_code)
         if name and code:
             out.setdefault(name, {"code": code, "name": name})
     return out
+
+
+def _article_table_cells(article: str) -> set[str]:
+    cells: set[str] = set()
+    for line in article.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        for raw_cell in stripped.strip("|").split("|"):
+            cell = raw_cell.strip().strip("*`").strip()
+            if cell:
+                cells.add(cell)
+    return cells
 
 
 def _merge_selected_role_item(raw: Any, role: str, lookup: dict[tuple[str, str], dict[str, Any]], by_name: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
@@ -210,13 +215,20 @@ def _merge_selected_role_item(raw: Any, role: str, lookup: dict[tuple[str, str],
     return merged
 
 
-def _article_stock_items(report: dict[str, Any]) -> list[dict[str, Any]]:
+def _article_stock_items(
+    report: dict[str, Any],
+    candidate_by_name: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Extract every A-share stock name that appears in the visible article text."""
     article = str(report.get("article") or "")
     if not article.strip():
         return []
 
-    lookup = _spot_name_lookup()
+    lookup = dict(candidate_by_name)
+    table_cells = _article_table_cells(article)
+    for name, entry in _report_spot_name_lookup(report).items():
+        if name in table_cells:
+            lookup.setdefault(name, entry)
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     matches = []
@@ -249,7 +261,7 @@ def _final_stock_role_items(report: dict[str, Any]) -> tuple[list[dict[str, Any]
     meta = report.get("meta") if isinstance(report.get("meta"), dict) else {}
     lookup, by_name = _candidate_lookup(report)
     items: list[dict[str, Any]] = []
-    article_items = _article_stock_items(report)
+    article_items = _article_stock_items(report, by_name)
     if not article_items:
         return [], False
 
@@ -288,11 +300,6 @@ def build_evening_stock_source(
     unresolved_count = 0
     for item in selected_items:
         code = normalize_code(item.get("code"))
-        if not code and source_scope == "article_text_mentions":
-            resolved = _spot_name_lookup().get(_stock_name(item.get("name")))
-            if resolved:
-                code = normalize_code(resolved.get("code"))
-                item.setdefault("code", code)
         if not code:
             unresolved_count += 1
             continue

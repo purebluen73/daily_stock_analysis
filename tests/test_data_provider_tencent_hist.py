@@ -171,18 +171,39 @@ class DataProviderTencentHistTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.provider, "tencent")
 
-    def test_beijing_exchange_history_does_not_fall_back_to_sina_or_em(self) -> None:
+    def test_beijing_exchange_history_falls_back_to_sina_with_bj_prefix(self) -> None:
         manager = DataProviderManager(primary="sina", fallback="eastmoney")
+        sina_df = pd.DataFrame(
+            [
+                {"date": "2026-06-30", "close": 20.1, "high": 20.5},
+                {"date": "2026-07-01", "close": 20.7, "high": 21.0},
+            ]
+        )
 
         with (
             patch("core.data_provider.httpx.get", side_effect=RuntimeError("tencent unavailable")),
-            patch.object(manager, "_fetch_hist_sina", side_effect=AssertionError("sina should not be called")),
+            patch.object(manager, "_fetch_hist_sina", return_value=sina_df) as fetch_sina,
             patch.object(manager, "_fetch_hist_eastmoney", side_effect=AssertionError("em should not be called")),
         ):
             result = manager.fetch_hist("920367", "2026-06-01", "2026-07-01")
 
-        self.assertFalse(result.ok)
-        self.assertEqual(result.provider, "tencent")
+        self.assertTrue(result.ok)
+        self.assertEqual(result.provider, "sina")
+        fetch_sina.assert_called_once_with("920367")
+
+    def test_sina_uses_bj_prefix_for_beijing_exchange_codes(self) -> None:
+        manager = DataProviderManager(primary="sina", fallback="eastmoney")
+        expected = pd.DataFrame([{"date": "2026-07-14", "close": 20.73}])
+
+        with (
+            patch("core.data_provider.time.sleep"),
+            patch("core.data_provider.random.uniform", return_value=0.0),
+            patch("core.data_provider.ak.stock_zh_a_daily", return_value=expected) as fetch_daily,
+        ):
+            actual = manager._fetch_hist_sina("920821")
+
+        self.assertIs(actual, expected)
+        fetch_daily.assert_called_once_with(symbol="bj920821", adjust="qfq")
 
 
 if __name__ == "__main__":

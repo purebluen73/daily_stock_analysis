@@ -274,7 +274,10 @@ class DataProviderManager:
 
     # ── fetch_hist ─────────────────────────────────────────────────────
     def _fetch_hist_sina(self, symbol: str) -> pd.DataFrame:
-        pref = "sh" if symbol.startswith("6") else "sz"
+        if symbol.startswith(("4", "8", "9")):
+            pref = "bj"
+        else:
+            pref = "sh" if symbol.startswith("6") else "sz"
         return _call_with_retry(
             lambda: ak.stock_zh_a_daily(symbol=f"{pref}{symbol}", adjust="qfq"),
             retries=3,
@@ -354,7 +357,7 @@ class DataProviderManager:
             error_code=DataErrorCode.ALL_BREAKERS_OPEN,
             error_message="all providers circuit-broken",
         )
-        preferred_providers = ("tencent",) if symbol.startswith(("4", "8", "9")) else ("tencent", self.primary, self.fallback)
+        preferred_providers = ("tencent", self.primary, self.fallback)
         chain: List[str] = []
         for provider_name in preferred_providers:
             if provider_name and provider_name not in chain:

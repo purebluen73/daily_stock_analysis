@@ -85,7 +85,7 @@ def _is_missing_stock_name(symbol, name):
 
 def _get_stock_name_from_sina(symbol):
     code = str(symbol).strip()
-    prefix = "sh" if code.startswith("6") else ("bj" if code.startswith(("4", "8")) else "sz")
+    prefix = "sh" if code.startswith("6") else ("bj" if code.startswith(("4", "8", "9")) else "sz")
     resp = requests.get(
         f"https://hq.sinajs.cn/list={prefix}{code}",
         headers={

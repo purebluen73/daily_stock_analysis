@@ -3,7 +3,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core import evening_stock_source
 from core.evening_stock_source import build_evening_stock_source
 
 
@@ -92,6 +91,12 @@ class EveningStockSourceTests(unittest.TestCase):
             },
             "market_data": {
                 "concepts": [{"name": "3D摄像头"}],
+                "spot_data": {
+                    "spot_lookup": {
+                        "002273": {"name": "水晶光电"},
+                        "600999": {"name": "核心"},
+                    }
+                },
                 "mainline_candidate_book": {
                     "all_stock_roles": {
                         "capacity_core": [
@@ -113,32 +118,21 @@ class EveningStockSourceTests(unittest.TestCase):
             },
         }
 
-        original = evening_stock_source._spot_name_lookup
-        evening_stock_source._spot_name_lookup = lambda: {
-            "立讯精密": {"code": "002475", "name": "立讯精密"},
-            "晶方科技": {"code": "603005", "name": "晶方科技"},
-            "水晶光电": {"code": "002273", "name": "水晶光电"},
-            "聚辰股份": {"code": "688123", "name": "聚辰股份"},
-            "候选书扩散股": {"code": "000001", "name": "候选书扩散股"},
-            "候选书情绪股": {"code": "000002", "name": "候选书情绪股"},
-        }
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / "2026-06-24.json"
-                path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-                result = build_evening_stock_source(path)
-        finally:
-            evening_stock_source._spot_name_lookup = original
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-06-24.json"
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            result = build_evening_stock_source(path)
 
         self.assertEqual(result["codes"], ["002475", "603005", "002273", "688123"])
         self.assertNotIn("000001", result["codes"])
         self.assertNotIn("000002", result["codes"])
+        self.assertNotIn("600999", result["codes"])
         self.assertEqual(result["meta"]["candidate_scope"], "article_text_mentions")
         self.assertEqual(result["meta"]["candidate_count"], 4)
         self.assertEqual(result["stock_roles"]["002273"]["role_label"], "正文提及")
         self.assertEqual(result["stock_roles"]["002273"]["theme"], "晚间解盘正文")
 
-    def test_final_stock_role_name_can_resolve_from_shared_snapshot(self):
+    def test_table_stock_name_can_resolve_from_report_snapshot(self):
         payload = {
             "date": "2026-06-24",
             "generated_at": "2026-06-24 21:04:00",
@@ -156,22 +150,22 @@ class EveningStockSourceTests(unittest.TestCase):
             "market_data": {
                 "concepts": [{"name": "3D摄像头"}],
                 "mainline_candidate_book": {"all_stock_roles": {}},
+                "spot_data": {
+                    "spot_lookup": {
+                        "002273": {"name": "水晶光电"},
+                        "600999": {"name": "核心"},
+                    }
+                },
             },
         }
 
-        original = evening_stock_source._spot_name_lookup
-        evening_stock_source._spot_name_lookup = lambda: {
-            "水晶光电": {"code": "sz002273", "name": "水晶光电"}
-        }
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / "2026-06-24.json"
-                path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-                result = build_evening_stock_source(path)
-        finally:
-            evening_stock_source._spot_name_lookup = original
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-06-24.json"
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            result = build_evening_stock_source(path)
 
         self.assertEqual(result["codes"], ["002273"])
+        self.assertNotIn("600999", result["codes"])
         self.assertEqual(result["stock_roles"]["002273"]["role_label"], "正文提及")
         self.assertEqual(result["meta"]["candidate_scope"], "article_text_mentions")
         self.assertEqual(result["meta"]["unresolved_selected_count"], 0)

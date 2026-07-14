@@ -13,6 +13,13 @@ class TaskRunnerArtifactRetryTests(unittest.TestCase):
         self.assertEqual(cfg["max_attempts"], 2)
         self.assertEqual(cfg["post_run_check"], "evening_review_report")
 
+    def test_evening_stock_runner_reuses_materialized_source(self) -> None:
+        cfg = task_runner.TASK_REGISTRY["evening_stock_analysis"]
+
+        self.assertIn("--source-file", cfg["default_args"])
+        flag_index = cfg["default_args"].index("--source-file")
+        self.assertEqual(cfg["default_args"][flag_index + 1], "evening_review_stocks.json")
+
     def test_report_tasks_have_retry_and_post_checks(self) -> None:
         expected = {
             "review_boost": "review_boost_report",
@@ -55,7 +62,10 @@ class TaskRunnerArtifactRetryTests(unittest.TestCase):
                     json.dumps({"source_date": "2026-07-01", "codes": ["600000"]}, ensure_ascii=False),
                     encoding="utf-8",
                 )
-                (base_dir / "7月1日分析.md").write_text("# report\n" + "x" * 600, encoding="utf-8")
+                (base_dir / "7月1日分析.md").write_text(
+                    "# report\n## 浦发银行 (600000)\n" + "x" * 600,
+                    encoding="utf-8",
+                )
 
                 ok, message = task_runner.check_evening_stock_report(["--date", "2026-07-01"])
         finally:

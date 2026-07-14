@@ -49,7 +49,10 @@ TASK_REGISTRY: dict[str, dict] = {
         "requires_trading_day": True,
         "allow_force": False,
         "script": "main_fusion.py",
-        "default_args": ["--mode", "evening_review"],
+        "default_args": [
+            "--mode", "evening_review",
+            "--source-file", "evening_review_stocks.json",
+        ],
         "max_attempts": 2,
         "retry_delay_sec": 30,
         "post_run_check": "evening_stock_report",
