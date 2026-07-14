@@ -53,6 +53,7 @@ FETCH_HIST_PROVIDER_TIMEOUT_SEC = {
 MAX_CODES_PER_REQUEST = 100
 MIN_COVERAGE = 0.5
 SPOT_CACHE_MAX_AGE_SEC = 300
+SPOT_SINA_TOTAL_TIMEOUT_SEC = 165.0
 INDEX_DAILY_MAX_AGE_SEC = 259200  # 3 days
 
 # Major indices
@@ -148,13 +149,37 @@ def _to_float(val: Any) -> float:
 
 def _call_with_retry(fn: Callable[[], Any], retries: int = 3) -> Any:
     last = None
+    outer_deadline = 0.0
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "getitimer"):
+        try:
+            alarm_delay, _alarm_interval = signal.getitimer(signal.ITIMER_REAL)
+            if alarm_delay > 0:
+                outer_deadline = time.monotonic() + alarm_delay
+        except (AttributeError, ValueError):
+            pass
+
     for i in range(retries):
+        if outer_deadline and time.monotonic() >= outer_deadline:
+            raise TimeoutError("provider call exceeded caller deadline") from last
         try:
             time.sleep(random.uniform(0.3, 1.0))
             return fn()
+        except TimeoutError:
+            # A TimeoutError can be raised by the caller's total source budget
+            # (SIGALRM). Retrying here would swallow that one-shot deadline and
+            # leave the next blocking request unbounded.
+            raise
         except Exception as e:
             last = e
-            time.sleep((2 ** i) + random.uniform(0, 0.5))
+            # requests/urllib can wrap a SIGALRM TimeoutError as a generic
+            # connection exception. The absolute deadline remains authoritative.
+            if outer_deadline and time.monotonic() >= outer_deadline:
+                raise TimeoutError("provider call exceeded caller deadline") from e
+            sleep_seconds = (2 ** i) + random.uniform(0, 0.5)
+            if outer_deadline:
+                sleep_seconds = min(sleep_seconds, max(0.0, outer_deadline - time.monotonic()))
+            if sleep_seconds > 0:
+                time.sleep(sleep_seconds)
     raise last if last else RuntimeError("unknown data error")
 
 
@@ -496,7 +521,19 @@ class DataProviderManager:
         br = self._breaker("get_spot_snapshot", "sina")
         if br.allow():
             try:
-                df = _call_with_retry(lambda: ak.stock_zh_a_spot(), retries=2)
+                rows = self._fetch_sina_hqnode()
+                df = pd.DataFrame(
+                    {
+                        "代码": row.get("code"),
+                        "名称": row.get("name"),
+                        "最新价": row.get("latest_price"),
+                        "涨跌幅": row.get("change_pct"),
+                        "换手率": row.get("turnover_rate"),
+                        "流通市值": row.get("float_cap"),
+                        "成交额": row.get("turnover_amount"),
+                    }
+                    for row in rows
+                )
                 if df is not None and not df.empty:
                     br.on_success()
                     self._spot_cache = df
@@ -955,19 +992,25 @@ class DataProviderManager:
             )
 
     def _fetch_sina_hqnode(self) -> List[dict]:
-        """Fetch from Sina HQNode API. Pagination until empty page."""
+        """Fetch Sina HQNode pages with per-request and whole-snapshot bounds."""
         out: List[dict] = []
         seen: set = set()
         page = 1
+        deadline = time.monotonic() + SPOT_SINA_TOTAL_TIMEOUT_SEC
 
         with httpx.Client(
-            timeout=30.0,
+            timeout=httpx.Timeout(connect=3.0, read=8.0, write=3.0, pool=3.0),
             headers={
                 "User-Agent": "Mozilla/5.0",
                 "Referer": "https://finance.sina.com.cn/",
             },
         ) as client:
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Sina HQNode snapshot timed out after {SPOT_SINA_TOTAL_TIMEOUT_SEC:.0f}s"
+                    )
                 params = {
                     "page": str(page),
                     "num": "100",
@@ -977,7 +1020,13 @@ class DataProviderManager:
                     "symbol": "",
                     "_s_r_a": "init",
                 }
-                r = client.get(SINA_HQNODE_URL, params=params)
+                request_timeout = httpx.Timeout(
+                    connect=min(3.0, remaining),
+                    read=min(8.0, remaining),
+                    write=min(3.0, remaining),
+                    pool=min(3.0, remaining),
+                )
+                r = client.get(SINA_HQNODE_URL, params=params, timeout=request_timeout)
                 r.raise_for_status()
                 body = r.json()
                 if not isinstance(body, list) or not body:

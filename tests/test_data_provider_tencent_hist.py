@@ -1,9 +1,11 @@
+import signal
+import time
 import unittest
 from unittest.mock import patch
 
 import pandas as pd
 
-from core.data_provider import DataProviderManager
+from core.data_provider import DataProviderManager, _call_with_retry
 
 
 class FakeResponse:
@@ -18,6 +20,90 @@ class FakeResponse:
 
 
 class DataProviderTencentHistTests(unittest.TestCase):
+    def test_retry_does_not_swallow_total_budget_timeout(self) -> None:
+        attempts = 0
+
+        def exceed_total_budget():
+            nonlocal attempts
+            attempts += 1
+            raise TimeoutError("source budget exhausted")
+
+        with (
+            patch("core.data_provider.time.sleep"),
+            patch("core.data_provider.random.uniform", return_value=0.0),
+            self.assertRaisesRegex(TimeoutError, "source budget exhausted"),
+        ):
+            _call_with_retry(exceed_total_budget, retries=3)
+
+        self.assertEqual(attempts, 1)
+
+    def test_retry_honors_deadline_when_transport_wraps_timeout(self) -> None:
+        attempts = 0
+        old_handler = signal.getsignal(signal.SIGALRM)
+        old_timer = signal.getitimer(signal.ITIMER_REAL)
+
+        def raise_timeout(_signum, _frame):
+            raise TimeoutError("outer deadline")
+
+        def wrapped_timeout():
+            nonlocal attempts
+            attempts += 1
+            try:
+                time.sleep(1.0)
+            except TimeoutError as exc:
+                raise RuntimeError("transport wrapped timeout") from exc
+
+        try:
+            signal.signal(signal.SIGALRM, raise_timeout)
+            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            started = time.monotonic()
+            with (
+                patch("core.data_provider.random.uniform", return_value=0.0),
+                self.assertRaisesRegex(TimeoutError, "caller deadline"),
+            ):
+                _call_with_retry(wrapped_timeout, retries=3)
+            elapsed = time.monotonic() - started
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, *old_timer)
+            signal.signal(signal.SIGALRM, old_handler)
+
+        self.assertEqual(attempts, 1)
+        self.assertLess(elapsed, 0.5)
+
+    def test_spot_snapshot_uses_bounded_hqnode_path(self) -> None:
+        manager = DataProviderManager(primary="sina", fallback="eastmoney")
+        rows = [
+            {
+                "code": "600000",
+                "name": "浦发银行",
+                "latest_price": 12.3,
+                "change_pct": 1.5,
+                "turnover_rate": 0.8,
+                "float_cap": 3200.0,
+                "turnover_amount": 18.0,
+            }
+        ]
+
+        with (
+            patch.object(manager, "_fetch_sina_hqnode", return_value=rows),
+            patch("core.data_provider.ak.stock_zh_a_spot", side_effect=AssertionError("unbounded AkShare path")),
+        ):
+            result = manager.get_spot_snapshot()
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.provider, "sina")
+        self.assertEqual(result.data.loc[0, "代码"], "600000")
+        self.assertEqual(float(result.data.loc[0, "涨跌幅"]), 1.5)
+
+    def test_hqnode_snapshot_enforces_whole_request_budget(self) -> None:
+        manager = DataProviderManager(primary="sina", fallback="eastmoney")
+
+        with (
+            patch("core.data_provider.SPOT_SINA_TOTAL_TIMEOUT_SEC", 0.0),
+            self.assertRaisesRegex(TimeoutError, "HQNode snapshot timed out"),
+        ):
+            manager._fetch_sina_hqnode()
+
     def test_fetch_hist_prefers_tencent_qfq_daily(self) -> None:
         payload = {
             "code": 0,

@@ -55,7 +55,7 @@ AK_SOURCE_TIMEOUT_OVERRIDES: dict[str, float] = {
     "index_em": 30.0,
     "index_sina": 45.0,
     "index_tencent": 12.0,
-    "spot_provider": 45.0,
+    "spot_provider": 180.0,
     "spot_em": 30.0,
     "spot_tencent": 30.0,
     "concept_em": 30.0,
