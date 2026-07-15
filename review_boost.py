@@ -206,7 +206,7 @@ def _load_same_day_market_data_with_evening_sources(
     try:
         logger.info("T+1 is today (%s), loading with evening_review collectors", next_date_str)
         index_data = collect_index_data(logger, cached=None)
-        spot_full = collect_spot_data(logger, cached=None)
+        spot_full = collect_spot_data(logger, cached=None, trade_date=next_date_str)
         spot_lookup = spot_full.get("spot_lookup", {}) if isinstance(spot_full, dict) else {}
         concepts = collect_concepts(
             spot_lookup=spot_lookup if isinstance(spot_lookup, dict) else {},
@@ -552,6 +552,9 @@ def build_eval_prompt(pairs: list[dict[str, Any]]) -> str:
         actual_indices = actual.get("index_data", {}).get("indices", [])
         actual_concepts = actual.get("concepts", [])
         actual_spot = actual.get("spot_data", {})
+        profit_metrics = actual_spot.get("profit_effect_metrics", {})
+        if not isinstance(profit_metrics, dict):
+            profit_metrics = {}
 
         indices_str = json.dumps(actual_indices, ensure_ascii=False)[:PROMPT_INDICES_MAX_CHARS]
         concepts_str = json.dumps(actual_concepts[:10], ensure_ascii=False)[:PROMPT_CONCEPTS_MAX_CHARS]
@@ -596,7 +599,8 @@ Article excerpt:
 **Actual market data on {pair['next_date']}:**
 - Indices: {indices_str}
 - Top concepts: {concepts_str}
-- Market breadth: advancers={actual_spot.get('advancers', 'N/A')}, decliners={actual_spot.get('decliners', 'N/A')}, limit_up={actual_spot.get('limit_up', 'N/A')}, limit_down={actual_spot.get('limit_down', 'N/A')}
+- Market breadth: advancers={actual_spot.get('advancers', 'N/A')}, decliners={actual_spot.get('decliners', 'N/A')}, actual_limit_up={actual_spot.get('limit_up', 'N/A')}, actual_limit_down={actual_spot.get('limit_down', 'N/A')}
+- Board-normalized profit effect: actual_limit_up_rate_pct={profit_metrics.get('actual_limit_up_rate_pct', 'N/A')}, actual_limit_down_rate_pct={profit_metrics.get('actual_limit_down_rate_pct', 'N/A')}, normalized_strong_rate_pct={profit_metrics.get('normalized_strong_rate_pct', 'N/A')}, normalized_weak_rate_pct={profit_metrics.get('normalized_weak_rate_pct', 'N/A')}, normalized_up_p90={profit_metrics.get('normalized_up_p90', 'N/A')}, normalized_down_p90={profit_metrics.get('normalized_down_p90', 'N/A')}
 - Mentioned stocks T+1 performance:
 {stock_str}
 - Missed strong stocks (NOT mentioned in prediction, strong on T+1):

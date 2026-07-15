@@ -27,6 +27,7 @@ from openai import OpenAI
 
 from core.config_loader import load_runtime_config
 from core.http_client import post_file_with_retry, post_json_with_retry
+from core.price_limit import get_price_limit_pct, is_limit_down, is_limit_up
 
 BASE_DIR = Path("/opt/daily_stock_analysis")
 DATA_DIR = BASE_DIR / "data"
@@ -140,9 +141,13 @@ def _safe_limit_up(raw) -> int:  # backward-compat alias
 # P1 breadth consistency thresholds
 _BREADTH_IS_STRONG_RATIO  = 2 / 3
 _BREADTH_IS_WEAK_RATIO    = 1 / 3
-_BREADTH_LPE_STRONG_COUNT = 80
-_BREADTH_LPE_MID_COUNT    = 40
 _BREADTH_DIVERGENCE_RATIO = 0.40
+
+# Profit-effect evidence. The 70% level is diagnostic only; it is never a
+# classification gate. Classification uses all evidence plus mainline quality.
+NORMALIZED_STRONG_MOVE_RATIO = 0.70
+PROFIT_EFFECT_HISTORY_WINDOW = 60
+PROFIT_EFFECT_HISTORY_MIN_SAMPLES = 10
 
 def _safe_log_preview(obj, max_len: int = 500) -> str:
     """Safe preview of arbitrary object for logging. Strips control chars."""
@@ -276,11 +281,19 @@ SYSTEM_PROMPT = (
     "   - 依据：三大指数涨跌幅、涨跌家数比、成交额变化\n"
     "   - 3级：强（指数普涨+涨跌比>2:1）/ 中（分化或平衡）/ 弱（指数普跌或涨跌比<1:2）\n"
     "B) 局部赚钱效应（local_profit_effect）：\n"
-    "   - 依据：涨停数、题材强度、龙头辨识度\n"
-    "   - 3级：强（涨停>80+多题材共振）/ 中（涨停40-80或仅单主线）/ 弱（涨停<40且无明确主线）\n"
-    "C) 硬约束：只有当 index_sentiment 和 local_profit_effect 都不为\"弱\"时，bias 才允许为\"条件做多\"或更激进。若任一为\"弱\"，bias 最高只能为\"观望\"。\n\n"
+    "   - 实际涨跌停必须按个股自身涨停制度识别：ST、主板、创业板/科创板、北交所分别使用对应单日涨跌幅限制，禁止用全市场统一9.8%口径。\n"
+    "   - 综合依据：实际涨跌停率、涨幅/自身涨停幅度的连续分布、红绿盘宽度、强弱股平衡、题材集中度、主线持续热度、容量核心与梯队完整性、次日可交易性，以及可用时相对近60个交易日的历史分位。\n"
+    "   - 强：多项证据共同处于较强水平，主线清晰且有容量承接和可交易梯队；中：存在结构性机会，但广度、持续性或梯队完整性一般；弱：强势股密度低、下跌压力明显，且缺少有承接力的可交易主线。\n"
+    "   - local_profit_effect 不得由单日涨停绝对数量或任何单项指标独立决定，也不得重新发明固定数量门槛。\n"
+    "C) bias 联合判断规则：\n"
+    "   - index_sentiment 表示全市场风险，local_profit_effect 表示局部可交易机会，二者不得按取最弱项机械决定 bias。\n"
+    "   - 两者都弱且没有具备容量承接、确认条件和失效条件的明确主线时，bias 才默认为观望或防御。\n"
+    "   - 指数弱、局部赚钱效应强：允许条件做多，但降低仓位，只聚焦主线核心，并使用更严格的确认和失效条件。\n"
+    "   - 指数强、局部赚钱效应弱：不得因指数上涨自动进攻；若缺少可交易主线，仍可观望。\n"
+    "   - 两者均不弱：不得设置统一风格上限，应根据主线持续性、容量承接和次日赔率决定做多、条件做多或持股等待。\n"
+    "   - bias 是市场风险、局部机会和主线质量的联合结论，不是两个标签的机械最小值。\n\n"
     "注意：emotion 字段继续使用5级标签（亢奋/正常/分歧/低迷/极度恐慌），用于标题和风格定调。\n"
-    "index_sentiment 和 local_profit_effect 使用上述3级标签（强/中/弱），用于 bias 约束判定。两套标签体系独立，不要混用。\n"
+    "index_sentiment 和 local_profit_effect 使用上述3级标签（强/中/弱），用于 bias 联合判断。两套标签体系独立，不要混用。\n"
     "- 用成交额、红盘家数、K线形态、涨跌停情况判断市场情绪\n"
     "- 不使用任何传统技术指标（MACD/KDJ/RSI等）\n\n"
     "第二层：题材筛选与前瞻\n"
@@ -1055,7 +1068,186 @@ def validate_tradeability_hard(candidate: dict[str, Any], layer: str = "") -> di
 
 
 
-def normalize_cached_spot_data(raw: dict[str, Any] | None) -> dict[str, Any]:
+def _linear_percentile(values: list[float], quantile: float) -> float | None:
+    clean = sorted(value for value in values if math.isfinite(value))
+    if not clean:
+        return None
+    if len(clean) == 1:
+        return clean[0]
+    position = (len(clean) - 1) * max(0.0, min(1.0, quantile))
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return clean[lower]
+    fraction = position - lower
+    return clean[lower] * (1.0 - fraction) + clean[upper] * fraction
+
+
+def summarize_spot_profit_effect(
+    spot_lookup: dict[str, Any] | None,
+    trade_date: Any = None,
+) -> dict[str, Any]:
+    """Build board-normalized, continuous profit-effect evidence."""
+    lookup = spot_lookup if isinstance(spot_lookup, dict) else {}
+    normalized_up: list[float] = []
+    normalized_down: list[float] = []
+    actual_limit_up_count = 0
+    actual_limit_down_count = 0
+    normalized_strong_count = 0
+    normalized_weak_count = 0
+    profiled_count = 0
+
+    for code, raw_item in lookup.items():
+        if not isinstance(raw_item, dict):
+            continue
+        change_pct = to_float(raw_item.get("change_pct"))
+        if change_pct is None:
+            continue
+        name = str(raw_item.get("name") or "").strip()
+        limit_pct = get_price_limit_pct(code=code, name=name, trade_date=trade_date)
+        if not math.isfinite(limit_pct) or limit_pct <= 0:
+            continue
+
+        profiled_count += 1
+        normalized_change = change_pct / limit_pct
+        if normalized_change > 0:
+            normalized_up.append(normalized_change)
+        elif normalized_change < 0:
+            normalized_down.append(abs(normalized_change))
+
+        if is_limit_up(change_pct, code=code, name=name, trade_date=trade_date):
+            actual_limit_up_count += 1
+        if is_limit_down(change_pct, code=code, name=name, trade_date=trade_date):
+            actual_limit_down_count += 1
+        if normalized_change >= NORMALIZED_STRONG_MOVE_RATIO:
+            normalized_strong_count += 1
+        if normalized_change <= -NORMALIZED_STRONG_MOVE_RATIO:
+            normalized_weak_count += 1
+
+    denominator = max(profiled_count, 1)
+
+    def _rate(count: int) -> float:
+        return round(count / denominator * 100.0, 4)
+
+    def _rounded(value: float | None) -> float | None:
+        return round(value, 4) if value is not None else None
+
+    return {
+        "method": "board_normalized_v1",
+        "profiled_count": profiled_count,
+        "actual_limit_up_count": actual_limit_up_count,
+        "actual_limit_down_count": actual_limit_down_count,
+        "actual_limit_up_rate_pct": _rate(actual_limit_up_count),
+        "actual_limit_down_rate_pct": _rate(actual_limit_down_count),
+        "normalized_strong_move_ratio": NORMALIZED_STRONG_MOVE_RATIO,
+        "normalized_strong_count": normalized_strong_count,
+        "normalized_weak_count": normalized_weak_count,
+        "normalized_strong_rate_pct": _rate(normalized_strong_count),
+        "normalized_weak_rate_pct": _rate(normalized_weak_count),
+        "normalized_up_p50": _rounded(_linear_percentile(normalized_up, 0.50)),
+        "normalized_up_p90": _rounded(_linear_percentile(normalized_up, 0.90)),
+        "normalized_down_p90": _rounded(_linear_percentile(normalized_down, 0.90)),
+    }
+
+
+def load_profit_effect_history(
+    current_metrics: dict[str, Any],
+    trade_date: Any,
+    reports_dir: Path = EVENING_REVIEW_REPORTS_DIR,
+) -> dict[str, Any]:
+    """Compare normalized evidence with prior reports without fabricating legacy data."""
+    current_date = str(trade_date or "")[:10]
+    metric_names = (
+        "actual_limit_up_rate_pct",
+        "actual_limit_down_rate_pct",
+        "normalized_strong_rate_pct",
+        "normalized_weak_rate_pct",
+        "normalized_up_p90",
+        "normalized_down_p90",
+    )
+    samples: list[dict[str, float]] = []
+    if reports_dir.exists():
+        for path in sorted(reports_dir.glob("*.json"), reverse=True):
+            report_date = path.stem[:10]
+            if current_date and report_date >= current_date:
+                continue
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                metrics = (
+                    payload.get("market_data", {})
+                    .get("spot_data", {})
+                    .get("profit_effect_metrics", {})
+                )
+            except Exception:
+                continue
+            if not isinstance(metrics, dict) or metrics.get("method") != "board_normalized_v1":
+                continue
+            sample: dict[str, float] = {}
+            for name in metric_names:
+                value = to_float(metrics.get(name))
+                if value is not None:
+                    sample[name] = value
+            if sample:
+                samples.append(sample)
+            if len(samples) >= PROFIT_EFFECT_HISTORY_WINDOW:
+                break
+
+    sample_count = len(samples)
+    percentile_ranks: dict[str, float | None] = {}
+    for name in metric_names:
+        current = to_float(current_metrics.get(name))
+        history = [sample[name] for sample in samples if name in sample]
+        if current is None or len(history) < PROFIT_EFFECT_HISTORY_MIN_SAMPLES:
+            percentile_ranks[name] = None
+            continue
+        percentile_ranks[name] = round(sum(value <= current for value in history) / len(history) * 100.0, 1)
+
+    return {
+        "window": PROFIT_EFFECT_HISTORY_WINDOW,
+        "minimum_samples": PROFIT_EFFECT_HISTORY_MIN_SAMPLES,
+        "sample_count": sample_count,
+        "available": sample_count >= PROFIT_EFFECT_HISTORY_MIN_SAMPLES,
+        "percentile_ranks": percentile_ranks,
+    }
+
+
+def build_profit_effect_prompt_block(spot: dict[str, Any], trade_date: Any) -> list[str]:
+    metrics = spot.get("profit_effect_metrics") if isinstance(spot, dict) else {}
+    metrics = metrics if isinstance(metrics, dict) else {}
+    history = load_profit_effect_history(metrics, trade_date)
+
+    def _fmt_pct(name: str) -> str:
+        value = to_float(metrics.get(name))
+        return f"{value:.4f}%" if value is not None else "N/A"
+
+    def _fmt_ratio(name: str) -> str:
+        value = to_float(metrics.get(name))
+        return f"{value * 100.0:.1f}%自身涨停幅度" if value is not None else "N/A"
+
+    lines = [
+        "",
+        "【局部赚钱效应连续证据】",
+        "- 口径：按每只股票自身涨停制度归一化；以下单项均只作证据，不得独立决定强/中/弱。",
+        f"- 实际涨停：{format_int(metrics.get('actual_limit_up_count'))}只，占样本{_fmt_pct('actual_limit_up_rate_pct')}；实际跌停：{format_int(metrics.get('actual_limit_down_count'))}只，占样本{_fmt_pct('actual_limit_down_rate_pct')}。",
+        f"- 接近自身涨停的强势股（诊断线={NORMALIZED_STRONG_MOVE_RATIO:.0%}）：{format_int(metrics.get('normalized_strong_count'))}只，占样本{_fmt_pct('normalized_strong_rate_pct')}；对应弱势股占样本{_fmt_pct('normalized_weak_rate_pct')}。",
+        f"- 上涨股票归一化强度：p50={_fmt_ratio('normalized_up_p50')}，p90={_fmt_ratio('normalized_up_p90')}；下跌股票绝对归一化强度p90={_fmt_ratio('normalized_down_p90')}。",
+    ]
+    if history.get("available"):
+        ranks = history.get("percentile_ranks", {})
+        lines.append(
+            f"- 近{history['window']}个交易日历史分位（有效样本{history['sample_count']}）："
+            f"实际涨停率P{ranks.get('actual_limit_up_rate_pct')}，强势股密度P{ranks.get('normalized_strong_rate_pct')}，"
+            f"实际跌停率P{ranks.get('actual_limit_down_rate_pct')}，弱势股密度P{ranks.get('normalized_weak_rate_pct')}。"
+        )
+    else:
+        lines.append(
+            f"- 历史分位暂不可用：新口径有效样本{history['sample_count']}/{history['minimum_samples']}；"
+            "不得用旧9.8%口径补造历史样本。"
+        )
+    return lines
+
+
+def normalize_cached_spot_data(raw: dict[str, Any] | None, trade_date: Any = None) -> dict[str, Any]:
     base = {
         "total": None,
         "advancers": None,
@@ -1071,6 +1263,21 @@ def normalize_cached_spot_data(raw: dict[str, Any] | None) -> dict[str, Any]:
     merged = {**base, **raw}
     if not isinstance(merged.get("spot_lookup"), dict):
         merged["spot_lookup"] = {}
+    if merged["spot_lookup"]:
+        metrics = summarize_spot_profit_effect(merged["spot_lookup"], trade_date=trade_date)
+        merged["profit_effect_metrics"] = metrics
+        merged["limit_up"] = metrics["actual_limit_up_count"]
+        merged["limit_down"] = metrics["actual_limit_down_count"]
+    else:
+        metrics = merged.get("profit_effect_metrics")
+        if isinstance(metrics, dict) and metrics.get("method") == "board_normalized_v1":
+            merged["limit_up"] = metrics.get("actual_limit_up_count")
+            merged["limit_down"] = metrics.get("actual_limit_down_count")
+        else:
+            # Legacy aggregate counts cannot be corrected without symbol-level data.
+            merged["limit_up"] = None
+            merged["limit_down"] = None
+            merged["profit_effect_metrics"] = {}
     return merged
 
 
@@ -1285,7 +1492,7 @@ def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = N
     return safe_collect("index_data", logger, _run, _fallback)
 
 
-def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
+def parse_spot_dataframe(df: Any, source: str, trade_date: Any = None) -> dict[str, Any]:
     if df is None or df.empty:
         raise RuntimeError(f"{source} returned empty dataframe")
 
@@ -1302,8 +1509,6 @@ def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
     advancers = 0
     decliners = 0
     flat = 0
-    limit_up = 0
-    limit_down = 0
     spot_lookup: dict[str, dict[str, Any]] = {}
 
     records = df.to_dict("records")
@@ -1324,12 +1529,6 @@ def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
         else:
             decliners += 1
 
-        if change_pct is not None:
-            if change_pct >= 9.8:
-                limit_up += 1
-            if change_pct <= -9.8:
-                limit_down += 1
-
         item = {"code": code, "name": name or None, "change_pct": change_pct}
         if turnover_amount_col:
             item["turnover_amount"] = to_float(row.get(turnover_amount_col))
@@ -1343,13 +1542,16 @@ def parse_spot_dataframe(df: Any, source: str) -> dict[str, Any]:
     if total < MIN_SPOT_TOTAL:
         raise RuntimeError(f"{source} quality too low: total={total}")
 
+    profit_effect_metrics = summarize_spot_profit_effect(spot_lookup, trade_date=trade_date)
+
     return {
         "total": total,
         "advancers": advancers,
         "decliners": decliners,
         "flat": flat,
-        "limit_up": limit_up,
-        "limit_down": limit_down,
+        "limit_up": profit_effect_metrics["actual_limit_up_count"],
+        "limit_down": profit_effect_metrics["actual_limit_down_count"],
+        "profit_effect_metrics": profit_effect_metrics,
         "spot_lookup": spot_lookup,
         "source": source,
     }
@@ -1457,8 +1659,12 @@ def fetch_provider_spot_snapshot() -> tuple[Any, str]:
     return result.data, source
 
 
-def collect_spot_data(logger: logging.Logger, cached: dict[str, Any] | None = None) -> dict[str, Any]:
-    cached_spot = normalize_cached_spot_data(cached)
+def collect_spot_data(
+    logger: logging.Logger,
+    cached: dict[str, Any] | None = None,
+    trade_date: Any = None,
+) -> dict[str, Any]:
+    cached_spot = normalize_cached_spot_data(cached, trade_date=trade_date)
 
     def _fallback() -> dict[str, Any]:
         if cached_spot.get("total"):
@@ -1481,7 +1687,7 @@ def collect_spot_data(logger: logging.Logger, cached: dict[str, Any] | None = No
                     df, parse_source = fetched
                 else:
                     df, parse_source = fetched, fixed_parse_source or source
-                parsed = parse_spot_dataframe(df, parse_source)
+                parsed = parse_spot_dataframe(df, parse_source, trade_date=trade_date)
                 logger.info(
                     "spot_data selected source=%s total=%s advancers=%s decliners=%s",
                     parse_source,
@@ -2198,13 +2404,12 @@ def build_user_prompt(
             f"- 红盘家数：{format_int(spot.get('advancers'))}",
             f"- 绿盘家数：{format_int(spot.get('decliners'))}",
             f"- 平盘家数：{format_int(spot.get('flat'))}",
-            f"- 近似涨停数（涨跌幅>=9.8%）：{format_int(spot.get('limit_up'))}",
-            f"- 近似跌停数（涨跌幅<=-9.8%）：{format_int(spot.get('limit_down'))}",
+            f"- 实际涨停数（按个股自身涨停制度）：{format_int(spot.get('limit_up'))}",
+            f"- 实际跌停数（按个股自身涨停制度）：{format_int(spot.get('limit_down'))}",
         ]
     )
     _adv = _safe_int_spot(spot.get("advancers"))
     _dec = _safe_int_spot(spot.get("decliners"))
-    _lup = _safe_int_spot(spot.get("limit_up"))
     _sum = _adv + _dec
     if _sum > 0:
         _rr = round(_adv / _sum * 100, 1)
@@ -2216,11 +2421,9 @@ def build_user_prompt(
     lines.extend([
         f"- 红盘占比(红/(红+绿))：{f'{_rr}%' if _rr is not None else 'N/A'}",
         f"- 宽度标签(index_sentiment参考)：{_bl}",
-        f"- 涨停数(local_profit_effect参考：强>80/中40-80/弱<40)：{format_int(_safe_int_spot(_lup))}",
-        "",
-        # Inject cross-day theme registry
-        "",
     ])
+    lines.extend(build_profit_effect_prompt_block(spot, market_data.get("date")))
+    lines.extend(["", ""])
     _log = logger or logging.getLogger(__name__)
     try:
         from core import theme_registry as _tr
@@ -2963,6 +3166,7 @@ def normalize_review_meta(
     candidate_meta: dict[str, Any] | None,
     logger: logging.Logger,
     source: str,
+    fill_required_defaults: bool = True,
 ) -> dict[str, Any]:
     if not isinstance(candidate_meta, dict) or not candidate_meta:
         return {}
@@ -3009,18 +3213,19 @@ def normalize_review_meta(
     if unknown_keys:
         logger.info("Dropped non-schema meta keys from %s: %s", source, ",".join(sorted(unknown_keys)))
 
-    if normalized.get("index_sentiment") not in {"强", "中", "弱"}:
-        logger.warning("index_sentiment missing or invalid from %s, defaulting to '弱' (fail-safe)", source)
-        normalized["index_sentiment"] = "弱"
-    if normalized.get("local_profit_effect") not in {"强", "中", "弱"}:
-        logger.warning("local_profit_effect missing or invalid from %s, defaulting to '弱' (fail-safe)", source)
-        normalized["local_profit_effect"] = "弱"
-    if not isinstance(normalized.get("rotation_candidates"), list):
-        normalized["rotation_candidates"] = []
-    if not isinstance(normalized.get("mainline_outlook"), list):
-        normalized["mainline_outlook"] = []
-    if not isinstance(normalized.get("bias_check"), str) or not normalized.get("bias_check", "").strip():
-        normalized["bias_check"] = "无历史偏差数据"
+    if fill_required_defaults:
+        if normalized.get("index_sentiment") not in {"强", "中", "弱"}:
+            logger.warning("index_sentiment missing or invalid from %s, defaulting to neutral '中'", source)
+            normalized["index_sentiment"] = "中"
+        if normalized.get("local_profit_effect") not in {"强", "中", "弱"}:
+            logger.warning("local_profit_effect missing or invalid from %s, defaulting to neutral '中'", source)
+            normalized["local_profit_effect"] = "中"
+        if not isinstance(normalized.get("rotation_candidates"), list):
+            normalized["rotation_candidates"] = []
+        if not isinstance(normalized.get("mainline_outlook"), list):
+            normalized["mainline_outlook"] = []
+        if not isinstance(normalized.get("bias_check"), str) or not normalized.get("bias_check", "").strip():
+            normalized["bias_check"] = "无历史偏差数据"
 
     return normalized
 
@@ -3032,7 +3237,12 @@ def merge_review_meta(
     source: str,
 ) -> dict[str, Any]:
     merged = normalize_review_meta(base_meta, logger, f"{source}:base")
-    normalized_patch = normalize_review_meta(patch_meta, logger, source)
+    normalized_patch = normalize_review_meta(
+        patch_meta,
+        logger,
+        source,
+        fill_required_defaults=False,
+    )
     if not normalized_patch:
         return merged
 
@@ -3048,7 +3258,6 @@ def merge_review_meta(
 
 
 AGGRESSIVE_BIAS_VALUES = ("做多", "条件做多")
-MAX_BIAS_WHEN_WEAK = "观望"
 
 
 
@@ -3062,9 +3271,9 @@ def _safe_int_spot(v) -> int:
 
 
 def _validate_breadth_consistency(meta, spot, logger):
-    """Auto-correct index_sentiment / local_profit_effect vs actual breadth data.
+    """Validate index breadth and expose divergence without single-metric LPE gates.
 
-    advancers = change_pct > 0 strictly (verified parse_spot_dataframe ~line 1119).
+    advancers = change_pct > 0 strictly in parse_spot_dataframe.
     rising_ratio = advancers / (advancers + decliners), excludes flat stocks.
     Double-pass safe: _breadth_auto_corrected is cumulative OR.
     """
@@ -3072,7 +3281,6 @@ def _validate_breadth_consistency(meta, spot, logger):
         spot = {}
     adv = _safe_int_spot(spot.get("advancers"))
     dec = _safe_int_spot(spot.get("decliners"))
-    lup = _safe_int_spot(spot.get("limit_up"))
     adv_dec_sum = adv + dec
 
     reasons = []
@@ -3100,24 +3308,6 @@ def _validate_breadth_consistency(meta, spot, logger):
     else:
         rising_ratio = None
 
-    current_lpe = meta.get("local_profit_effect", "弱")
-    if lup < _BREADTH_LPE_MID_COUNT and current_lpe in {"强", "中"}:
-        logger.warning(
-            "[BREADTH_VALIDATE] local_profit_effect=%s limit_up=%d(<%d) -> 弱",
-            current_lpe, lup, _BREADTH_LPE_MID_COUNT,
-        )
-        meta["local_profit_effect"] = "弱"
-        reasons.append(f"lpe:{current_lpe}->弱(lup={lup})")
-        corrected = True
-    elif lup <= _BREADTH_LPE_STRONG_COUNT and current_lpe == "强":
-        logger.warning(
-            "[BREADTH_VALIDATE] local_profit_effect=强 limit_up=%d(<=%d) -> 中",
-            lup, _BREADTH_LPE_STRONG_COUNT,
-        )
-        meta["local_profit_effect"] = "中"
-        reasons.append(f"lpe:强->中(lup={lup})")
-        corrected = True
-
     if rising_ratio is not None:
         meta["sentiment_divergence"] = (
             rising_ratio < _BREADTH_DIVERGENCE_RATIO
@@ -3134,20 +3324,36 @@ def _validate_breadth_consistency(meta, spot, logger):
 
 
 def enforce_bias_constraint(meta: dict[str, Any], logger: logging.Logger) -> dict[str, Any]:
-    """Enforce conservative bias when any core sentiment layer is weak."""
-    index_sentiment = str(meta.get("index_sentiment") or "弱").strip()
-    local_profit_effect = str(meta.get("local_profit_effect") or "弱").strip()
+    """Resolve aggressive bias from risk, local opportunity and actionable mainlines."""
+    index_sentiment = str(meta.get("index_sentiment") or "中").strip()
+    local_profit_effect = str(meta.get("local_profit_effect") or "中").strip()
     bias = str(meta.get("bias") or "观望").strip()
 
-    if (index_sentiment == "弱" or local_profit_effect == "弱") and bias in AGGRESSIVE_BIAS_VALUES:
+    actionable_mainline = any(
+        isinstance(item, dict)
+        and str(item.get("role") or "").strip() == "主线"
+        and str(item.get("outlook") or "").strip() != "退潮"
+        and bool(str(item.get("confirmation") or "").strip())
+        and bool(str(item.get("invalidation") or "").strip())
+        for item in (meta.get("mainline_outlook") or [])
+    )
+    any_weak = index_sentiment == "弱" or local_profit_effect == "弱"
+
+    if any_weak and bias in AGGRESSIVE_BIAS_VALUES and not actionable_mainline:
         logger.warning(
-            "Bias constraint violated: index_sentiment=%s, local_profit_effect=%s, bias=%s -> downgraded to %s",
+            "Bias lacks actionable mainline: index_sentiment=%s local_profit_effect=%s bias=%s -> 观望",
             index_sentiment,
             local_profit_effect,
             bias,
-            MAX_BIAS_WHEN_WEAK,
         )
-        meta["bias"] = MAX_BIAS_WHEN_WEAK
+        meta["bias"] = "观望"
+    elif any_weak and bias == "做多" and actionable_mainline:
+        logger.info(
+            "Mixed-risk bias normalized: index_sentiment=%s local_profit_effect=%s 做多 -> 条件做多",
+            index_sentiment,
+            local_profit_effect,
+        )
+        meta["bias"] = "条件做多"
     return meta
 
 
@@ -3550,6 +3756,7 @@ def main() -> int:
         spot_data = collect_spot_data(
             logger,
             cached=market_cache.get("spot_data") if isinstance(market_cache.get("spot_data"), dict) else None,
+            trade_date=market_date,
         )
         spot_lookup = spot_data.get("spot_lookup", {})
         em_api_key = cfg_get(runtime_cfg, "EM_API_KEY", "")
