@@ -149,7 +149,7 @@ class FusionStrategy:
             timeout=self.request_timeout_sec,
             max_retries=0,
         )
-        self.model = CFG.get("LLM_MODEL")
+        self.model = CFG.get("STOCK_ANALYSIS_LLM_MODEL") or CFG.get("LLM_MODEL")
 
     def _extract_json(self, text):
         try:
