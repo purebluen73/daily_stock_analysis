@@ -12,6 +12,16 @@ from core.config_loader import load_runtime_config
 
 CFG = load_runtime_config()
 
+DEFAULT_STOCK_ANALYSIS_LLM_TIMEOUT_SEC = 1800
+DEFAULT_STOCK_ANALYSIS_LLM_MAX_ATTEMPTS = 2
+
+
+def _positive_int_config(key, default):
+    try:
+        value = int(str(CFG.get(key, default)).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
 
 
 def normalize_trade_style(result: dict) -> dict:
@@ -119,11 +129,25 @@ class FusionStrategy:
         "Date": "date",
     }
 
-    def __init__(self):
+    def __init__(self, request_timeout_sec=None, max_attempts=None):
+        if request_timeout_sec is None:
+            request_timeout_sec = _positive_int_config(
+                "STOCK_ANALYSIS_LLM_TIMEOUT_SEC",
+                DEFAULT_STOCK_ANALYSIS_LLM_TIMEOUT_SEC,
+            )
+        if max_attempts is None:
+            max_attempts = _positive_int_config(
+                "STOCK_ANALYSIS_LLM_MAX_ATTEMPTS",
+                DEFAULT_STOCK_ANALYSIS_LLM_MAX_ATTEMPTS,
+            )
+
+        self.request_timeout_sec = float(request_timeout_sec)
+        self.max_attempts = max(1, int(max_attempts))
         self.client = OpenAI(
             base_url=CFG.get("LLM_BASE_URL"),
             api_key=CFG.get("LLM_API_KEY"),
-            timeout=180.0,  # [Fix] 3分钟超时适配思考型模型
+            timeout=self.request_timeout_sec,
+            max_retries=0,
         )
         self.model = CFG.get("LLM_MODEL")
 
@@ -833,7 +857,7 @@ class FusionStrategy:
             "confidence": 0,
         }
 
-        for attempt in range(3):
+        for attempt in range(self.max_attempts):
             try:
                 resp = self.client.chat.completions.create(
                     model=self.model,
@@ -857,9 +881,10 @@ class FusionStrategy:
                     res = normalize_trade_style(res)
                     return res
             except Exception as e:
-                print(f"⚠️ LLM Error (Attempt {attempt + 1}/3): {e}")
-                import time
+                print(f"⚠️ LLM Error (Attempt {attempt + 1}/{self.max_attempts}): {e}")
+                if attempt + 1 < self.max_attempts:
+                    import time
 
-                time.sleep(2)
+                    time.sleep(2)
 
         return default_fail

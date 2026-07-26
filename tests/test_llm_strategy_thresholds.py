@@ -6,13 +6,43 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import llm_strategy  # noqa: E402
 from llm_strategy import FusionStrategy  # noqa: E402
+
+
+class LlmRuntimeTests(unittest.TestCase):
+    def test_client_uses_configured_timeout_without_sdk_retries(self) -> None:
+        fake_client = object()
+        with (
+            patch.dict(
+                llm_strategy.CFG,
+                {
+                    "STOCK_ANALYSIS_LLM_TIMEOUT_SEC": "1800",
+                    "STOCK_ANALYSIS_LLM_MAX_ATTEMPTS": "2",
+                },
+            ),
+            patch.object(llm_strategy, "OpenAI", return_value=fake_client) as openai_ctor,
+        ):
+            strategy = FusionStrategy()
+
+        kwargs = openai_ctor.call_args.kwargs
+        self.assertEqual(kwargs["timeout"], 1800.0)
+        self.assertEqual(kwargs["max_retries"], 0)
+        self.assertEqual(strategy.max_attempts, 2)
+
+    def test_batch_caller_can_own_retry_count(self) -> None:
+        with patch.object(llm_strategy, "OpenAI", return_value=object()):
+            strategy = FusionStrategy(request_timeout_sec=900, max_attempts=1)
+
+        self.assertEqual(strategy.request_timeout_sec, 900.0)
+        self.assertEqual(strategy.max_attempts, 1)
 
 
 class DynamicThresholdTests(unittest.TestCase):

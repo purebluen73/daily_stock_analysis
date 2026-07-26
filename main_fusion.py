@@ -142,6 +142,43 @@ def process_single_stock(code, analyzer, brain, source_concepts, market_sentimen
         }
 
 
+def run_stock_batch(
+    codes,
+    analyzer,
+    brain,
+    source_concepts,
+    market_sentiment,
+    evening_article,
+    source_map,
+    default_source,
+):
+    results = []
+    if not codes:
+        return results
+
+    with ThreadPoolExecutor(max_workers=min(5, len(codes))) as ex:
+        futures = {
+            ex.submit(
+                process_single_stock,
+                code,
+                analyzer,
+                brain,
+                source_concepts,
+                market_sentiment,
+                evening_article,
+            ): code
+            for code in codes
+        }
+        for future in as_completed(futures):
+            update_heartbeat()
+            result = future.result()
+            if result:
+                code = str(result.get("code", "")).strip()
+                result["source"] = source_map.get(code, default_source)
+                results.append(result)
+    return results
+
+
 def _is_na(v):
     if v is None:
         return True
@@ -451,8 +488,9 @@ def build_next_day_setup_section(results, source_concepts=None, sentiment="", li
     return "\n".join(rows)
 
 
-def generate_report(results, market_sum, duration, sentiment, source_concepts=None):
-    md = [f"# 📅 A股晚间解盘股票分析日报 ({datetime.date.today()})"]
+def generate_report(results, market_sum, duration, sentiment, source_concepts=None, report_day=None):
+    heading_day = report_day or datetime.date.today()
+    md = [f"# 📅 A股晚间解盘股票分析日报 ({heading_day})"]
     md.append(f"⏱️ 耗时: {duration:.1f}s | 分析: {len(results)}只")
     md.append(market_sum)
 
@@ -621,25 +659,23 @@ def run(
     for c in codes:
         source_map[c] = default_source
     analyzer = StockTrendAnalyzer()
-    brain = FusionStrategy()
+    # main_fusion owns bounded per-stock quality retries; disable nested retries here.
+    brain = FusionStrategy(max_attempts=1)
 
     market = get_market_summary(fallback_concepts=concepts)
 
-    results = []
     update_heartbeat()
     print(f"⚡ 5线程并发执行，总标的: {len(codes)}")
-    with ThreadPoolExecutor(max_workers=5) as ex:
-        futures = {
-            ex.submit(process_single_stock, c, analyzer, brain, concepts, sentiment, evening_article): c
-            for c in codes
-        }
-        for f in as_completed(futures):
-            update_heartbeat()
-            res = f.result()
-            if res:
-                code = str(res.get("code", "")).strip()
-                res["source"] = source_map.get(code, default_source)
-                results.append(res)
+    results = run_stock_batch(
+        codes,
+        analyzer,
+        brain,
+        concepts,
+        sentiment,
+        evening_article,
+        source_map,
+        default_source,
+    )
 
     max_retry_rounds = 2
     for round_idx in range(1, max_retry_rounds + 1):
@@ -651,12 +687,18 @@ def run(
         print(f"🔎 强制审核发现 {len(bad_codes)} 只异常，第 {round_idx} 轮重试: {bad_codes}")
 
         code_to_item = {r.get("code"): r for r in results}
-        for code in bad_codes:
-            retry_item = process_single_stock(code, analyzer, brain, concepts, sentiment, evening_article)
-            retry_item["source"] = source_map.get(str(code), default_source)
-            code_to_item[code] = retry_item
-            update_heartbeat()
-            time.sleep(0.2)
+        retry_items = run_stock_batch(
+            bad_codes,
+            analyzer,
+            brain,
+            concepts,
+            sentiment,
+            evening_article,
+            source_map,
+            default_source,
+        )
+        for retry_item in retry_items:
+            code_to_item[retry_item.get("code")] = retry_item
 
         results = [
             code_to_item.get(
@@ -701,6 +743,7 @@ def run(
         duration,
         sentiment,
         source_concepts=concepts,
+        report_day=report_day,
     )
 
     with open(report_name, "w", encoding="utf-8") as f:

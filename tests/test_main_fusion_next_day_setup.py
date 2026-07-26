@@ -147,6 +147,17 @@ class NextDaySetupTests(unittest.TestCase):
         self.assertIn("样本股 (000001)", report)
         self.assertIn("* **点位**: 🟢支撑 N/A | 🔴压力 N/A", report)
 
+    def test_report_heading_uses_resolved_report_day(self):
+        report = generate_report(
+            [],
+            market_sum="市场摘要",
+            duration=1.2,
+            sentiment="条件做多",
+            report_day=datetime.date(2026, 7, 24),
+        )
+
+        self.assertIn("A股晚间解盘股票分析日报 (2026-07-24)", report)
+
 
 if __name__ == "__main__":
     unittest.main()
