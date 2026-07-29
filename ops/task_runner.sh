@@ -31,7 +31,7 @@ case "${TASK_NAME}" in
   # evening_review has an in-run artifact check plus one retry. The default
   # outer window must leave room for the retry path; per-source fetches remain
   # bounded in evening_review.py.
-  evening_review)   LEGACY_TIMEOUT="${EVENING_MAX_RUNTIME_SEC:-10800}" ;;
+  evening_review)   LEGACY_TIMEOUT="${EVENING_MAX_RUNTIME_SEC:-12600}" ;;
   review_boost)     LEGACY_TIMEOUT="${REVIEW_BOOST_MAX_RUNTIME_SEC:-}" ;;
   self_reflection)  LEGACY_TIMEOUT="${REFLECTION_OUTER_TIMEOUT_SEC:-${REFLECTION_MAX_RUNTIME_SEC:-}}" ;;
   mq_sync)          LEGACY_TIMEOUT="${MQ_PULL_TIMEOUT_SEC:-}" ;;

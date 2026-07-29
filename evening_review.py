@@ -45,10 +45,12 @@ GEM_ANCHOR_EXPLAIN_THRESHOLD = 0.3  # min contribution pct to display  # DATA-BA
 
 MARKET_TZ = dt.timezone(dt.timedelta(hours=8))
 TELEGRAM_CHAR_LIMIT = 3500
-LLM_MAX_RETRIES = 2
+LLM_MAX_RETRIES = 3
+LLM_RETRY_COOLDOWN_SECONDS = 65.0
+LLM_RETRY_EXTENDED_BACKOFF_SECONDS = 300.0
 TELEGRAM_MAX_RETRIES = 3
 TELEGRAM_DOC_CAPTION_LIMIT = 1024
-LLM_REQUEST_TIMEOUT_SECONDS = 900.0
+LLM_REQUEST_TIMEOUT_SECONDS = 1200.0
 AK_MAX_RETRIES = 2
 AK_RETRY_BASE_SECONDS = 1.2
 AK_SOURCE_TIMEOUT_SECONDS = 45.0
@@ -71,7 +73,7 @@ MX_CONCEPT_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
 MX_CONCEPT_QUERY = "今日涨幅前30概念板块及其领涨股"
 MX_CONCEPT_STOCK_TOP_N = 5
 MX_CONCEPT_STOCK_TIMEOUT_SECONDS = 8.0
-DEFAULT_EVENING_MAX_RUNTIME_SEC = 5400
+DEFAULT_EVENING_MAX_RUNTIME_SEC = 6000
 MX_CONCEPT_STOCK_TOTAL_BUDGET_SECONDS = float(DEFAULT_EVENING_MAX_RUNTIME_SEC)
 
 MX_DEMON_LIMIT_UP_STREAK_QUERY = "热门概念板块内连续涨停股（连板股）"
@@ -394,6 +396,13 @@ def cfg_positive_int(cfg: dict[str, str] | None, key: str, default: int) -> int:
         return iv if iv > 0 else default
     except Exception:
         return default
+
+
+def resolve_evening_llm_model(runtime_cfg: dict[str, str] | None) -> str:
+    return str(
+        cfg_get(runtime_cfg, "EVENING_REVIEW_LLM_MODEL")
+        or cfg_get(runtime_cfg, "LLM_MODEL", "")
+    ).strip()
 
 
 def to_float(value: Any) -> float | None:
@@ -2039,6 +2048,7 @@ def parse_concepts_from_ths(
 
 def parse_concepts_from_industry_summary(
     df: Any,
+    spot_lookup: dict[str, Any],
     theme_registry_snapshot: dict[str, Any] | None = None,
     market_date: str = "",
     logger: logging.Logger | None = None,
@@ -2054,6 +2064,20 @@ def parse_concepts_from_industry_summary(
     if not name_col:
         raise KeyError(f"industry_summary_ths missing name column: {list(df.columns)}")
 
+    codes_by_name: dict[str, set[str]] = {}
+    for lookup_key, item in (spot_lookup or {}).items():
+        if not isinstance(item, dict):
+            continue
+        code = norm_code(item.get("code") or lookup_key)
+        normalized_name = re.sub(r"\s+", "", str(item.get("name") or "")).upper()
+        if code and normalized_name:
+            codes_by_name.setdefault(normalized_name, set()).add(code)
+    unique_code_by_name = {
+        name: next(iter(codes))
+        for name, codes in codes_by_name.items()
+        if len(codes) == 1
+    }
+
     concepts_raw: list[dict[str, Any]] = []
     for row in df.to_dict("records"):
         name = str(row.get(name_col) or "").strip()
@@ -2062,20 +2086,13 @@ def parse_concepts_from_industry_summary(
         leader_name = str(row.get(leader_name_col) or "").strip() if leader_name_col else ""
         leader_pct = to_float(row.get(leader_pct_col)) if leader_pct_col else None
         top_gainers: list[dict[str, Any]] = []
-        if leader_name:
+        leader_code = unique_code_by_name.get(re.sub(r"\s+", "", leader_name).upper(), "")
+        if leader_name and leader_code:
             top_gainers.append(
                 {
-                    "code": norm_code(leader_name) or leader_name,
+                    "code": leader_code,
                     "name": leader_name,
                     "change_pct": leader_pct,
-                }
-            )
-        if not top_gainers:
-            top_gainers.append(
-                {
-                    "code": norm_code(name) or name,
-                    "name": name,
-                    "change_pct": to_float(row.get(change_pct_col)) if change_pct_col else None,
                 }
             )
         concepts_raw.append(
@@ -2096,6 +2113,18 @@ def parse_concepts_from_industry_summary(
     valid_change_count = sum(1 for item in concepts if item.get("change_pct") is not None)
     if valid_change_count < MIN_CONCEPT_COUNT:
         raise RuntimeError(f"industry_summary_ths quality too low: valid_change_count={valid_change_count}")
+    resolved_leader_count = sum(1 for item in concepts if item.get("top_gainers"))
+    if resolved_leader_count < MIN_CONCEPT_COUNT:
+        raise RuntimeError(
+            "industry_summary_ths quality too low: "
+            f"resolved_leader_count={resolved_leader_count}"
+        )
+    if logger is not None:
+        logger.info(
+            "industry_summary_ths leader resolution: resolved=%d/%d",
+            resolved_leader_count,
+            len(concepts),
+        )
     return concepts
 
 
@@ -2185,6 +2214,7 @@ def collect_concepts(
                 ),
                 lambda df: parse_concepts_from_industry_summary(
                     df,
+                    spot_lookup=spot_lookup,
                     theme_registry_snapshot=theme_registry_snapshot,
                     market_date=market_date,
                     logger=logger,
@@ -2729,6 +2759,37 @@ def send_telegram_document(
 
     logger.info("Telegram document sent: %s", file_path.name)
 
+
+def llm_retry_delay_seconds(exc: Exception, attempt: int) -> float:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    try:
+        parsed_status = int(status_code) if status_code is not None else None
+    except (TypeError, ValueError):
+        parsed_status = None
+
+    error_text = f"{type(exc).__name__}: {exc}".lower()
+    cooldown_markers = (
+        "auth_unavailable",
+        "no auth available",
+        "server_is_overloaded",
+        "overloaded",
+        "timed out",
+        "timeout",
+    )
+    needs_cooldown = (
+        isinstance(exc, TimeoutError)
+        or (parsed_status is not None and (parsed_status in {408, 409, 429} or parsed_status >= 500))
+        or any(marker in error_text for marker in cooldown_markers)
+    )
+    if needs_cooldown:
+        if attempt >= 2:
+            return LLM_RETRY_EXTENDED_BACKOFF_SECONDS
+        return LLM_RETRY_COOLDOWN_SECONDS
+    return min(8.0 * max(attempt, 1), 30.0)
+
+
 def call_llm(client: OpenAI, model: str, user_prompt: str, logger: logging.Logger) -> str:
     last_error: Exception | None = None
 
@@ -2755,7 +2816,13 @@ def call_llm(client: OpenAI, model: str, user_prompt: str, logger: logging.Logge
             logger.exception("LLM call failed on attempt %s/%s: %s", attempt, LLM_MAX_RETRIES, exc)
             if attempt >= LLM_MAX_RETRIES:
                 break
-            sleep_seconds = min((8 * attempt) + random.uniform(0.5, 2.0), 30.0)
+            sleep_seconds = llm_retry_delay_seconds(exc, attempt) + random.uniform(0.5, 2.0)
+            logger.warning(
+                "LLM retry scheduled in %.1fs after attempt %s/%s",
+                sleep_seconds,
+                attempt,
+                LLM_MAX_RETRIES,
+            )
             time.sleep(sleep_seconds)
 
     raise RuntimeError(f"LLM call failed after {LLM_MAX_RETRIES} attempts: {last_error}") from last_error
@@ -3722,7 +3789,7 @@ def main() -> int:
 
     llm_base_url = cfg_get(runtime_cfg, "LLM_BASE_URL")
     llm_api_key = cfg_get(runtime_cfg, "LLM_API_KEY")
-    llm_model = cfg_get(runtime_cfg, "LLM_MODEL")
+    llm_model = resolve_evening_llm_model(runtime_cfg)
     tg_bot_token = cfg_get(runtime_cfg, "TG_BOT_TOKEN")
     tg_chat_id = cfg_get(runtime_cfg, "TG_CHAT_ID")
     evening_max_runtime_sec = cfg_positive_int(runtime_cfg, "EVENING_MAX_RUNTIME_SEC", DEFAULT_EVENING_MAX_RUNTIME_SEC)

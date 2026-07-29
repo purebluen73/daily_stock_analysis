@@ -110,6 +110,13 @@ def cfg_non_negative_int(cfg: dict, key: str, default: int) -> int:
         return default
 
 
+def resolve_review_boost_llm_model(runtime_cfg: dict) -> str:
+    return (
+        cfg_get(runtime_cfg, "REVIEW_BOOST_LLM_MODEL")
+        or cfg_get(runtime_cfg, "LLM_MODEL")
+    )
+
+
 def parse_market_date(raw: str) -> dt.date:
     try:
         return dt.datetime.strptime(raw, "%Y-%m-%d").date()
@@ -741,7 +748,7 @@ def main() -> int:
 
     llm_base_url = cfg_get(runtime_cfg, "LLM_BASE_URL")
     llm_api_key = cfg_get(runtime_cfg, "LLM_API_KEY")
-    llm_model = cfg_get(runtime_cfg, "LLM_MODEL")
+    llm_model = resolve_review_boost_llm_model(runtime_cfg)
     tg_bot_token = cfg_get(runtime_cfg, "TG_BOT_TOKEN")
     tg_chat_id = cfg_get(runtime_cfg, "TG_CHAT_ID")
     max_runtime_sec = cfg_positive_int(runtime_cfg, "REVIEW_BOOST_MAX_RUNTIME_SEC", DEFAULT_MAX_RUNTIME_SEC)
