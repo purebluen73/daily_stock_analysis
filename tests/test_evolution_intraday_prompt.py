@@ -40,6 +40,16 @@ class IntradayPromptDisciplineTests(unittest.TestCase):
         self.assertIn("seconds_to_close", source)
         self.assertIn("Do not sleep past the market close boundary", source)
 
+    def test_intraday_daemon_consumes_canonical_spot_contract(self) -> None:
+        source = (ROOT / "evolution_daemon.py").read_text(encoding="utf-8")
+
+        self.assertNotIn("'volume': '成交量'", source)
+        self.assertNotIn("realtime_df = realtime_df.rename(columns=col_map)", source)
+        self.assertIn("matched_quotes += 1", source)
+        self.assertIn("evaluated_stocks += 1", source)
+        self.assertIn("只行情匹配", source)
+        self.assertIn("只完成计算", source)
+
 
 if __name__ == "__main__":
     unittest.main()

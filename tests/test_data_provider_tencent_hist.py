@@ -5,7 +5,11 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from core.data_provider import DataProviderManager, _call_with_retry
+from core.data_provider import (
+    DataProviderManager,
+    _call_with_retry,
+    _normalize_sina_hqnode_item,
+)
 
 
 class FakeResponse:
@@ -81,19 +85,60 @@ class DataProviderTencentHistTests(unittest.TestCase):
                 "turnover_rate": 0.8,
                 "float_cap": 3200.0,
                 "turnover_amount": 18.0,
+                "volume_lots": 28505.71,
+                "open_price": 12.1,
             }
         ]
 
         with (
-            patch.object(manager, "_fetch_sina_hqnode", return_value=rows),
+            patch.object(manager, "_fetch_sina_hqnode", return_value=rows) as fetch_hqnode,
             patch("core.data_provider.ak.stock_zh_a_spot", side_effect=AssertionError("unbounded AkShare path")),
         ):
             result = manager.get_spot_snapshot()
 
         self.assertTrue(result.ok)
         self.assertEqual(result.provider, "sina")
+        fetch_hqnode.assert_called_once_with(include_spot_fields=True)
         self.assertEqual(result.data.loc[0, "代码"], "600000")
         self.assertEqual(float(result.data.loc[0, "涨跌幅"]), 1.5)
+        self.assertEqual(float(result.data.loc[0, "成交量"]), 28505.71)
+        self.assertEqual(float(result.data.loc[0, "今开"]), 12.1)
+
+    def test_hqnode_spot_fields_are_opt_in_and_volume_is_lots(self) -> None:
+        raw = {
+            "code": "920000",
+            "symbol": "bj920000",
+            "name": "样本股票",
+            "trade": "14.62",
+            "changepercent": "1.39",
+            "turnoverratio": "2.4",
+            "nmc": "250000000",
+            "amount": "41989090",
+            "volume": "2850571",
+            "open": "14.50",
+        }
+        default = _normalize_sina_hqnode_item(raw)
+        spot = _normalize_sina_hqnode_item(raw, include_spot_fields=True)
+
+        self.assertIsNotNone(default)
+        self.assertIsNotNone(spot)
+        self.assertEqual(
+            list(default),
+            [
+                "code",
+                "name",
+                "symbol",
+                "latest_price",
+                "change_pct",
+                "turnover_rate",
+                "float_cap",
+                "turnover_amount",
+                "volume_ratio",
+            ],
+        )
+        self.assertEqual({key: spot[key] for key in default}, default)
+        self.assertAlmostEqual(spot["volume_lots"], 28505.71)
+        self.assertAlmostEqual(spot["open_price"], 14.5)
 
     def test_hqnode_snapshot_enforces_whole_request_budget(self) -> None:
         manager = DataProviderManager(primary="sina", fallback="eastmoney")

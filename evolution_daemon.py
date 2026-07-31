@@ -1110,6 +1110,8 @@ def run_daemon():
         cycle += 1
         now_str = datetime.now().strftime('%H:%M:%S')
         logger.info(f"--- 轮询 #{cycle} ({now_str}) ---")
+        matched_quotes = 0
+        evaluated_stocks = 0
 
         # 刷新全市场实时数据（通过 data_provider 统一入口）
         realtime_df = None
@@ -1118,18 +1120,6 @@ def run_daemon():
             spot_result = dp.get_spot_snapshot()
             if spot_result.ok and spot_result.data is not None and not spot_result.data.empty:
                 realtime_df = spot_result.data
-                # get_spot_snapshot 返回 Sina 格式，统一列名以适配后续逻辑
-                col_map = {
-                    'symbol': '代码', 'name': '名称', 'trade': '最新价',
-                    'pricechange': '涨跌额', 'changepercent': '涨跌幅',
-                    'buy': '买入', 'sell': '卖出', 'settlement': '昨收',
-                    'open': '今开', 'high': '最高', 'low': '最低',
-                    'volume': '成交量', 'amount': '成交额'
-                }
-                realtime_df = realtime_df.rename(columns=col_map)
-                # 新浪的 symbol 是带前缀的，去除前缀以匹配 V7.0 逻辑
-                if '代码' in realtime_df.columns:
-                    realtime_df['代码'] = realtime_df['代码'].astype(str).str.replace(r'^[a-zA-Z]+', '', regex=True)
                 logger.info(f"实时行情(data_provider)刷新成功 ({len(realtime_df)} 只, stale={spot_result.stale})")
             else:
                 logger.warning(f"实时行情(data_provider)获取失败: {spot_result.error_code}")
@@ -1206,6 +1196,7 @@ def run_daemon():
                 if row.empty:
                     continue
                 row = row.iloc[0]
+                matched_quotes += 1
 
                 current_price = float(row['最新价'])
                 if current_price <= 0:  # 停牌
@@ -1233,6 +1224,7 @@ def run_daemon():
                 }
                 metrics = analyzer.calculate_realtime_metrics(df_hist, realtime_data)
                 metrics['today_open'] = today_open  # 传递给唤醒判定
+                evaluated_stocks += 1
 
                 # [V8.1] 量比数据质量守护
                 if metrics['minutes_elapsed'] < 5:
@@ -1473,7 +1465,11 @@ def run_daemon():
             except Exception as e:
                 logger.error(f"[MQ] end-of-cycle sync failed: {e}", exc_info=True)
 
-        logger.info(f"✅ 轮询 #{cycle} 完成: {len(stocks)} 只监控, {awakened_this_round} 只唤醒")
+        logger.info(
+            f"✅ 轮询 #{cycle} 完成: {len(stocks)} 只监控, "
+            f"{matched_quotes} 只行情匹配, {evaluated_stocks} 只完成计算, "
+            f"{awakened_this_round} 只唤醒"
+        )
 
         # 动态轮询间隔 (开盘/尾盘 3min, 常规 5min)
         sleep_total = get_polling_interval(evo_config)

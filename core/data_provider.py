@@ -55,6 +55,7 @@ MIN_COVERAGE = 0.5
 SPOT_CACHE_MAX_AGE_SEC = 300
 SPOT_SINA_TOTAL_TIMEOUT_SEC = 165.0
 INDEX_DAILY_MAX_AGE_SEC = 259200  # 3 days
+A_SHARE_SHARES_PER_LOT = 100.0
 
 # Major indices
 MAJOR_INDICES = [
@@ -145,6 +146,50 @@ def _to_float(val: Any) -> float:
         return float(val) if val is not None else 0.0
     except (ValueError, TypeError):
         return 0.0
+
+
+def _normalize_sina_hqnode_item(
+    item: Any,
+    *,
+    include_spot_fields: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Normalize one HQNode row while preserving the default row contract."""
+    if not isinstance(item, dict):
+        return None
+
+    code = str(item.get("code") or "").strip()
+    symbol_raw = str(item.get("symbol") or "").strip().lower()
+    name = str(item.get("name") or "").strip()
+    if not code or len(code) != 6:
+        return None
+
+    if symbol_raw.startswith("sh"):
+        symbol = f"SH{code}"
+    elif symbol_raw.startswith("sz"):
+        symbol = f"SZ{code}"
+    elif symbol_raw.startswith("bj"):
+        symbol = f"BJ{code}"
+    else:
+        symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
+
+    normalized: Dict[str, Any] = {
+        "code": code,
+        "name": name,
+        "symbol": symbol,
+        "latest_price": _to_float(item.get("trade")),
+        "change_pct": _to_float(item.get("changepercent")),
+        "turnover_rate": _to_float(item.get("turnoverratio")),
+        "float_cap": max(_to_float(item.get("nmc")) / 10000.0, 0.0),
+        "turnover_amount": max(_to_float(item.get("amount")) / 1e8, 0.0),
+        "volume_ratio": 0.0,
+    }
+    if include_spot_fields:
+        normalized["volume_lots"] = max(
+            _to_float(item.get("volume")) / A_SHARE_SHARES_PER_LOT,
+            0.0,
+        )
+        normalized["open_price"] = max(_to_float(item.get("open")), 0.0)
+    return normalized
 
 
 def _call_with_retry(fn: Callable[[], Any], retries: int = 3) -> Any:
@@ -524,7 +569,7 @@ class DataProviderManager:
         br = self._breaker("get_spot_snapshot", "sina")
         if br.allow():
             try:
-                rows = self._fetch_sina_hqnode()
+                rows = self._fetch_sina_hqnode(include_spot_fields=True)
                 df = pd.DataFrame(
                     {
                         "代码": row.get("code"),
@@ -534,6 +579,8 @@ class DataProviderManager:
                         "换手率": row.get("turnover_rate"),
                         "流通市值": row.get("float_cap"),
                         "成交额": row.get("turnover_amount"),
+                        "成交量": row.get("volume_lots"),
+                        "今开": row.get("open_price"),
                     }
                     for row in rows
                 )
@@ -994,7 +1041,11 @@ class DataProviderManager:
                 error_message=_sanitize_error(e),
             )
 
-    def _fetch_sina_hqnode(self) -> List[dict]:
+    def _fetch_sina_hqnode(
+        self,
+        *,
+        include_spot_fields: bool = False,
+    ) -> List[dict]:
         """Fetch Sina HQNode pages with per-request and whole-snapshot bounds."""
         out: List[dict] = []
         seen: set = set()
@@ -1036,41 +1087,14 @@ class DataProviderManager:
                     break
 
                 for item in body:
-                    if not isinstance(item, dict):
+                    normalized = _normalize_sina_hqnode_item(
+                        item,
+                        include_spot_fields=include_spot_fields,
+                    )
+                    if normalized is None or normalized["code"] in seen:
                         continue
-                    code = str(item.get("code") or "").strip()
-                    symbol_raw = str(item.get("symbol") or "").strip().lower()
-                    name = str(item.get("name") or "").strip()
-                    if not code or len(code) != 6 or code in seen:
-                        continue
-
-                    if symbol_raw.startswith("sh"):
-                        symbol = f"SH{code}"
-                    elif symbol_raw.startswith("sz"):
-                        symbol = f"SZ{code}"
-                    elif symbol_raw.startswith("bj"):
-                        symbol = f"BJ{code}"
-                    else:
-                        symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
-
-                    seen.add(code)
-                    latest_price = _to_float(item.get("trade"))
-                    change_pct = _to_float(item.get("changepercent"))
-                    turnover_rate = _to_float(item.get("turnoverratio"))
-                    float_cap = _to_float(item.get("nmc")) / 10000.0
-                    turnover_amount = _to_float(item.get("amount")) / 1e8
-
-                    out.append({
-                        "code": code,
-                        "name": name,
-                        "symbol": symbol,
-                        "latest_price": latest_price,
-                        "change_pct": change_pct,
-                        "turnover_rate": turnover_rate,
-                        "float_cap": max(float_cap, 0.0),
-                        "turnover_amount": max(turnover_amount, 0.0),
-                        "volume_ratio": 0.0,
-                    })
+                    seen.add(normalized["code"])
+                    out.append(normalized)
                 page += 1
         return out
 
