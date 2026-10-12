@@ -3,10 +3,79 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from scripts.quant_herd_daily import build_markdown_report, determine_signal, send_feishu_document
+from scripts.quant_herd_daily import apply_uniqueness, build_markdown_report, determine_signal, send_feishu_document
 
 
 class QuantHerdSignalTests(unittest.TestCase):
+    def test_uniqueness_candidate_count_boundaries(self):
+        no_candidates = apply_uniqueness([])
+        self.assertEqual(no_candidates["status"], "no_candidates")
+        self.assertIsNone(no_candidates["ratio"])
+
+        single = apply_uniqueness(
+            [{"code": "000001", "name": "Single", "turnover_amount": 100.0}]
+        )
+        self.assertEqual(single["status"], "single_candidate")
+        self.assertIsNone(single["ratio"])
+        self.assertEqual(single["passed_count"], 1)
+
+        two_candidates = apply_uniqueness(
+            [
+                {"code": "000001", "name": "First", "turnover_amount": 200.0},
+                {"code": "000002", "name": "Second", "turnover_amount": 100.0},
+            ]
+        )
+        self.assertEqual(two_candidates["status"], "strong")
+        self.assertEqual(two_candidates["ratio"], 2.0)
+
+    def test_single_candidate_status_preserves_signal_decisions(self):
+        candidate = {"code": "000001", "score": 60, "turnover_amount": 100.0}
+        cases = [
+            ([], {}, 10, ("ENTRY", ["000001"])),
+            (["000001"], {}, 10, ("HOLD", ["000001"])),
+            (["000002"], {}, 10, ("SWITCH", ["000001"])),
+            (["000002"], {"000001": 8}, 10, ("HOLD", ["000002"])),
+        ]
+
+        for holding, last_exit, day_index, expected in cases:
+            with self.subTest(holding=holding, last_exit=last_exit):
+                legacy = determine_signal(
+                    {"status": "strong", "passed_count": 1},
+                    [candidate],
+                    holding,
+                    "HOLD",
+                    last_exit,
+                    day_index,
+                )
+                repaired = determine_signal(
+                    {"status": "single_candidate", "passed_count": 1},
+                    [candidate],
+                    holding,
+                    "HOLD",
+                    last_exit,
+                    day_index,
+                )
+                self.assertEqual(legacy, expected)
+                self.assertEqual(repaired, legacy)
+
+    def test_markdown_report_labels_single_candidate(self):
+        md = build_markdown_report(
+            {
+                "date": "2026-10-12",
+                "signal": "ENTRY",
+                "holding": ["000001"],
+                "uniqueness": {
+                    "status": "single_candidate",
+                    "ratio": None,
+                    "top1": "000001",
+                    "top1_name": "Single",
+                    "top1_amount": 100.0,
+                },
+            }
+        )
+
+        self.assertIn("唯一性状态: 单候选/无可比对象", md)
+
     def test_repeated_chaos_exit_warning_clears_sticky_holding(self):
         uni = {
             "status": "chaos",

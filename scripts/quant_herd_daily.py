@@ -1259,7 +1259,9 @@ def apply_uniqueness(scored: list[dict[str, Any]]) -> dict[str, Any]:
     if a2 > 0:
         ratio = a1 / a2
 
-    if ratio is None:
+    if top2 is None:
+        status = "single_candidate"
+    elif ratio is None:
         status = "strong"
     elif ratio >= 2.0:
         status = "strong"
@@ -1463,6 +1465,7 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
         raw = str(value or "")
         return {
             "chaos": "分散/混沌",
+            "single_candidate": "单候选/无可比对象",
             "unique": "单一龙头突出",
             "normal": "正常",
             "none": "无",
