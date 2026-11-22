@@ -11,8 +11,8 @@ class TestConfigLoader(unittest.TestCase):
         self.assertIn("LLM_MODEL", cfg)
         self.assertIn("DATA_PRIMARY_PROVIDER", cfg)
         self.assertIn("RISK_MODE", cfg)
-        self.assertEqual(cfg["EVENING_REVIEW_LLM_MODEL"], "gpt-5.6-sol-xhigh")
-        self.assertEqual(cfg["REVIEW_BOOST_LLM_MODEL"], "gpt-5.6-sol-xhigh")
+        self.assertEqual(cfg["EVENING_REVIEW_LLM_MODEL"], "gpt-5.6-luna")
+        self.assertEqual(cfg["REVIEW_BOOST_LLM_MODEL"], "gpt-5.6-luna")
         self.assertEqual(cfg["EVENING_MAX_RUNTIME_SEC"], "6000")
 
     def test_module_model_env_overrides_are_loaded(self):

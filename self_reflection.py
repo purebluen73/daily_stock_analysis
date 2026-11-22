@@ -1078,7 +1078,7 @@ def judge_day():
         logger.info("🧠 报告上下文接入关闭: ENABLE_REPORT_CONTEXT_FOR_REFLECTION=false")
 
     client = create_llm_client(config)
-    model = config.get("LLM_MODEL", "gpt-4o-mini")
+    model = config.get("LLM_MODEL", "gpt-5.6-luna")
     logger.info(f"🧪 复盘参数: timeout={llm_timeout_sec}s, retries={llm_max_retries}, max_runtime={max_runtime_sec}s")
 
     if not client:

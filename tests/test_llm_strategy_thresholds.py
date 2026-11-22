@@ -24,8 +24,8 @@ class LlmRuntimeTests(unittest.TestCase):
             patch.dict(
                 llm_strategy.CFG,
                 {
-                    "LLM_MODEL": "gpt-5.6-sol",
-                    "STOCK_ANALYSIS_LLM_MODEL": "gpt-5.6-sol-xhigh",
+                    "LLM_MODEL": "gpt-5.6-luna",
+                    "STOCK_ANALYSIS_LLM_MODEL": "gpt-5.6-luna",
                     "STOCK_ANALYSIS_LLM_TIMEOUT_SEC": "1800",
                     "STOCK_ANALYSIS_LLM_MAX_ATTEMPTS": "2",
                 },
@@ -37,7 +37,7 @@ class LlmRuntimeTests(unittest.TestCase):
         kwargs = openai_ctor.call_args.kwargs
         self.assertEqual(kwargs["timeout"], 1800.0)
         self.assertEqual(kwargs["max_retries"], 0)
-        self.assertEqual(strategy.model, "gpt-5.6-sol-xhigh")
+        self.assertEqual(strategy.model, "gpt-5.6-luna")
         self.assertEqual(strategy.max_attempts, 2)
 
     def test_stock_model_falls_back_to_global_model(self) -> None:
@@ -45,7 +45,7 @@ class LlmRuntimeTests(unittest.TestCase):
             patch.dict(
                 llm_strategy.CFG,
                 {
-                    "LLM_MODEL": "gpt-5.6-sol",
+                    "LLM_MODEL": "gpt-5.6-luna",
                     "STOCK_ANALYSIS_LLM_MODEL": "",
                 },
             ),
@@ -53,7 +53,7 @@ class LlmRuntimeTests(unittest.TestCase):
         ):
             strategy = FusionStrategy()
 
-        self.assertEqual(strategy.model, "gpt-5.6-sol")
+        self.assertEqual(strategy.model, "gpt-5.6-luna")
 
     def test_batch_caller_can_own_retry_count(self) -> None:
         with patch.object(llm_strategy, "OpenAI", return_value=object()):
