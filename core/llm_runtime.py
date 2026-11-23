@@ -24,6 +24,7 @@ def llm_completion_options(
     default_budget: int,
     *,
     timeout: float | None = None,
+    effort_key: str = "LLM_REASONING_EFFORT",
 ) -> dict[str, Any]:
     """Build the one shared request contract used by all LLM callers.
 
@@ -31,7 +32,11 @@ def llm_completion_options(
     tokens share the completion budget for reasoning-capable models.
     """
 
-    effort = str((config or {}).get("LLM_REASONING_EFFORT") or "xhigh").strip()
+    effort = str(
+        (config or {}).get(effort_key)
+        or (config or {}).get("LLM_REASONING_EFFORT")
+        or "xhigh"
+    ).strip()
     options: dict[str, Any] = {
         "reasoning_effort": effort or "xhigh",
         "max_completion_tokens": _positive_int(config, budget_key, default_budget),

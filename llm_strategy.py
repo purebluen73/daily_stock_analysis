@@ -868,6 +868,7 @@ class FusionStrategy:
                         CFG,
                         "STOCK_ANALYSIS_MAX_COMPLETION_TOKENS",
                         16000,
+                        effort_key="STOCK_ANALYSIS_LLM_REASONING_EFFORT",
                     ),
                 )
                 res = self._extract_json(extract_chat_message_text(resp))

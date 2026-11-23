@@ -16,6 +16,15 @@ class TestLlmRuntime(unittest.TestCase):
         self.assertEqual(options["max_completion_tokens"], 8000)
         self.assertEqual(options["timeout"], 120)
 
+    def test_task_effort_override_is_explicit(self):
+        options = llm_completion_options(
+            {"LLM_REASONING_EFFORT": "xhigh", "TASK_EFFORT": "high"},
+            "TASK_BUDGET",
+            4000,
+            effort_key="TASK_EFFORT",
+        )
+        self.assertEqual(options["reasoning_effort"], "high")
+
     def test_extracts_text_content(self):
         response = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=[{"text": '{"ok":true}'}]), finish_reason="stop")]

@@ -46,7 +46,12 @@ def extract_intel(text):
             model=CFG.get("LLM_MODEL"),
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
-            **llm_completion_options(CFG, "STOCK_ANALYSIS_MAX_COMPLETION_TOKENS", 16000),
+            **llm_completion_options(
+                CFG,
+                "STOCK_ANALYSIS_MAX_COMPLETION_TOKENS",
+                16000,
+                effort_key="STOCK_ANALYSIS_LLM_REASONING_EFFORT",
+            ),
         )
         content = extract_chat_message_text(resp)
         
