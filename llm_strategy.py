@@ -9,6 +9,7 @@ import re
 from openai import OpenAI
 
 from core.config_loader import load_runtime_config
+from core.llm_runtime import extract_chat_message_text, llm_completion_options
 
 CFG = load_runtime_config()
 
@@ -863,9 +864,13 @@ class FusionStrategy:
                     model=self.model,
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.2,
-                    max_tokens=8192,
+                    **llm_completion_options(
+                        CFG,
+                        "STOCK_ANALYSIS_MAX_COMPLETION_TOKENS",
+                        16000,
+                    ),
                 )
-                res = self._extract_json(resp.choices[0].message.content)
+                res = self._extract_json(extract_chat_message_text(resp))
                 if res:
                     for key, value in default_fail.items():
                         if key not in res:

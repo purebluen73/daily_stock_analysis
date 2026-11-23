@@ -13,6 +13,7 @@ import os
 import json
 from core.config_loader import load_runtime_config
 from core.report_context_store import load_report_context, get_report_context_for_stock
+from core.llm_runtime import extract_chat_message_text, llm_completion_options
 import time
 import random
 import re
@@ -423,7 +424,20 @@ def _get_market_time(metrics: dict) -> str:
     _now_sh = datetime.now(tz=_TZ_SH) if _TZ_SH else datetime.now()
     return _now_sh.strftime("%H:%M")
 
-def llm_intraday_think(client, model, context, metrics, memory, code, name, today_history=None, report_summary="无昨晚有效报告结论", pattern_warnings="", current_time: str = ""):
+def llm_intraday_think(
+    client,
+    model,
+    context,
+    metrics,
+    memory,
+    code,
+    name,
+    today_history=None,
+    report_summary="无昨晚有效报告结论",
+    pattern_warnings="",
+    current_time: str = "",
+    config=None,
+):
     """
     L3/L4 推理层: 给出 BUY/WAIT/SELL 模拟决策
     [Fix V8.0.5] 注入作战方针 + 概念 + 身份提示
@@ -648,10 +662,14 @@ def llm_intraday_think(client, model, context, metrics, memory, code, name, toda
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.2,
-                max_tokens=500,
-                timeout=30,
+                **llm_completion_options(
+                    config,
+                    "EVOLUTION_MAX_COMPLETION_TOKENS",
+                    8000,
+                    timeout=180,
+                ),
             )
-            text = resp.choices[0].message.content
+            text = extract_chat_message_text(resp)
             match = re.search(r'\{[^{}]*\}', text, re.DOTALL)
             if match:
                 result = json.loads(match.group())
@@ -1327,6 +1345,7 @@ def run_daemon():
                     report_summary=report_summary,
                     pattern_warnings=pattern_warnings,
                     current_time=_get_market_time(metrics),
+                    config=config,
                 )
 
                 action_raw = str(simulation_result.get("action", "WAIT")).upper()

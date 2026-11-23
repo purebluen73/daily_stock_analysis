@@ -14,6 +14,7 @@ from core.config_loader import load_runtime_config
 from core.memory_guard import guarded_save, PATTERN_METADATA_KEYS
 from core.report_context_store import load_report_context, get_report_context_for_stock
 from core.http_client import post_file_with_retry
+from core.llm_runtime import extract_chat_message_text, llm_completion_options
 import re
 import logging
 import time
@@ -359,7 +360,15 @@ def _normalize_reflection_payload(reflection):
     }
 
 
-def call_llm_json_with_retry(client, model, prompt, context_tag, timeout_sec, max_retries):
+def call_llm_json_with_retry(
+    client,
+    model,
+    prompt,
+    context_tag,
+    timeout_sec,
+    max_retries,
+    config=None,
+):
     """
     带超时与重试的统一 LLM JSON 调用。
     任一单股失败只返回 None，不中断整批复盘。
@@ -371,10 +380,14 @@ def call_llm_json_with_retry(client, model, prompt, context_tag, timeout_sec, ma
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,
-                max_tokens=1000,
-                timeout=timeout_sec
+                **llm_completion_options(
+                    config,
+                    "REFLECTION_MAX_COMPLETION_TOKENS",
+                    8000,
+                    timeout=timeout_sec,
+                ),
             )
-            text = resp.choices[0].message.content
+            text = extract_chat_message_text(resp)
             match = re.search(r'\{.*\}', text, re.DOTALL)
             if match:
                 return json.loads(match.group())
@@ -463,7 +476,15 @@ def get_daily_close_data(
 
 # ==================== LLM 复盘 ====================
 
-def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, max_retries=DEFAULT_LLM_MAX_RETRIES):
+def llm_reflect(
+    client,
+    model,
+    sim,
+    result_c,
+    timeout_sec=DEFAULT_LLM_TIMEOUT,
+    max_retries=DEFAULT_LLM_MAX_RETRIES,
+    config=None,
+):
     """
     调用 LLM 进行复盘归因分析（兼容旧路径，当前主流程使用轨迹版）
     返回结构化反思结果
@@ -523,6 +544,7 @@ def llm_reflect(client, model, sim, result_c, timeout_sec=DEFAULT_LLM_TIMEOUT, m
         context_tag=f"LLM 复盘失败 ({sim.get('code', '?')})",
         timeout_sec=timeout_sec,
         max_retries=max_retries,
+        config=config,
     )
 
 
@@ -534,6 +556,7 @@ def llm_reflect_trajectory(
     report_summary="无昨晚有效报告结论",
     timeout_sec=DEFAULT_LLM_TIMEOUT,
     max_retries=DEFAULT_LLM_MAX_RETRIES,
+    config=None,
 ):
     """
     轨迹级复盘：一只股票的全天决策故事
@@ -644,6 +667,7 @@ def llm_reflect_trajectory(
         context_tag=f"LLM 轨迹复盘失败 ({code})",
         timeout_sec=timeout_sec,
         max_retries=max_retries,
+        config=config,
     )
 
 
@@ -1132,6 +1156,7 @@ def judge_day():
             report_summary=report_summary,
             timeout_sec=llm_timeout_sec,
             max_retries=llm_max_retries,
+            config=config,
         )
         reflection = _normalize_reflection_payload(reflection)
         # [V8.2] Apply verdict override before any downstream update

@@ -11,6 +11,7 @@ import re
 from openai import OpenAI
 from concept_db import update_concepts, load_concept_db
 from core.config_loader import load_runtime_config
+from core.llm_runtime import extract_chat_message_text, llm_completion_options
 
 CFG = load_runtime_config()
 
@@ -45,9 +46,9 @@ def extract_intel(text):
             model=CFG.get("LLM_MODEL"),
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
-            max_tokens=4096
+            **llm_completion_options(CFG, "STOCK_ANALYSIS_MAX_COMPLETION_TOKENS", 16000),
         )
-        content = resp.choices[0].message.content
+        content = extract_chat_message_text(resp)
         
         match = re.search(r'```json\s*(\{.*?\})\s*```', content, re.DOTALL)
         if match: return json.loads(match.group(1))

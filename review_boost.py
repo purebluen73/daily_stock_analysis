@@ -23,6 +23,7 @@ from openai import OpenAI
 from core.config_loader import load_runtime_config
 from core.http_client import post_file_with_retry
 from core.data_provider import get_provider
+from core.llm_runtime import extract_chat_message_text, llm_completion_options
 from evening_review import collect_concepts, collect_index_data, collect_spot_data
 
 # === Constants ===
@@ -802,9 +803,13 @@ def main() -> int:
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.3,
-            max_tokens=8192,
+            **llm_completion_options(
+                runtime_cfg,
+                "REVIEW_BOOST_MAX_COMPLETION_TOKENS",
+                16000,
+            ),
         )
-        raw_response = response.choices[0].message.content or ""
+        raw_response = extract_chat_message_text(response)
 
         eval_data, markdown, is_valid = extract_eval_parts(raw_response)
         if not is_valid:

@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from core.llm_runtime import extract_chat_message_text, llm_completion_options
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -254,10 +256,14 @@ class MQStockRanker:
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,
-                max_tokens=2000,
-                timeout=60,
+                **llm_completion_options(
+                    self.config,
+                    "MQ_RANKER_MAX_COMPLETION_TOKENS",
+                    8000,
+                    timeout=180,
+                ),
             )
-            text = response.choices[0].message.content.strip()
+            text = extract_chat_message_text(response)
             # Extract JSON from response
             import re
             json_match = re.search(r"\{[\s\S]*\}", text)

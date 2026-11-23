@@ -27,6 +27,7 @@ from openai import OpenAI
 
 from core.config_loader import load_runtime_config
 from core.http_client import post_file_with_retry, post_json_with_retry
+from core.llm_runtime import extract_chat_message_text, llm_completion_options
 from core.price_limit import get_price_limit_pct, is_limit_down, is_limit_up
 
 BASE_DIR = Path("/opt/daily_stock_analysis")
@@ -2790,7 +2791,13 @@ def llm_retry_delay_seconds(exc: Exception, attempt: int) -> float:
     return min(8.0 * max(attempt, 1), 30.0)
 
 
-def call_llm(client: OpenAI, model: str, user_prompt: str, logger: logging.Logger) -> str:
+def call_llm(
+    client: OpenAI,
+    model: str,
+    user_prompt: str,
+    logger: logging.Logger,
+    runtime_cfg: dict[str, str] | None = None,
+) -> str:
     last_error: Exception | None = None
 
     for attempt in range(1, LLM_MAX_RETRIES + 1):
@@ -2803,11 +2810,13 @@ def call_llm(client: OpenAI, model: str, user_prompt: str, logger: logging.Logge
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.3,
-                max_tokens=4000,
+                **llm_completion_options(
+                    runtime_cfg,
+                    "EVENING_REVIEW_MAX_COMPLETION_TOKENS",
+                    16000,
+                ),
             )
-            content_text = extract_chat_content(resp)
-            if not content_text:
-                raise RuntimeError("Empty LLM response")
+            content_text = extract_chat_message_text(resp)
 
             return content_text
 
@@ -3591,6 +3600,7 @@ def rewrite_article_for_quality_gate(
     gate_constraints: dict[str, Any],
     attempt_index: int,
     logger: logging.Logger,
+    runtime_cfg: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], str, str]:
     required_sections = gate_constraints.get("required_sections") or list(QUALITY_GATE_REQUIRED_SECTIONS)
     section_text = "、".join(str(item) for item in required_sections if str(item).strip())
@@ -3631,11 +3641,13 @@ def rewrite_article_for_quality_gate(
             {"role": "user", "content": prompt},
         ],
         temperature=0.2,
-        max_tokens=3500,
+        **llm_completion_options(
+            runtime_cfg,
+            "EVENING_REVIEW_MAX_COMPLETION_TOKENS",
+            16000,
+        ),
     )
-    rewritten_raw = extract_chat_content(resp)
-    if not rewritten_raw:
-        raise RuntimeError("Quality rewrite returned empty response.")
+    rewritten_raw = extract_chat_message_text(resp)
 
     rewritten_meta, rewritten_article = extract_response_parts(rewritten_raw)
     candidate = rewritten_article.strip() if rewritten_article.strip() else rewritten_raw.strip()
@@ -3655,6 +3667,7 @@ def apply_quality_gate_strategy(
     logger: logging.Logger,
     started_at_monotonic: float,
     runtime_budget_sec: int,
+    runtime_cfg: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], str, str, str]:
     normalized_mode = resolve_quality_gate_mode(mode, logger, "apply_quality_gate_strategy")
     if normalized_mode != "B":
@@ -3716,6 +3729,7 @@ def apply_quality_gate_strategy(
                         gate_constraints=gate_constraints,
                         attempt_index=attempt,
                         logger=logger,
+                        runtime_cfg=runtime_cfg,
                     )
                 except Exception as exc:
                     logger.exception(
@@ -3880,7 +3894,7 @@ def main() -> int:
             timeout=LLM_REQUEST_TIMEOUT_SECONDS,
             max_retries=0,
         )
-        raw_response = call_llm(client, llm_model, user_prompt, logger)
+        raw_response = call_llm(client, llm_model, user_prompt, logger, runtime_cfg)
 
         meta, article = extract_response_parts(raw_response)
         meta = normalize_review_meta(meta, logger, "initial-llm-meta")
@@ -3902,6 +3916,7 @@ def main() -> int:
             logger=logger,
             started_at_monotonic=started_at,
             runtime_budget_sec=evening_max_runtime_sec,
+            runtime_cfg=runtime_cfg,
         )
         meta = normalize_review_meta(meta, logger, "post-quality-gate-meta")
         meta = _validate_breadth_consistency(meta, market_data.get("spot_data") or {}, logger)
