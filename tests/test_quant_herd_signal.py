@@ -3,10 +3,36 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from scripts.quant_herd_daily import apply_uniqueness, build_markdown_report, determine_signal, send_feishu_document
+from scripts.quant_herd_daily import (
+    _parse_tencent_quote_line,
+    apply_uniqueness,
+    build_markdown_report,
+    determine_signal,
+    send_feishu_document,
+)
 
 
 class QuantHerdSignalTests(unittest.TestCase):
+    def test_tencent_parser_uses_circulating_market_cap_field(self):
+        fields = [""] * 50
+        fields[1] = "华虹宏力"
+        fields[2] = "688347"
+        fields[3] = "205.50"
+        fields[30] = "20261124113000"
+        fields[32] = "8.31"
+        fields[37] = "552499"
+        fields[38] = "6.73"
+        fields[44] = "837.93"
+        fields[45] = "3963.06"
+        fields[49] = "1.46"
+        line = 'v_sh688347="' + "~".join(fields) + '";\n'
+
+        parsed = _parse_tencent_quote_line(line)
+
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["float_cap"], 837.93)
+        self.assertNotEqual(parsed["float_cap"], 3963.06)
+
     def test_uniqueness_candidate_count_boundaries(self):
         no_candidates = apply_uniqueness([])
         self.assertEqual(no_candidates["status"], "no_candidates")

@@ -594,7 +594,8 @@ def _parse_tencent_quote_line(line: str) -> dict[str, Any] | None:
     change_pct = to_float(fields[32])
     turnover_rate = to_float(fields[38])
     turnover_amount = to_float(fields[37]) / 10000.0  # Tencent field 37 is turnover amount in 10k CNY.
-    float_cap = to_float(fields[45])
+    # Tencent field 44 is circulating market cap in 100-million CNY; field 45 is total market cap.
+    float_cap = to_float(fields[44])
     volume_ratio = to_float(fields[49])
 
     return {
