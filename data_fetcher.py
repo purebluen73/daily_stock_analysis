@@ -294,6 +294,16 @@ def _get_spot_market_summary():
                 turnover_total += amount
                 turnover_count += 1
 
+    # LOCAL PATCH (amu): provider unit mismatch - the eastmoney spot path
+    # returns amounts in yuan (market total ~1e12), while the sina fallback
+    # returns them already aggregated in 1e8-yuan units (~2e4), which made
+    # get_market_summary print "0亿". Normalize to yuan by magnitude.
+    if turnover_count and turnover_total:
+        if turnover_total < 1e6:
+            turnover_total *= 1e8
+        elif turnover_total < 1e10:
+            turnover_total *= 1e4
+
     return {
         "turnover_total": turnover_total if turnover_count else None,
         "source": result.provider,

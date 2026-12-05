@@ -38,6 +38,7 @@ data/llm_calibration.json
 evolution.log
 target_stocks.json
 email_stocks.json
+.env
 config.toml
 data/report_strategy_context.json
 data/email_history.json

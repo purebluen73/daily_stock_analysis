@@ -1,0 +1,46 @@
+# config.example.toml — copy to config.toml and fill in your own values.
+# DO NOT commit a filled config.toml. Every value can also be supplied via
+# environment variables or a .env file (see .env.example).
+# Load order (low -> high priority): config/default.toml -> config.toml
+# -> .env -> config/<APP_ENV>.toml -> process environment.
+
+# --- LLM (any OpenAI-compatible endpoint) ---
+LLM_BASE_URL = ""
+LLM_API_KEY = ""
+LLM_MODEL = ""
+EVOLUTION_LLM_MODEL = ""
+
+# --- Telegram push / bot ---
+TG_BOT_TOKEN = ""
+TG_CHAT_ID = ""
+
+# --- Feishu (Lark) push ---
+FEISHU_APP_ID = ""
+FEISHU_APP_SECRET = ""
+HERD_FEISHU_RECEIVE_ID = ""
+HERD_FEISHU_RECEIVE_ID_TYPE = "chat_id"
+HERD_FEISHU_AUTO_PUSH = "false"
+HERD_TG_AUTO_PUSH = "false"
+
+# --- Eastmoney (optional API key) ---
+EM_API_KEY = ""
+
+# --- Optional Gmail intel source (IMAP app password; leave empty if unused) ---
+GMAIL_USER = ""
+GMAIL_PASS = ""
+
+# --- MyQuant / gmtrade (掘金量化) ---
+# SAFE DEFAULTS: data sync only, dry-run ON, auto-trading OFF.
+# Live trading must never be enabled in a public/shared deployment
+# without your own explicit risk review.
+MQ_ENABLED = "false"
+MQ_TOKEN = ""
+MQ_ACCOUNT_ID = ""
+MQ_DRY_RUN = "true"
+HERD_MQ_AUTO_TRADE = "false"
+HERD_ENABLED = "false"
+MQ_GMTRADE_PYTHON = ""
+
+# --- Web UI basic auth (used via /etc/stock-web-ui.env in the systemd unit) ---
+# STOCK_WEB_UI_USER = ""
+# STOCK_WEB_UI_PASSWORD = ""

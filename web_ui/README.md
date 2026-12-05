@@ -4,7 +4,7 @@ Tailnet-only Web UI for `/opt/daily_stock_analysis`.
 
 ## Runtime
 - Service: `stock-web-ui.service`
-- Bind: `***REMOVED***:18081`
+- Bind: `127.0.0.1:18081`
 - App entry: `/opt/daily_stock_analysis/web_ui/app.py`
 - Credentials: `/etc/stock-web-ui.env` (root-only, mode `0600`)
 - Audit log: `/opt/daily_stock_analysis/web_ui/state/audit.log`
@@ -17,7 +17,7 @@ Tailnet-only Web UI for `/opt/daily_stock_analysis`.
 - pydantic 2.12.5
 
 ## Safety boundaries
-- Bind only to Tailscale IP, never `0.0.0.0`.
+- Bind to localhost or a Tailscale IP only, never `0.0.0.0`.
 - Tailscale SSH remains disabled.
 - `target_stocks.json` stays codes-only: `{ "codes": [...] }`.
 - Watchlist writes use lock + backup + atomic replace + verification + audit.

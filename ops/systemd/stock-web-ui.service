@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/daily_stock_analysis
 EnvironmentFile=/etc/stock-web-ui.env
-ExecStart=/opt/daily_stock_analysis/venv/bin/python3 -m uvicorn web_ui.app:app --host ***REMOVED*** --port 18081
+ExecStart=/opt/daily_stock_analysis/venv/bin/python3 -m uvicorn web_ui.app:app --host 127.0.0.1 --port 18081
 Restart=on-failure
 RestartSec=5
 

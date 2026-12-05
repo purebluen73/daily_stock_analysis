@@ -3847,7 +3847,7 @@ def main() -> int:
             cached=market_cache.get("concepts") if isinstance(market_cache.get("concepts"), list) else None,
             em_api_key=em_api_key,
             mx_concept_stock_total_budget_seconds=float(evening_max_runtime_sec),
-            ths_source_timeout_seconds=evening_max_runtime_sec,
+            ths_source_timeout_seconds=120,  # LOCAL PATCH (amu): was evening_max_runtime_sec (6000s) - a single hung THS connection could stall the whole run behind the egress proxy
             market_date=market_date,
         )
 
