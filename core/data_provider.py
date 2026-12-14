@@ -20,6 +20,7 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+from concurrent.futures import as_completed as _as_completed
 from concurrent.futures import TimeoutError as _FutureTimeoutError
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -323,10 +324,19 @@ class DataProviderManager:
             pref = "bj"
         else:
             pref = "sh" if symbol.startswith("6") else "sz"
-        return _call_with_retry(
+        df = _call_with_retry(
             lambda: ak.stock_zh_a_daily(symbol=f"{pref}{symbol}", adjust="qfq"),
             retries=3,
         )
+        # Canonical hist volume unit is lots （手）, matching Tencent/EM
+        # kline and the spot snapshot's volume_lots. AkShare's Sina daily
+        # volume is in shares （股）; without this, intraday vol_ratio
+        # (spot lots / hist MA) collapses by 100x whenever Tencent
+        # kline fails and history falls back to Sina (2026-12-14).
+        if df is not None and "volume" in df.columns:
+            df = df.copy()
+            df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / A_SHARE_SHARES_PER_LOT
+        return df
 
     def _fetch_hist_eastmoney(self, symbol: str, start: str, end: str) -> pd.DataFrame:
         return _call_with_retry(
@@ -1046,56 +1056,81 @@ class DataProviderManager:
         *,
         include_spot_fields: bool = False,
     ) -> List[dict]:
-        """Fetch Sina HQNode pages with per-request and whole-snapshot bounds."""
+        """Fetch Sina HQNode pages in parallel with per-page retries.
+
+        2026-12-13 stability fix: sequential paging meant one slow page
+        could time out the whole snapshot. Pages 1..64 are fetched with
+        8 workers, each page retried up to 3 times; failed pages are
+        logged and skipped, and the caller's quality checks judge the
+        resulting universe size.
+        """
+        deadline = time.monotonic() + SPOT_SINA_TOTAL_TIMEOUT_SEC
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Sina HQNode snapshot timed out after {SPOT_SINA_TOTAL_TIMEOUT_SEC:.0f}s"
+            )
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://finance.sina.com.cn/",
+        }
+
+        def fetch_page(page: int) -> list:
+            params = {
+                "page": str(page),
+                "num": "100",
+                "sort": "symbol",
+                "asc": "1",
+                "node": "hs_a",
+                "symbol": "",
+                "_s_r_a": "init",
+            }
+            last_exc: Exception | None = None
+            for i in range(3):
+                try:
+                    with httpx.Client(
+                        timeout=httpx.Timeout(connect=3.0, read=10.0, write=3.0, pool=3.0),
+                        headers=headers,
+                    ) as client:
+                        r = client.get(SINA_HQNODE_URL, params=params)
+                        r.raise_for_status()
+                        body = r.json()
+                    return body if isinstance(body, list) else []
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if i + 1 < 3:
+                        time.sleep(0.8 * (i + 1))
+            assert last_exc is not None
+            raise last_exc
+
+        pages: dict[int, list] = {}
+        with _ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {pool.submit(fetch_page, pg): pg for pg in range(1, 65)}
+            for fut in _as_completed(futures):
+                pg = futures[fut]
+                try:
+                    pages[pg] = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("sina_hqnode page %d failed: %s", pg, _sanitize_error(exc))
+                    pages[pg] = []
+
         out: List[dict] = []
         seen: set = set()
-        page = 1
-        deadline = time.monotonic() + SPOT_SINA_TOTAL_TIMEOUT_SEC
-
-        with httpx.Client(
-            timeout=httpx.Timeout(connect=3.0, read=8.0, write=3.0, pool=3.0),
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Referer": "https://finance.sina.com.cn/",
-            },
-        ) as client:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Sina HQNode snapshot timed out after {SPOT_SINA_TOTAL_TIMEOUT_SEC:.0f}s"
-                    )
-                params = {
-                    "page": str(page),
-                    "num": "100",
-                    "sort": "symbol",
-                    "asc": "1",
-                    "node": "hs_a",
-                    "symbol": "",
-                    "_s_r_a": "init",
-                }
-                request_timeout = httpx.Timeout(
-                    connect=min(3.0, remaining),
-                    read=min(8.0, remaining),
-                    write=min(3.0, remaining),
-                    pool=min(3.0, remaining),
+        for page in sorted(pages):
+            for item in pages[page]:
+                normalized = _normalize_sina_hqnode_item(
+                    item,
+                    include_spot_fields=include_spot_fields,
                 )
-                r = client.get(SINA_HQNODE_URL, params=params, timeout=request_timeout)
-                r.raise_for_status()
-                body = r.json()
-                if not isinstance(body, list) or not body:
-                    break
-
-                for item in body:
-                    normalized = _normalize_sina_hqnode_item(
-                        item,
-                        include_spot_fields=include_spot_fields,
-                    )
-                    if normalized is None or normalized["code"] in seen:
-                        continue
-                    seen.add(normalized["code"])
-                    out.append(normalized)
-                page += 1
+                if normalized is None or normalized["code"] in seen:
+                    continue
+                seen.add(normalized["code"])
+                out.append(normalized)
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Sina HQNode snapshot timed out after {SPOT_SINA_TOTAL_TIMEOUT_SEC:.0f}s"
+            )
+        if len(out) < 2500:
+            raise ValueError(f"Sina HQNode universe too small: {len(out)} rows")
         return out
 
     # ── get_gem_anchor_weights ─────────────────────────────────────────

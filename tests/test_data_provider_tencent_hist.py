@@ -238,7 +238,7 @@ class DataProviderTencentHistTests(unittest.TestCase):
 
     def test_sina_uses_bj_prefix_for_beijing_exchange_codes(self) -> None:
         manager = DataProviderManager(primary="sina", fallback="eastmoney")
-        expected = pd.DataFrame([{"date": "2026-07-14", "close": 20.73}])
+        expected = pd.DataFrame([{"date": "2026-07-14", "close": 20.73, "volume": 192409008.0}])
 
         with (
             patch("core.data_provider.time.sleep"),
@@ -247,7 +247,8 @@ class DataProviderTencentHistTests(unittest.TestCase):
         ):
             actual = manager._fetch_hist_sina("920821")
 
-        self.assertIs(actual, expected)
+        # Sina volume is shares; canonical hist volume is lots.
+        self.assertAlmostEqual(float(actual["volume"].iloc[0]), 1924090.08)
         fetch_daily.assert_called_once_with(symbol="bj920821", adjust="qfq")
 
 

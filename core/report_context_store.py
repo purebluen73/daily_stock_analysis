@@ -174,14 +174,43 @@ def _report_freshness_key(report_type, report):
     return (trade_date, generated_at, type_priority)
 
 
-def get_report_context_for_stock(store, code):
+MAX_REPORT_AGE_DAYS = 10
+
+
+def _report_is_fresh(report, today, max_age_days=MAX_REPORT_AGE_DAYS):
+    """A report may only pose as 'last night's report' while it is recent.
+
+    Without this guard a months-old watchlist report (e.g. trade_date
+    2026-05-24 still selected in Dec 2026) feeds stale price anchors to
+    intraday decisions and self-reflection. Ten calendar days covers
+    weekends and long holidays while rejecting genuinely stale reports.
+    Reports with no parseable date are treated as stale.
+    """
+    raw = str(report.get("trade_date") or report.get("generated_at") or "")[:10]
+    try:
+        report_date = datetime.strptime(raw, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    age_days = (today - report_date).days
+    return -1 <= age_days <= max_age_days
+
+
+def get_report_context_for_stock(store, code, today=None):
     latest = (store or {}).get("latest", {}) or {}
     code = str(code).strip()
+    if today is None:
+        today = datetime.now(SGT).date()
+    elif isinstance(today, str):
+        today = datetime.strptime(today, "%Y-%m-%d").date()
 
     watchlist_report = latest.get("watchlist") or {}
     evening_report = latest.get("evening_stock") or {}
     watchlist_ctx = (watchlist_report.get("stocks") or {}).get(code)
     evening_ctx = (evening_report.get("stocks") or {}).get(code)
+    if watchlist_ctx and not _report_is_fresh(watchlist_report, today):
+        watchlist_ctx = None
+    if evening_ctx and not _report_is_fresh(evening_report, today):
+        evening_ctx = None
 
     candidates = []
     if evening_ctx:

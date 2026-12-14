@@ -36,7 +36,7 @@ class ReportContextSelectionTests(unittest.TestCase):
             }
         }
 
-        ctx = get_report_context_for_stock(store, "600487")
+        ctx = get_report_context_for_stock(store, "600487", today="2026-06-18")
 
         self.assertEqual(ctx["selected_type"], "evening_stock")
         self.assertEqual(ctx["selected"]["name"], "fresh evening")
@@ -57,10 +57,45 @@ class ReportContextSelectionTests(unittest.TestCase):
             }
         }
 
-        ctx = get_report_context_for_stock(store, "600487")
+        ctx = get_report_context_for_stock(store, "600487", today="2026-06-18")
 
         self.assertEqual(ctx["selected_type"], "watchlist")
         self.assertEqual(ctx["selected"]["name"], "watchlist")
+
+
+    def test_stale_watchlist_only_is_not_selected_as_last_night(self):
+        store = {
+            "latest": {
+                "evening_stock": None,
+                "watchlist": {
+                    "trade_date": "2026-05-24",
+                    "generated_at": "2026-05-24 05:31:26",
+                    "stocks": {"600487": _stock("stale watchlist")},
+                },
+            }
+        }
+
+        ctx = get_report_context_for_stock(store, "600487", today="2026-12-11")
+
+        self.assertEqual(ctx["selected_type"], "")
+        self.assertEqual(ctx["selected"], {})
+        self.assertEqual(ctx["watchlist"], {})
+
+    def test_pre_holiday_report_within_age_window_still_selected(self):
+        store = {
+            "latest": {
+                "evening_stock": {
+                    "trade_date": "2026-06-17",
+                    "generated_at": "2026-06-17 23:45:07",
+                    "stocks": {"600487": _stock("pre-holiday evening", "HOLD")},
+                },
+                "watchlist": None,
+            }
+        }
+
+        ctx = get_report_context_for_stock(store, "600487", today="2026-06-26")
+
+        self.assertEqual(ctx["selected_type"], "evening_stock")
 
 
 if __name__ == "__main__":

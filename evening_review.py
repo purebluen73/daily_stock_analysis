@@ -355,7 +355,7 @@ SYSTEM_PROMPT = (
     "同一只股票只能在一个题材语境下出现一次，禁止跨段重复罗列。\n"
     "明日观察只写触发条件，不再给出第二轮横向股票清单（容量锚/情绪锚/观察池/备选池）。\n"
     "次日轮动候选按盯盘2+1结构输出，每个概念最多3只票。\n"
-    "禁止使用开场白\"嗨，大家好。\"及免责声明段落。"
+    "禁止使用开场白\"嗨，大家好，\"及免责声明段落。"
 )
 
 
@@ -2276,8 +2276,12 @@ def validate_market_data_quality(market_data: dict[str, Any]) -> None:
 
 
 def validate_prompt_quality(user_prompt: str) -> None:
-    blocked_tokens = ("N/A", "暂无有效样本", "暂无有效板块样本")
+    # "N/A" must match as a standalone placeholder, not a substring
+    # (e.g. "VPN/AI" concept text must not false-positive).
+    blocked_tokens = ("暂无有效样本", "暂无有效板块样本")
     hits = [token for token in blocked_tokens if token in user_prompt]
+    if re.search(r"(?<![A-Za-z0-9])N/A(?![A-Za-z0-9])", user_prompt):
+        hits.append("N/A")
     if hits:
         raise RuntimeError(f"prompt quality gate failed: placeholder tokens found {hits}")
 

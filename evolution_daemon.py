@@ -143,8 +143,10 @@ def append_to_json(filepath, record):
 
 
 def is_trading_time():
-    """判断当前是否在 A 股交易时间内 (09:30-11:30, 13:00-15:00)"""
-    now = datetime.now()
+    """判断当前是否在 A 股交易时间内 (09:30-11:30, 13:00-15:00)
+    时区修正: 系统时区可能为 UTC，naive datetime.now() 会按 UTC 判断，
+    导致守护在交易时段内误判为未开盘。改用 Asia/Shanghai 时区。"""
+    now = datetime.now(tz=_TZ_SH) if _TZ_SH else datetime.now()
     if now.weekday() >= 5:  # 周末
         return False
     hour, minute = now.hour, now.minute
@@ -1112,9 +1114,10 @@ def run_daemon():
     total_awakened = 0
 
     while True:
-        now = datetime.now()
+        # 同 is_trading_time，用 Asia/Shanghai 判断 15:00 退出点
+        now = datetime.now(tz=_TZ_SH) if _TZ_SH else datetime.now()
         t = now.hour * 60 + now.minute
-        
+
         if t >= 15 * 60:
             logger.info("🛑 15:00 已到，今日盘中模拟结束")
             break
