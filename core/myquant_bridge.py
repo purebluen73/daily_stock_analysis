@@ -355,6 +355,9 @@ class MyQuantBridge:
             return None
         if self.dry_run:
             return []
+        return self._read_connected_rows(cmd)
+
+    def _read_connected_rows(self, cmd):
         try:
             return self._retry(cmd, self._query_rows, cmd)
         except Exception as error:
@@ -389,7 +392,9 @@ class MyQuantBridge:
             else:
                 if self.dry_run or self._live_unavailable or not (self._token and self._account_id):
                     raise self.BrokerStateUnavailable("Cannot verify the order route")
-                endpoints = [endpoint for endpoint in self._endpoint_candidates if self._route_key(endpoint) == route_key]
+                endpoints = self._route_endpoints(route_key)
+                if len(endpoints) != 1:
+                    raise self.BrokerStateUnavailable("Cannot identify the order route")
             for endpoint in endpoints:
                 try:
                     if not self._connected or endpoint != self._active_endpoint:
@@ -532,6 +537,9 @@ class MyQuantBridge:
         route = json.dumps([self._account_id, self._active_endpoint if endpoint is None else endpoint],
                            separators=(",", ":"))
         return hashlib.sha256(route.encode()).hexdigest()
+
+    def _route_endpoints(self, route_key):
+        return [endpoint for endpoint in self._endpoint_candidates if self._route_key(endpoint) == route_key]
 
     def _order_target_percent(self, code: str, percent: float) -> dict:
         # A zero target may close an existing STAR holding even if new STAR buys are disabled.
@@ -723,15 +731,45 @@ class MyQuantBridge:
             self._deadline = total_deadline
 
     def unresolved_orders(self, orders, *, positions=None):
-        if not orders or self.dry_run or not self.connect():
+        if not orders:
             return orders
-        current = self.get_orders()
-        reports = self.get_execution_reports()
-        states = _build_order_state_map(current or [], reports or [])
+        pending = list(orders)
+        self.last_stale_orders = pending
+        if self.dry_run or self._live_unavailable or not (self._token and self._account_id):
+            return orders
+        routes = [route for order in pending if isinstance(route := order.get("route_key"), str) and route]
+        if not routes:
+            return orders
+        if len(routes) == len(pending) and len(set(routes)) == 1:
+            target_route = routes[0]
+            endpoints = self._route_endpoints(target_route)
+            if len(endpoints) != 1:
+                return orders
+            [endpoint] = endpoints
+            if not self._connected or endpoint != self._active_endpoint:
+                try:
+                    self._connect_with_endpoint(endpoint)
+                    self._connected = True
+                    if positions is not None:
+                        # Refresh the supplied weights on the newly bound route.
+                        positions = self._get_broker_positions(route_key=target_route)
+                except Exception as error:
+                    self._connected = False
+                    logger.warning("[MQ] Order route verification failed: %s", self._safe_error(error))
+                    return orders
+        elif not self.connect():
+            return orders
+
         route_key = self._route_key()
+        current = self._read_connected_rows("get_orders")
+        reports = self._read_connected_rows("get_execution_reports")
+        if self._route_key() != route_key or (current is None and reports is None):
+            return orders
+        states = _build_order_state_map(current or [], reports or [])
         unresolved = []
-        for order in orders:
-            if order.get("route_key", route_key) != route_key:
+        for order in pending:
+            order_route = order.get("route_key")
+            if not isinstance(order_route, str) or order_route != route_key:
                 unresolved.append(order)
                 continue
             state = states.get(str(order.get("order_id", "")), _order_state(order))

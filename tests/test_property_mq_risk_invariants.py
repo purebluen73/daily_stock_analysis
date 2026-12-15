@@ -432,6 +432,169 @@ class MQProperties(unittest.TestCase):
             self.assertEqual(handler._last_upload_time, 0)
             api.order_target_percent.assert_not_called()
 
+    def test_legacy_order_with_unmapped_route_preserves_write_barrier(self):
+        weights = {"600001": 0.0625}
+        filled = {"order_id": "legacy-1", "status": "filled"}
+        for route in ({}, {"route_key": ""}, {"route_key": "   "}, {"route_key": "0" * 64}):
+            for endpoint in (LIVE["MQ_ENDPOINT"], LIVE["MQ_ENDPOINT_CANDIDATES"]):
+                with self.subTest(route=route, endpoint=endpoint):
+                    def bind(candidate):
+                        if candidate != endpoint:
+                            raise TimeoutError("offline fixture endpoint")
+
+                    api = fake_native(
+                        set_endpoint=Mock(side_effect=bind), get_orders=Mock(return_value=[filled]),
+                        get_positions=Mock(return_value=[{"symbol": "SHSE.600001", "weight": weights["600001"]}]),
+                    )
+                    pending = {"order_id": "legacy-1", "code": "600001", "target_percent": weights["600001"]} | route
+                    with self.native(api):
+                        handler = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+                        handler.intended_positions = {"600001": {"target_weight": weights["600001"]}}
+                        handler.stale_orders = [pending]
+                        handler._save_state()
+
+                        restarted = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+                        if route:
+                            self.assertIsNone(restarted.bridge.pull_positions(route_key=route["route_key"]))
+                        self.assertEqual(restarted.reconcile(), "PULL_FAILED" if route else "LOCAL_STALE")
+                        restarted.flush_pending_signals()
+                        self.assertEqual(restarted.broker_snapshot, {} if route else weights)
+                        if route:
+                            api.set_endpoint.assert_not_called()
+                            api.get_positions.assert_not_called()
+                        else:
+                            self.assertEqual(restarted.bridge._active_endpoint, endpoint)
+                        self.assertEqual(restarted.stale_orders, [pending])
+                        self.assertEqual(json.loads(restarted._state_path.read_bytes())["stale_orders"], [pending])
+                        api.order_target_percent.assert_not_called()
+
+    def test_settlement_timeout_orders_require_the_submission_endpoint_after_restart(self):
+        primary, backup = LIVE["MQ_ENDPOINT"], LIVE["MQ_ENDPOINT_CANDIDATES"]
+        config = dict(LIVE, MQ_ORDER_SETTLEMENT_TIMEOUT_SEC=2)
+        for action in ("BUY", "SELL"):
+            for submission in (primary, backup):
+                with self.subTest(action=action, submission=submission):
+                    data = self.root / f"settlement-{action}-{submission}" / "data"
+                    data.mkdir(parents=True)
+                    self.write(data.parent / ".nav_state.json", self.nav)
+                    holding = [{"symbol": "SHSE.600001", "weight": 0.0625, "account_id": self.account_id}]
+                    before, target = ([], holding) if action == "BUY" else (holding, [])
+                    target_weights = {"600001": 0.0625} if action == "BUY" else {}
+                    pending_ack = {"order_id": "pending-1", "status": "pending"}
+                    filled = dict(pending_ack, status="filled")
+                    unavailable = {primary} if submission == backup else set()
+                    current = None
+                    settling = True
+                    submission_matches = False
+                    tick = 1.0
+                    api = fake_native()
+
+                    def bind(endpoint):
+                        nonlocal current
+                        current = endpoint
+
+                    def orders(*_args, **_kwargs):
+                        if current in unavailable:
+                            raise TimeoutError("offline order fixture")
+                        return [pending_ack if settling else filled] if api.order_target_percent.called else []
+
+                    def positions(*_args, **_kwargs):
+                        if current in unavailable:
+                            raise TimeoutError("offline position fixture")
+                        return before if settling or current == submission and not submission_matches else target
+
+                    def submit(symbol, weight, **_kwargs):
+                        self.assertEqual(current, submission)
+                        self.assertEqual((symbol, weight), ("SHSE.600001", target_weights.get("600001", 0)))
+                        return pending_ack
+
+                    def advance(seconds):
+                        nonlocal tick
+                        tick += seconds
+
+                    api.set_endpoint.side_effect = bind
+                    api.get_orders.side_effect = orders
+                    api.get_positions.side_effect = positions
+                    api.order_target_percent.side_effect = submit
+                    with self.native(api), patch.multiple(myquant_bridge.time, monotonic=lambda: tick, sleep=advance):
+                        handler = MQSignalHandler(config, MyQuantBridge(config), data_dir=data)
+                        if action == "SELL":
+                            self.assertTrue(handler.process_signal("600001", "BUY", 95, 10))
+                        self.assertTrue(handler.process_signal("600001", action, 95, 10))
+                        handler.flush_pending_signals()
+                        saved = json.loads(handler._state_path.read_bytes())
+                        stale = saved["stale_orders"]
+                        [pending] = stale
+                        self.assertEqual(stale, handler.stale_orders)
+                        self.assertEqual(pending["order_id"], pending_ack["order_id"])
+                        self.assertEqual(pending["status"], "pending")
+                        self.assertEqual(pending["elapsed_sec"], config["MQ_ORDER_SETTLEMENT_TIMEOUT_SEC"])
+                        self.assertEqual(pending["route_key"], handler.bridge._route_key(submission))
+                        self.assertNotIn("expected_weights", pending)
+                        self.assertEqual(saved["last_upload_time"], 0)
+                        api.order_target_percent.assert_called_once()
+
+                        settling = False
+                        unavailable = {submission}
+                        alternate = MyQuantBridge(config)
+                        self.assertEqual(alternate.pull_positions(), target_weights)
+                        self.assertEqual(alternate.get_orders(), [filled])
+                        self.assertNotEqual(alternate._active_endpoint, submission)
+
+                        restarted = MQSignalHandler(config, MyQuantBridge(config), data_dir=data)
+                        self.assertEqual(restarted.reconcile(), "PULL_FAILED")
+                        restarted.flush_pending_signals()
+                        self.assertEqual(restarted.stale_orders, stale)
+                        self.assertEqual(json.loads(restarted._state_path.read_bytes())["stale_orders"], stale)
+
+                        api.set_endpoint.reset_mock()
+                        direct = MyQuantBridge(config)
+                        self.assertEqual(direct.unresolved_orders(stale, positions=target_weights), stale)
+                        self.assertEqual(direct.last_stale_orders, stale)
+                        api.set_endpoint.assert_called_once_with(submission)
+                        api.order_target_percent.assert_called_once()
+
+                        unavailable.clear()
+                        self.assertEqual(alternate.unresolved_orders(stale, positions=target_weights), stale)
+                        self.assertEqual(alternate._active_endpoint, submission)
+                        submission_matches = True
+                        api.set_endpoint.reset_mock()
+                        direct = MyQuantBridge(config)
+                        self.assertEqual(direct.unresolved_orders(stale, positions=target_weights), [])
+                        self.assertEqual(direct.last_stale_orders, [])
+                        api.set_endpoint.assert_called_once_with(submission)
+
+                        self.assertEqual(restarted.reconcile(), "MATCH")
+                        self.assertEqual(restarted.stale_orders, [])
+                        restarted.flush_pending_signals()
+                        self.assertEqual(restarted._last_uploaded_weights, target_weights)
+                        self.assertFalse(restarted._dirty)
+                        api.order_target_percent.assert_called_once()
+
+    def test_unmapped_acknowledgement_routes_skip_broker_probes(self):
+        api = fake_native()
+        with self.native(api):
+            bridge = MyQuantBridge(LIVE)
+            legacy = {"order_id": "legacy-1"}
+            invalid = [legacy, *(dict(legacy, route_key=key) for key in ("", None, 5, []))]
+            for orders in (invalid, [dict(legacy, route_key="0" * 64)]):
+                self.assertIs(bridge.unresolved_orders(orders), orders)
+                self.assertEqual(bridge.last_stale_orders, orders)
+        api.set_endpoint.assert_not_called()
+        api.get_orders.assert_not_called()
+
+    def test_mixed_acknowledgement_routes_resolve_only_the_active_route(self):
+        filled = [{"order_id": order_id, "status": "filled"} for order_id in ("primary", "backup", "legacy")]
+        api = fake_native(get_orders=Mock(return_value=filled))
+        with self.native(api):
+            bridge = MyQuantBridge(LIVE)
+            primary = dict(filled[0], status="pending", route_key=bridge._route_key(LIVE["MQ_ENDPOINT"]))
+            backup = dict(filled[1], status="pending", route_key=bridge._route_key(LIVE["MQ_ENDPOINT_CANDIDATES"]))
+            legacy = dict(filled[2], status="pending")
+            self.assertEqual(bridge.unresolved_orders([backup, primary, legacy]), [backup, legacy])
+            self.assertEqual(bridge.last_stale_orders, [backup, legacy])
+        api.set_endpoint.assert_called_once_with(LIVE["MQ_ENDPOINT"])
+
     def test_raw_sina_boolean_price_cannot_authorize_live_buy_or_stop_loss(self):
         for held in (False, True):
             for index, raw_price in enumerate((True, False, None, 1, "1.0")):
