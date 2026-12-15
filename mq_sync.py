@@ -9,12 +9,9 @@ from datetime import datetime
 from pathlib import Path
 
 from core.config_loader import load_runtime_config
-from core.mq_signal_handler import MQSignalHandler, _normalized_weights
+from core.mq_signal_handler import MQSignalHandler
 from core.myquant_bridge import MyQuantBridge, _execution_day, confirmed_buy_fills, normalize_security_code
-from core.risk_control import (
-    configured_flag, daily_nav_return, finite_number, market_date, previous_close_nav,
-    read_risk_json, write_json_snapshot,
-)
+from core.risk_control import configured_flag, market_date, read_risk_json, sample_nav, write_json_snapshot
 from core.trading_calendar import MARKET_TZ
 
 logger = logging.getLogger(__name__)
@@ -48,27 +45,23 @@ def cmd_pull(config: dict) -> bool:
         if getattr(bridge, "_live_unavailable", False) or not bridge.connect():
             logger.error("[mq_sync] Broker connection unavailable")
             return False
-        trades = bridge.pull_trades()
-        positions = _normalized_weights(bridge.pull_positions())
-        if trades is None or positions is None:
-            logger.error("[mq_sync] Broker sync incomplete: trades or positions unavailable")
-            return False
         today = market_date()
         handler = MQSignalHandler(config, bridge, data_dir=data)
-        handler.load_state()
-        handler.backfill_execution_prices(trades, day=today, save=False)
-        handler._record_broker_snapshot(positions)
-        handler._save_state()
+        snapshot = handler.sync_broker_snapshot(day=today)
+        if snapshot is None:
+            logger.error("[mq_sync] Broker sync incomplete: portfolio, trades or positions unavailable")
+            return False
+        trades, positions = snapshot
         write_json_snapshot(data / "mq_execution_report.json", {
             "date": today.isoformat(), "pull_time": _timestamp(), "trades": trades,
         })
         logger.info("[mq_sync] Saved %d execution reports and %d broker positions", len(trades), len(positions))
-        return True
     except (OSError, ValueError, TypeError, MyQuantBridge.BrokerStateUnavailable) as error:
         logger.error("[mq_sync] Broker sync failed: %s", type(error).__name__)
         return False
     finally:
-        _sample_nav(bridge, data)
+        nav_ok = sample_nav(bridge, data, str(config.get("MQ_ACCOUNT_ID") or "").strip())
+    return nav_ok
 
 
 def cmd_enrich(config: dict) -> bool:
@@ -120,59 +113,12 @@ def cmd_enrich(config: dict) -> bool:
         return False
 
 
-def _sample_nav(bridge, data) -> bool:
-    today = market_date()
-    day = today.isoformat()
-    state_path, history_path = data.parent / ".nav_state.json", data / "mq_nav_history.json"
-    state = read_risk_json(state_path)
-    state = state if isinstance(state, dict) and not state.get("dry_run") else {}
-    try:
-        available = not getattr(bridge, "_live_unavailable", False) and bridge.connect()
-        nav = finite_number(bridge.get_nav(), text=True) if available else None
-    except Exception:
-        nav = None
-    try:
-        if nav is None or nav <= 0:
-            count = state.get("consecutive_failures")
-            failures = count + 1 if state.get("status") == "fail" and type(count) is int and count >= 0 else 1
-            same_day = state.get("date") == day
-            write_json_snapshot(state_path, {
-                "status": "fail", "date": day, "nav": state.get("nav") if same_day else None,
-                "prev_nav": state.get("prev_nav") if same_day else None,
-                "daily_return_pct": state.get("daily_return_pct") if same_day else None,
-                "consecutive_failures": failures,
-            })
-            log = logger.warning if failures >= 3 else logger.info
-            log("[mq_sync] NAV unavailable (%d consecutive failures)", failures)
-            return False
-
-        history = read_risk_json(history_path)
-        previous = previous_close_nav(history, today) if isinstance(history, list) else None
-        if previous is None and state.get("date") == day:
-            previous = finite_number(state.get("prev_nav"), text=True)
-        write_json_snapshot(state_path, {
-            "status": "ok", "date": day, "nav": nav, "prev_nav": previous,
-            "daily_return_pct": daily_nav_return(nav, previous), "consecutive_failures": 0,
-        })
-        if not isinstance(history, list):
-            if history_path.exists():
-                logger.error("[mq_sync] NAV history unreadable")
-                return False
-            history = []
-        write_json_snapshot(history_path, [*history, {"date": day, "nav": nav, "timestamp": _timestamp()}])
-        logger.info("[mq_sync] NAV sampled")
-        return True
-    except (OSError, ValueError, TypeError) as error:
-        logger.error("[mq_sync] NAV update failed: %s", type(error).__name__)
-        return False
-
-
 def cmd_nav(config: dict) -> bool:
     bridge = MyQuantBridge(config)
     if _simulation(config, bridge):
         logger.info("[mq_sync] Simulation skipped broker NAV sync")
         return True
-    return _sample_nav(bridge, _data_dir())
+    return sample_nav(bridge, _data_dir(), str(config.get("MQ_ACCOUNT_ID") or "").strip())
 
 
 def cmd_probe(config: dict) -> bool:

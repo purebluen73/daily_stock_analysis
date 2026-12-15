@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 from core import trading_calendar
 from core.config_loader import load_runtime_config
-from core.data_provider import get_provider
+from core.data_provider import SPOT_CACHE_MAX_AGE_SEC, get_provider
 from core.llm_runtime import llm_completion_options
 from core.price_limit import DEFAULT_LIMIT_TOLERANCE_PCT
 from core.report_context_store import get_report_context_for_stock, load_report_context
@@ -611,12 +611,15 @@ def _update_mq_ranks(handler, ranker, ranks_done, current_rank, now, can_act, st
             stock_memory = load_json(DATA_DIR / "stock_memory.json", {}) or {}
             if not can_act():
                 break
-            current_rank = ranker.rank(
+            ranked = ranker.rank(
                 stocks, stock_data, handler.intended_positions,
                 stock_memory, rank_context, cycle_id=rank_id,
             )
+            if not can_act():
+                break
+            current_rank = ranked
             ranks_done.add(rank_id)
-            if current_rank and can_act():
+            if current_rank:
                 handler.process_hold_assessments(current_rank)
                 logger.info("[MQ] %s rank ready: buy=%d hold=%d", rank_id, len(current_rank.get("buy_candidates", [])),
                             len(current_rank.get("hold_assessments", [])))
@@ -694,6 +697,7 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
             time.sleep(min(60, seconds_to_close()))
             continue
         cycle += 1
+        quote_started = market_time()
         try:
             result = get_provider().get_spot_snapshot()
             frame = result.data if result.ok else None
@@ -707,8 +711,17 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
             continue
         now = market_time()
 
-        if handler and ranker:
-            rank_result = _update_mq_ranks(handler, ranker, ranks_done, rank_result, now, can_act, stocks, frame, history, context)
+        def can_use_mq_quotes():
+            if (not can_act() or result.stale or result.provider != "sina"
+                    or result.granularity != "realtime"):
+                return False
+            checked = market_time()
+            age = (checked - quote_started).total_seconds()
+            return checked.date() == quote_started.date() and 0 <= age < SPOT_CACHE_MAX_AGE_SEC
+
+        if handler and ranker and can_use_mq_quotes():
+            rank_result = _update_mq_ranks(handler, ranker, ranks_done, rank_result, now, can_use_mq_quotes,
+                                           stocks, frame, history, context)
         if handler and can_act():
             try:
                 signal = _load_herd_signal()
@@ -719,7 +732,6 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
             except Exception:
                 logger.exception("[Herd] process failed")
 
-        # Stale quotes still follow the existing MQ paths. Simulated orders need current evidence.
         quotes = {} if result.stale else _simulation_quotes(frame)
         matched_quotes = evaluated_stocks = awakened = 0
         library = load_json(DATA_DIR / "pattern_library.json", {})
@@ -766,7 +778,7 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
                                               observed, bundle, patterns, config, settings, now, remaining)
                 if not can_act():
                     break
-                if handler:
+                if handler and can_use_mq_quotes():
                     try:
                         changed = handler.process_signal(
                             code=code, action=decision["action"], confidence=decision["confidence"],
@@ -795,7 +807,7 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
 
         if handler and can_act():
             try:
-                prices = _extract_latest_prices(frame, list(handler.intended_positions))
+                prices = _extract_latest_prices(frame, handler.intended_positions) if can_use_mq_quotes() else {}
                 if can_act():
                     exited = handler.check_auto_exit(lambda codes: {code: prices[code] for code in codes if code in prices})
                     if exited:

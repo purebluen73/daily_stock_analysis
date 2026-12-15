@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -35,9 +35,14 @@ class MQProperties(unittest.TestCase):
         self.data = self.root / "data"
         self.data.mkdir()
         self.nav_state = self.root / ".nav_state.json"
-        self.nav = {"status": "ok", "date": DAY.isoformat(), "nav": 1000, "prev_nav": 1000}
+        self.clock = datetime(2026, 12, 15, 10, 30, tzinfo=risk_control.MARKET_TZ)
+        self.account_id = LIVE["MQ_ACCOUNT_ID"]
+        self.nav = {"status": "ok", "date": DAY.isoformat(), "account_id": self.account_id,
+                    "nav": 1000, "prev_nav": 1000, "cum_inout": 0, "prev_cum_inout": 0,
+                    "timestamp": self.clock.isoformat()}
         self.enterContext(patch.multiple(myquant_bridge, BASE_DIR=self.root, market_date=lambda: DAY))
-        self.enterContext(patch.object(mq_signal_handler, "market_date", return_value=DAY))
+        self.enterContext(patch.multiple(mq_signal_handler, market_date=lambda: DAY, market_now=lambda: self.clock))
+        self.enterContext(patch.object(risk_control, "market_now", side_effect=lambda: self.clock))
         self.enterContext(patch.multiple(mq_sync, DATA_DIR=self.data, market_date=lambda: DAY))
         self.write(self.nav_state, self.nav)
 
@@ -220,6 +225,135 @@ class MQProperties(unittest.TestCase):
             self.assertFalse(restarted._dirty)
             target.assert_called_once()
 
+    def test_snapshot_mismatch_and_sync_contention_preserve_write_barrier(self):
+        api = fake_native()
+        with self.native(api):
+            handler = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+            parallel = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+
+            def simulate_ack(*_args, **_kwargs):
+                persisted = json.loads(handler._state_path.read_bytes())
+                self.assertEqual(persisted["stale_orders"][0]["order_id"], "")
+                with patch.object(mq_sync, "sample_nav", return_value=True):
+                    self.assertFalse(mq_sync.cmd_pull(LIVE))
+                with self.assertRaises(BlockingIOError):
+                    parallel.flush_pending_signals()
+                self.assertEqual(persisted, json.loads(handler._state_path.read_bytes()))
+                return {"order_id": "fixture-filled", "status": "filled"}
+
+            api.order_target_percent.side_effect = simulate_ack
+            self.assertTrue(handler.process_signal("600001", "BUY", 95, 10))
+            handler.flush_pending_signals()
+            self.assertTrue(handler._dirty)
+            self.assertEqual(handler._last_upload_time, 0)
+            self.assertEqual(handler._last_uploaded_weights, {})
+            self.assertEqual(handler.stale_orders[0]["expected_weights"], {"600001": 0.0625})
+            parallel.reconcile()
+            parallel.flush_pending_signals()
+            api.get_positions.return_value = [{"symbol": "SHSE.600001", "weight": 0.03}]
+            parallel.reconcile()
+            parallel.flush_pending_signals()
+            self.assertTrue(parallel._dirty)
+            api.order_target_percent.assert_called_once()
+
+            api.get_positions.return_value = [{"symbol": "SHSE.600001", "weight": 0.061}]
+            self.assertEqual(parallel.reconcile(), "MATCH")
+            self.assertEqual(parallel.stale_orders, [])
+            self.assertEqual(handler.reconcile(), "MATCH")
+            self.assertEqual(handler.stale_orders, [])
+            handler.flush_pending_signals()
+            self.assertFalse(handler._dirty)
+            api.order_target_percent.assert_called_once()
+
+    def test_post_submit_disk_error_reloads_persisted_unknown_ack_before_retry(self):
+        api = fake_native()
+        with self.native(api):
+            handler = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+            self.assertTrue(handler.process_signal("600001", "BUY", 95, 10))
+            writes = 0
+
+            def write(path, state, **kw):
+                nonlocal writes
+                writes += 1
+                if writes == 2:
+                    raise OSError("fixture failed to persist broker snapshot")
+                risk_control.write_json_snapshot(path, state, **kw)
+
+            with patch.object(mq_signal_handler, "write_json_snapshot", side_effect=write):
+                with self.assertRaises(OSError):
+                    handler.flush_pending_signals()
+
+            handler.flush_pending_signals()
+            self.assertTrue(handler._dirty)
+            self.assertEqual(handler.stale_orders, json.loads(handler._state_path.read_bytes())["stale_orders"])
+            self.assertNotIn("expected_weights", handler.stale_orders[0])
+            api.order_target_percent.assert_called_once()
+
+    def test_live_state_reloads_under_lock_and_simulation_uses_separate_portfolio(self):
+        with self.native(fake_native()):
+            first = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+            second = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+            second.load_state()
+            self.assertTrue(first.process_signal("600001", "BUY", 95, 10))
+            self.assertTrue(second.process_signal("000001", "BUY", 95, 10))
+            self.assertEqual(set(second.intended_positions), {"600001", "000001"})
+            before = first._state_path.read_bytes()
+            dry = MQSignalHandler({}, MyQuantBridge({}), data_dir=self.data)
+            dry.load_state()
+            self.assertEqual(dry.intended_positions, {})
+            self.assertTrue(dry.process_signal("600002", "BUY", 95, 10))
+            self.assertEqual(first._state_path.read_bytes(), before)
+
+            other = dict(LIVE, MQ_ACCOUNT_ID="offline-other")
+            displaced = MQSignalHandler(other, MyQuantBridge(other), data_dir=self.data)
+            displaced.load_state()
+            self.assertFalse(displaced.process_signal("000002", "BUY", 95, 10))
+            self.assertEqual(first._state_path.read_bytes(), before)
+
+    def test_daily_loss_rejects_unknown_or_incomparable_account_snapshots(self):
+        for changes in ({"account_id": "offline-other"}, {"account_id": ""},
+                        {"status": "fail", "consecutive_failures": 1},
+                        {"cum_inout": None}, {"cum_inout": 200},
+                        {"prev_cum_inout": None}, {"nav": None}):
+            with self.subTest(changes=changes):
+                self.assertTrue(risk_control.evaluate_daily_loss_guard(
+                    LIVE, self.nav | changes, False, today=DAY))
+        base = {"date": "2026-12-14", "nav": 1000, "account_id": self.account_id,
+                "timestamp": "2026-12-14T15:10:00+08:00", "cum_inout": 2}
+        prior = risk_control.previous_close_nav_sample([
+            base,
+            base | {"timestamp": "2026-12-14T14:59:59+08:00", "nav": 1100},
+            base | {"account_id": "offline-other", "nav": 1200},
+            base | {"timestamp": "2026-12-14T15:10:00", "nav": 1300},
+        ], DAY, self.account_id)
+        self.assertEqual(prior, base)
+
+    def test_intraday_nav_refresh_fails_closed_with_comparable_close_required(self):
+        self.nav_state.unlink()
+        self.write(self.data / "mq_nav_history.json", [
+            {"date": "2026-12-14", "nav": 1000, "account_id": self.account_id,
+             "timestamp": "2026-12-14T15:10:00+08:00", "cum_inout": 0},
+        ])
+        api = fake_native(get_cash=Mock(return_value={"nav": 1000, "cum_inout": 0}))
+        with self.native(api):
+            handler = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+            self.assertTrue(handler.process_signal("600001", "BUY", 95, 10))
+            self.assertEqual(api.get_cash.call_count, 1)
+            self.clock += timedelta(seconds=299)
+            self.assertTrue(handler.process_signal("000001", "BUY", 95, 10))
+            self.assertEqual(api.get_cash.call_count, 1)
+            self.clock += timedelta(seconds=1)
+            api.get_cash.return_value = None
+            self.assertFalse(handler.process_signal("600002", "BUY", 95, 10))
+            self.assertEqual(api.get_cash.call_count, 2)
+            self.assertEqual(json.loads(self.nav_state.read_bytes())["status"], "fail")
+            self.assertFalse(handler.process_signal("600002", "BUY", 95, 10))
+            self.assertEqual(api.get_cash.call_count, 2)
+            self.clock += timedelta(seconds=300)
+            api.get_cash.return_value = {"nav": 1000, "cum_inout": 3}
+            self.assertFalse(handler.process_signal("600002", "BUY", 95, 10))
+            api.order_target_percent.assert_not_called()
+
     def test_caps_money_conservation_and_dry_run_write_isolation(self):
         rng = random.Random(41092)
         with patch.object(myquant_bridge, "_subprocess_sdk_call") as sdk:
@@ -264,23 +398,26 @@ class MQProperties(unittest.TestCase):
     def test_black_swan_and_daily_loss_only_allow_verified_reduction(self):
         for reason in ("black_swan", "daily_loss", "unknown"):
             with self.subTest(reason=reason):
-                self.write(self.nav_state, self.nav)
+                data = self.root / reason / "data"
+                data.mkdir(parents=True)
+                nav_state = data.parent / ".nav_state.json"
+                self.write(nav_state, self.nav)
                 config = dict(LIVE)
                 api = fake_native()
                 api.get_positions.side_effect = lambda *_: [] if api.order_target_percent.called else [
                     {"code": "600001", "weight": 0.1},
                 ]
                 with self.native(api):
-                    handler = MQSignalHandler(config, MyQuantBridge(config), data_dir=self.data)
+                    handler = MQSignalHandler(config, MyQuantBridge(config), data_dir=data)
                     self.assertTrue(handler.process_signal("600001", "BUY", 90, 10))
                     self.assertTrue(handler.process_signal("000001", "BUY", 90, 10))
                     self.assertTrue(handler.process_signal("600001", "SELL", 0, 0))
                     if reason == "black_swan":
                         config["RISK_BLACK_SWAN_SWITCH"] = "yes"
                     if reason == "daily_loss":
-                        self.write(self.nav_state, self.nav | {"nav": 970, "daily_return_pct": -3})
+                        self.write(nav_state, self.nav | {"nav": 970, "daily_return_pct": -3})
                     if reason == "unknown":
-                        self.nav_state.unlink()
+                        nav_state.unlink()
 
                     self.assertFalse(handler.process_signal("000001", "BUY", 95, 10))
                     self.assertFalse(handler.process_signal("600005", "BUY", 95, 10))
@@ -305,15 +442,14 @@ class MQProperties(unittest.TestCase):
         for loss, blocked in ((2.999, False), (3.0, True), (3.001, True)):
             for dry in (False, True):
                 state = self.nav | {"nav": 1000 - loss * 10}
-                self.assertIs(evaluate({}, state, None, dry, today=DAY), blocked)
+                self.assertIs(evaluate(LIVE, state, dry, today=DAY), blocked)
         for state in (None, {}, {"status": "unknown"}, self.nav | {"date": "2026-12-14"},
                       self.nav | {"status": "fail", "consecutive_failures": 3}):
-            self.assertTrue(evaluate({}, state, None, False, today=DAY))
-        self.assertFalse(evaluate({}, None, None, True, today=DAY))
-        self.assertFalse(evaluate({}, self.nav | {"status": "fail", "consecutive_failures": 2}, None, False, today=DAY))
-        self.assertTrue(evaluate({}, {"status": "fail", "consecutive_failures": 3}, None, True, today=DAY))
-        self.assertTrue(evaluate({}, self.nav | {"prev_nav": None, "nav": 960},
-                                 [{"date": "2026-12-14", "nav": 1000}], False, today=DAY))
+            self.assertTrue(evaluate(LIVE, state, False, today=DAY))
+        self.assertFalse(evaluate({}, None, True, today=DAY))
+        self.assertTrue(evaluate(LIVE, self.nav | {"status": "fail", "consecutive_failures": 2}, False, today=DAY))
+        self.assertTrue(evaluate({}, {"status": "fail", "consecutive_failures": 3}, True, today=DAY))
+        self.assertTrue(evaluate(LIVE, self.nav | {"prev_nav": None, "nav": 960}, False, today=DAY))
 
     def test_invalid_quotes_confidence_and_symbols_never_create_price_based_orders(self):
         bridge = Mock(dry_run=True, _live_unavailable=False)
@@ -402,7 +538,8 @@ class MQProperties(unittest.TestCase):
         history = self.data / "mq_nav_history.json"
         portfolio = self.data / "mq_portfolio_state.json"
         self.write(execution, {"trades": [{"code": "600001"}]})
-        self.write(history, [{"date": "2026-12-14", "nav": 1000}])
+        self.write(history, [{"date": "2026-12-14", "nav": 1000, "account_id": self.account_id,
+                              "timestamp": "2026-12-14T15:10:00+08:00", "cum_inout": 0}])
         self.write(portfolio, {"broker_snapshot": {"600001": 0.2}})
         originals = {path: path.read_bytes() for path in (execution, history, portfolio, self.nav_state)}
         dry_config = dict(LIVE, MQ_DRY_RUN=True)
@@ -415,7 +552,7 @@ class MQProperties(unittest.TestCase):
         bridge.connect.return_value = True
         bridge.pull_trades.return_value = []
         bridge.pull_positions.return_value = None
-        bridge.get_nav.return_value = None
+        bridge.get_nav_sample.return_value = None
         with patch.object(mq_sync, "MyQuantBridge", return_value=bridge), patch("sys.stdout", io.StringIO()):
             self.assertFalse(mq_sync.cmd_pull(LIVE))
             self.assertFalse(mq_sync.cmd_probe(LIVE))
@@ -425,9 +562,9 @@ class MQProperties(unittest.TestCase):
             self.assertEqual({path: path.read_bytes() for path in (execution, history, portfolio)},
                              {path: originals[path] for path in (execution, history, portfolio)})
             bridge.pull_positions.return_value = {}
-            self.assertTrue(mq_sync.cmd_pull(LIVE))
+            self.assertFalse(mq_sync.cmd_pull(LIVE))
             self.assertEqual(json.loads(self.nav_state.read_bytes())["consecutive_failures"], 4)
-            bridge.get_nav.return_value = 960
+            bridge.get_nav_sample.return_value = {"nav": 960, "cum_inout": 0}
             self.assertTrue(mq_sync.cmd_pull(LIVE))
         state = json.loads(self.nav_state.read_bytes())
         self.assertEqual((state["status"], state["daily_return_pct"], state["consecutive_failures"]), ("ok", -4.0, 0))

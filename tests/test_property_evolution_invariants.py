@@ -100,7 +100,7 @@ class TradingInvariants(unittest.TestCase):
                 def fetch():
                     if stage == "quotes":
                         cross_close()
-                    return SimpleNamespace(ok=True, stale=False, data=frame)
+                    return SimpleNamespace(ok=True, stale=False, data=frame, provider="sina", granularity="realtime")
 
                 def rank(*args, **kwargs):
                     if stage == "rank":
@@ -137,6 +137,40 @@ class TradingInvariants(unittest.TestCase):
                 handler.check_auto_exit.assert_not_called()
                 handler.flush_pending_signals.assert_not_called()
                 save.assert_not_called()
+
+    def test_mq_ignores_cached_and_expired_quotes_but_evaluates_holding_timeout(self):
+        frame = pd.DataFrame({"代码": [CODE], "最新价": [5.0]})
+        for stale, elapsed, expected in ((True, 0, {}), (False, 301, {}), (False, 10, {CODE: 5.0})):
+            with self.subTest(stale=stale, elapsed=elapsed):
+                now = CLOCK + timedelta(hours=10)
+                seen = []
+                provider = SimpleNamespace(ok=True, stale=stale, data=frame,
+                                           provider="cache" if stale else "sina", granularity="realtime")
+
+                def herd(_snapshot):
+                    nonlocal now
+                    now += timedelta(seconds=elapsed)
+                    return []
+
+                def auto_exit(fetch_prices):
+                    seen.append(fetch_prices([CODE]))
+                    return []
+
+                handler = Mock(intended_positions={CODE: {}})
+                handler.process_herd_signal.side_effect = herd
+                handler.check_auto_exit.side_effect = auto_exit
+                with (patch.object(evolution, "market_time", side_effect=lambda: now),
+                      patch.object(evolution, "get_provider", return_value=Mock(get_spot_snapshot=Mock(return_value=provider))),
+                      patch.object(evolution, "load_json", return_value={}),
+                      patch.object(evolution, "_load_herd_signal", return_value={}),
+                      patch.object(evolution, "_update_mq_ranks") as rank):
+                    evolution._run_cycles(
+                        Mock(), "model", {}, {}, {}, {}, [], {}, {}, Mock(),
+                        handler, Mock(), lambda: True, Mock(side_effect=[True, False]), lambda: 60,
+                    )
+                self.assertEqual(seen, [expected])
+                self.assertEqual(rank.call_count, int(not stale))
+                handler.flush_pending_signals.assert_called_once()
 
     def test_canonical_spot_and_daily_slices_preserve_lots(self):
         rng = random.Random(69237)

@@ -442,7 +442,11 @@ class MyQuantBridge:
 
     def _get_broker_positions(self) -> dict[str, float]:
         rows = self._query_position_rows()
-        return self._weights_from_rows(rows, lambda: self._get_nav(rows))
+        endpoint = self._active_endpoint
+        weights = self._weights_from_rows(rows, lambda: self._get_nav(rows))
+        if endpoint != self._active_endpoint:
+            raise self.BrokerStateUnavailable("Position weights span broker endpoints")
+        return weights
 
     def pull_positions(self) -> dict[str, float] | None:
         try:
@@ -473,6 +477,15 @@ class MyQuantBridge:
 
     def get_nav(self) -> float | None:
         return self._get_nav()
+
+    def get_nav_sample(self):
+        if self.dry_run or not self.connect():
+            return None
+        cash = self._cash_row()
+        nav = _number(cash.get("nav"))
+        if nav is None or nav <= 0:
+            return None
+        return {"nav": nav, "cum_inout": _number(cash.get("cum_inout"))}
 
     def _get_nav(self, position_rows=None) -> float | None:
         try:
@@ -561,8 +574,11 @@ class MyQuantBridge:
         targets = self._validated_targets(target_weights)
         if not self.dry_run and not configured_flag(self.config, "MQ_ENABLED", False):
             raise self.BrokerStateUnavailable("Broker writes are disabled")
+        managed = set(targets) if managed_codes is None else managed_codes
+        if not targets.keys() <= managed:
+            raise ValueError("Targets must belong to the managed portfolio")
         current = self._get_broker_positions()
-        if current is None or (managed_codes is not None and current.keys() - managed_codes):
+        if current is None or current.keys() - managed:
             raise self.BrokerStateUnavailable("Broker positions unknown or contain unmanaged holdings")
         if any(not _nonnegative(weight) for weight in current.values()):
             raise self.BrokerStateUnavailable("Invalid current broker weight")
@@ -584,7 +600,12 @@ class MyQuantBridge:
             raise self.BrokerStateUnavailable("Risk policy blocks increasing broker exposure")
         self._check_deadline()
         submitted = self._submit_leg(sells)
-        return submitted + self._submit_leg(buys, increasing=True)
+        try:
+            return submitted + self._submit_leg(buys, increasing=True)
+        except Exception:
+            if not self.dry_run:
+                self.last_stale_orders = [_pending_order(order) for order in submitted] + self.last_stale_orders
+            raise
 
     def _submit_leg(self, targets, *, increasing=False):
         submitted = []
@@ -609,7 +630,7 @@ class MyQuantBridge:
         except Exception:
             if not self.dry_run:
                 self.last_stale_orders = [_pending_order(order) for order in submitted
-                                          if order.get("status") not in _FINAL_ORDER_STATES]
+                                          if order.get("status") not in _FAILED_ORDER_STATES]
             raise
         self._poll_settlement(submitted, self.order_settlement_timeout_sec, self.order_poll_interval_sec)
         return submitted
@@ -652,24 +673,42 @@ class MyQuantBridge:
                 raise self.OrderSettlementFailed(f"Broker order failure: {failed}")
         except Exception:
             elapsed = round(time.monotonic() - started, 3)
-            self.last_stale_orders = [dict(_pending_order(order), elapsed_sec=elapsed) for order in pending.values()]
+            self.last_stale_orders = [
+                dict(_pending_order(order), elapsed_sec=elapsed) for order in submitted_orders
+                if _order_state(order) not in _FAILED_ORDER_STATES
+            ]
             raise
         finally:
             self._deadline = total_deadline
 
-    def unresolved_orders(self, orders):
+    def unresolved_orders(self, orders, *, positions=None):
         if not orders or self.dry_run or not self.connect():
             return orders
         current = self.get_orders()
         reports = self.get_execution_reports()
         states = _build_order_state_map(current or [], reports or [])
-        unresolved = [order for order in orders if states.get(str(order.get("order_id", ""))) not in _FINAL_ORDER_STATES]
+        unresolved = []
+        for order in orders:
+            state = states.get(str(order.get("order_id", "")), _order_state(order))
+            target = _number(order.get("target_percent"))
+            if state in _FAILED_ORDER_STATES:
+                continue
+            if (state not in _SUCCESS_ORDER_STATES or
+                    (target is not None and (positions is None
+                     or not _target_confirmed(positions.get(order.get("code"), 0.0), target)))):
+                unresolved.append(order)
         self.last_stale_orders = unresolved
         return unresolved
 
 
+def _target_confirmed(held, target):
+    if target == 0:
+        return held == 0
+    return held > 0 and abs(held - target) <= _REBALANCE_TOLERANCE + _EPSILON
+
+
 def _pending_order(order):
-    return {key: order[key] for key in ("order_id", "code", "submit_ts", "reason") if key in order}
+    return {key: order[key] for key in ("order_id", "code", "target_percent", "status", "submit_ts", "reason") if key in order}
 
 
 def _positive_int(value, default):

@@ -135,6 +135,14 @@ class TestSignalHandlerState(unittest.TestCase):
         self.assertEqual(restored.intended_positions["600001"]["phase"], "probe")
         self.assertTrue(restored._dirty)
 
+    def test_direct_herd_consumer_obeys_shared_validation(self):
+        invalid = self.herd(schema_version=999, data_quality={"quality_gate_passed": False})
+        with patch.object(handler_module, "is_herd_active", return_value=False) as validate:
+            self.assertEqual(self.handler.process_herd_signal(invalid), [])
+        validate.assert_called_once_with(invalid)
+        self.assertEqual(self.handler.intended_positions, {})
+        self.assertFalse(self.handler._state_path.exists())
+
     def test_switch_preflights_target_and_can_reuse_the_released_slot(self):
         self.config.update(MQ_MAX_POSITIONS=1, MQ_RANK_EXEMPT_CONFIDENCE=85)
         self.handler = self.new_handler()

@@ -6,16 +6,19 @@ import logging
 import os
 import time
 from datetime import date, datetime
+from functools import wraps
 from pathlib import Path
 
+from core.herd_signal_loader import is_herd_active
 from core.myquant_bridge import (
-    MyQuantBridge, _FAILED_ORDER_STATES, _MQWriteNonRetryableError, confirmed_buy_fills,
-    normalize_security_code, to_mq_code,
+    MyQuantBridge, _FAILED_ORDER_STATES, _MQWriteNonRetryableError, _target_confirmed,
+    confirmed_buy_fills, normalize_security_code, to_mq_code,
 )
 from core.risk_control import (
     configured_flag, configured_position_count, daily_loss_blocked,
-    effective_single_position_cap, finite_number, is_black_swan_active, market_date,
-    parse_market_date, read_risk_json, risk_limit, write_json_snapshot,
+    effective_single_position_cap, finite_number, is_black_swan_active, lock_risk_snapshot, market_date,
+    market_now, nav_sample_is_fresh, parse_market_date, read_risk_json, risk_limit, sample_nav,
+    write_json_snapshot,
 )
 from core.trading_calendar import (
     MARKET_TZ, CalendarYearUnsupported, is_cn_trading_day, is_supported_year, prev_cn_trading_days,
@@ -27,7 +30,19 @@ _DEFAULT_DATA = BASE_DIR / "data"
 DATA_DIR = _DEFAULT_DATA
 _STATE_NAME = "mq_portfolio_state.json"
 STATE_PATH = DATA_DIR / _STATE_NAME
+_SIM_STATE_NAME = "mq_portfolio_state.dryrun.json"
 _UNKNOWN_ACK = {"order_id": "", "reason": "Rebalance acknowledgement unavailable"}
+
+
+def _portfolio_update(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        if not self._live:
+            return method(self, *args, **kwargs)
+        with lock_risk_snapshot(self._state_path):
+            self._load_state()
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class MQSignalHandler:
@@ -35,8 +50,6 @@ class MQSignalHandler:
         self.config = config
         self.bridge = bridge
         self._data_dir = data_dir or (BASE_DIR / "data" if DATA_DIR == _DEFAULT_DATA else DATA_DIR)
-        self._state_path = (self._data_dir / _STATE_NAME
-                            if data_dir is not None or STATE_PATH == _DEFAULT_DATA / _STATE_NAME else STATE_PATH)
         self.max_positions = configured_position_count(config)
         self.single_cap = effective_single_position_cap(config)
         self.min_confidence = _cfg_int(config, "MQ_MIN_CONFIDENCE", 60)
@@ -49,6 +62,11 @@ class MQSignalHandler:
         self.rank_exempt_confidence = _cfg_int(config, "MQ_RANK_EXEMPT_CONFIDENCE", 85)
         self.dry_run = _cfg_bool(config, "MQ_DRY_RUN", True)
         self.allow_star_market = _cfg_bool(config, "MQ_ALLOW_STAR_MARKET", False)
+        state_name = _STATE_NAME if self._live else _SIM_STATE_NAME
+        self._state_path = (STATE_PATH if data_dir is None and STATE_PATH != _DEFAULT_DATA / _STATE_NAME
+                            else self._data_dir / state_name)
+        self._state_stamp = None
+        self._account_id = str(config.get("MQ_ACCOUNT_ID") or "").strip()
 
         self.intended_positions: dict[str, dict] = {}
         self.broker_snapshot: dict[str, float] = {}
@@ -68,7 +86,13 @@ class MQSignalHandler:
         self._last_uploaded_weights: dict[str, float] = {}
 
     def _read_nav_state(self):
-        return read_risk_json(self._data_dir.parent / ".nav_state.json")
+        path = self._data_dir.parent / ".nav_state.json"
+        state = read_risk_json(path)
+        if self._live and not nav_sample_is_fresh(state, self._account_id, market_now()):
+            if not sample_nav(self.bridge, self._data_dir, self._account_id):
+                return None
+            return read_risk_json(path)
+        return state
 
     @property
     def _live(self):
@@ -84,27 +108,49 @@ class MQSignalHandler:
     def _save_state(self):
         if self._state_unavailable:
             raise MyQuantBridge.BrokerStateUnavailable("Cannot overwrite unreadable portfolio state")
-        write_json_snapshot(self._state_path, {
-            "last_updated": _timestamp(),
-            "intended_positions": self.intended_positions,
-            "broker_snapshot": self.broker_snapshot,
-            "broker_snapshot_confirmed": self._broker_snapshot_confirmed,
-            "untracked_broker_positions": sorted(self.untracked_broker_positions),
-            "pending_exits": sorted(self.pending_exits),
-            "stale_orders": self.stale_orders,
-            "last_reconcile": self.last_reconcile,
-            "exit_cooldown_set": sorted(self.exit_cooldown_set),
-            "cooldown_date": self.cooldown_date.isoformat(),
-            "herd_signal_seen": self.herd_signal_seen,
-            "_dirty": self._dirty,
-            "last_upload_time": self._last_upload_time,
-            "last_uploaded_weights": self._last_uploaded_weights,
-        })
+        try:
+            write_json_snapshot(self._state_path, {
+                "last_updated": _timestamp(),
+                "dry_run": not self._live,
+                "account_id": self._account_id if self._live else "",
+                "intended_positions": self.intended_positions,
+                "broker_snapshot": self.broker_snapshot,
+                "broker_snapshot_confirmed": self._broker_snapshot_confirmed,
+                "untracked_broker_positions": sorted(self.untracked_broker_positions),
+                "pending_exits": sorted(self.pending_exits),
+                "stale_orders": self.stale_orders,
+                "last_reconcile": self.last_reconcile,
+                "exit_cooldown_set": sorted(self.exit_cooldown_set),
+                "cooldown_date": self.cooldown_date.isoformat(),
+                "herd_signal_seen": self.herd_signal_seen,
+                "_dirty": self._dirty,
+                "last_upload_time": self._last_upload_time,
+                "last_uploaded_weights": self._last_uploaded_weights,
+            }, durable=self._live)
+            if self._live:
+                self._state_stamp = _snapshot_stamp(self._state_path)
+        except BaseException:
+            if self._live:
+                self._state_unavailable = True
+            raise
 
     def load_state(self):
+        if self._live:
+            with lock_risk_snapshot(self._state_path):
+                self._load_state()
+        else:
+            self._load_state()
+
+    def _load_state(self):
         try:
+            stamp = _snapshot_stamp(self._state_path)
+            if self._live and stamp == self._state_stamp and not self._state_unavailable:
+                return
             state = json.loads(self._state_path.read_bytes())
         except FileNotFoundError:
+            if self._live and self._state_stamp is not None:
+                self._state_unavailable = True
+                logger.error("[MQ] Previously loaded portfolio state is missing")
             return
         except (OSError, ValueError, RecursionError):
             self._state_unavailable = True
@@ -112,6 +158,12 @@ class MQSignalHandler:
             return
 
         try:
+            if self._live:
+                owner = state.get("account_id")
+                unowned_intent = not owner and any(state.get(key) for key in
+                                                  ("intended_positions", "pending_exits", "stale_orders"))
+                if state.get("dry_run", False) is not False or unowned_intent or (owner and owner != self._account_id):
+                    raise ValueError("Portfolio state lacks matching live ownership")
             positions = {}
             for code, position in state.get("intended_positions", {}).items():
                 weight = _position_weight(position)
@@ -124,7 +176,14 @@ class MQSignalHandler:
             if broker is None or uploaded is None:
                 raise ValueError("Invalid persisted snapshot weights")
             stale = state.get("stale_orders", [])
-            if not isinstance(stale, list) or any(not isinstance(order, dict) for order in stale):
+            if not isinstance(stale, list) or any(
+                not isinstance(order, dict)
+                or ("expected_weights" in order and (
+                    not isinstance(order["expected_weights"], dict)
+                    or _normalized_weights(order["expected_weights"]) != order["expected_weights"]
+                ))
+                for order in stale
+            ):
                 raise ValueError("Invalid unresolved order state")
             updated = str(state.get("last_updated") or "")[:10]
             cooldown = parse_market_date(state.get("cooldown_date", updated))
@@ -144,6 +203,8 @@ class MQSignalHandler:
             self._dirty = state.get("_dirty") is True or bool(stale) or bool(self.pending_exits)
             self._last_uploaded_weights = uploaded
             self._last_upload_time = finite_number(state.get("last_upload_time"), text=True) or 0.0
+            self._state_stamp = stamp
+            self._state_unavailable = False
             if self._rollover_cooldown(market_date()):
                 self._save_state()
         except (AttributeError, TypeError, ValueError):
@@ -159,18 +220,21 @@ class MQSignalHandler:
             logger.warning("[MQ] Untracked broker positions: %s", sorted(self.untracked_broker_positions))
         if self.stale_orders and self._live:
             resolver = getattr(self.bridge, "unresolved_orders", None)
-            if callable(resolver):
-                self.stale_orders = resolver(self.stale_orders)
+            pending_ack = [order for order in self.stale_orders if "expected_weights" not in order]
+            pending_snapshot = [order for order in self.stale_orders if "expected_weights" in order
+                                and not _snapshot_confirms(positions, order["expected_weights"])]
+            if pending_ack and callable(resolver):
+                pending_ack = resolver(pending_ack, positions=positions)
+            self.stale_orders = pending_ack + pending_snapshot
 
+    @_portfolio_update
     def reconcile(self) -> str:
         positions = _normalized_weights(self.bridge.pull_positions())
         if positions is None or self._state_unavailable:
             logger.warning("[MQ] Broker reconciliation unavailable")
             return "PULL_FAILED"
-        matches = self.intended_positions.keys() == positions.keys() and all(
-            (local := _position_weight(self.intended_positions[code])) is not None and abs(local - weight) <= 1e-6
-            for code, weight in positions.items()
-        )
+        weights = self.build_target_portfolio()
+        matches = weights.keys() == self.intended_positions.keys() and _snapshot_confirms(positions, weights)
         if self._live:
             self._record_broker_snapshot(positions)
             self._save_state()
@@ -183,6 +247,7 @@ class MQSignalHandler:
         self.exit_cooldown_set.clear()
         return True
 
+    @_portfolio_update
     def reset_daily(self):
         if self._rollover_cooldown(market_date()):
             self._save_state()
@@ -192,6 +257,7 @@ class MQSignalHandler:
             self._rank_result = rank_result
             self._rank_date = today
 
+    @_portfolio_update
     def process_signal(self, code: str, action: str, confidence: int, current_price: float,
                        rank_result: dict | None = None) -> bool:
         if action == "BUY":
@@ -290,6 +356,7 @@ class MQSignalHandler:
             self._save_state()
         return held and not self._state_unavailable
 
+    @_portfolio_update
     def check_auto_exit(self, price_fetcher) -> list:
         if self._state_unavailable:
             return []
@@ -320,6 +387,7 @@ class MQSignalHandler:
             self._save_state()
         return exited
 
+    @_portfolio_update
     def process_hold_assessments(self, rank_result: dict | None):
         if self._state_unavailable:
             return
@@ -379,8 +447,9 @@ class MQSignalHandler:
         self.herd_signal_seen = {key: value for key, value in self.herd_signal_seen.items()
                                  if (day := parse_market_date(value)) is not None and cutoff <= day <= today}
 
+    @_portfolio_update
     def process_herd_signal(self, herd_data: dict | None) -> list[str]:
-        if self._state_unavailable or not isinstance(herd_data, dict) or herd_data.get("_stale") or herd_data.get("stale"):
+        if self._state_unavailable or not is_herd_active(herd_data):
             return []
         sig = herd_data.get("signal")
         snapshot = herd_data.get("snapshot_type")
@@ -488,11 +557,23 @@ class MQSignalHandler:
         total = sum(weights.values())
         return {code: value / total for code, value in weights.items()} if total > 1.0 else weights
 
+    @_portfolio_update
     def flush_pending_signals(self):
-        if (not self._dirty or self.stale_orders or self.untracked_broker_positions or self._state_unavailable
+        if (not self._dirty or self.untracked_broker_positions or self._state_unavailable
                 or getattr(self.bridge, "_live_unavailable", False) is True
                 or self.dry_run and getattr(self.bridge, "dry_run", True) is False):
             return
+        if self.stale_orders:
+            if not self._live or any(not order.get("order_id") and "expected_weights" not in order
+                                     for order in self.stale_orders):
+                return
+            positions = _normalized_weights(self.bridge.pull_positions())
+            if positions is None:
+                return
+            self._record_broker_snapshot(positions)
+            self._save_state()
+            if self.stale_orders or self.untracked_broker_positions:
+                return
         now = time.time()
         if not self.pending_exits and 0 <= now - self._last_upload_time < 300:
             return
@@ -553,16 +634,39 @@ class MQSignalHandler:
         latest = _normalized_weights(self.bridge.pull_positions())
         if latest is not None and self._live:
             self._record_broker_snapshot(latest)
+        if self._live and not _snapshot_confirms(latest, weights):
+            self.stale_orders = [{"order_id": "", "reason": "Broker snapshot confirmation pending",
+                                  "expected_weights": weights}]
+            self._save_state()
+            logger.warning("[MQ] Settled targets not confirmed by broker snapshot")
+            return
         if latest is not None:
             self.pending_exits.intersection_update(latest)
-        self._dirty = weights != requested or bool(self.pending_exits) or self._live and latest is None
+        self._dirty = weights != requested or bool(self.pending_exits)
         self._last_uploaded_weights = weights
         if not self._dirty:
             self._last_upload_time = now
         self._save_state()
 
-    def backfill_execution_prices(self, trades: list, *, day=None, save=True):
-        day = day or market_date()
+    @_portfolio_update
+    def sync_broker_snapshot(self, *, day):
+        if not self._live or self._state_unavailable:
+            return None
+        trades = self.bridge.pull_trades()
+        positions = _normalized_weights(self.bridge.pull_positions())
+        if trades is None or positions is None:
+            return None
+        self._backfill_execution_prices(trades, day)
+        self._record_broker_snapshot(positions)
+        self._save_state()
+        return trades, positions
+
+    @_portfolio_update
+    def backfill_execution_prices(self, trades: list, *, day=None):
+        if not self._state_unavailable and self._backfill_execution_prices(trades, day or market_date()):
+            self._save_state()
+
+    def _backfill_execution_prices(self, trades, day):
         account_id = str(self.config.get("MQ_ACCOUNT_ID") or "")
         fills = confirmed_buy_fills(trades, day, account_id)
         changed = False
@@ -574,8 +678,19 @@ class MQSignalHandler:
             if code in matched:
                 pos["execution_price"] = matched[code]["avg_price"]
                 changed = True
-        if changed and save:
-            self._save_state()
+        return changed
+
+
+def _snapshot_stamp(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _snapshot_confirms(positions, expected):
+    if positions is None or not isinstance(expected, dict):
+        return False
+    return all(_target_confirmed(positions.get(code, 0.0), expected.get(code, 0.0))
+               for code in positions.keys() | expected.keys())
 
 
 def _normalized_weights(positions):

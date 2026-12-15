@@ -198,6 +198,19 @@ class TestBrokerRoute(unittest.TestCase):
             api.get_positions.side_effect = TimeoutError("fixture query error")
             self.assertIsNone(bridge.get_nav())
 
+    def test_position_weights_cannot_mix_cash_from_another_broker_endpoint(self):
+        api = fake_native(get_positions=Mock(return_value=[{"symbol": "SHSE.600001", "market_value": 400}]))
+        with patch.multiple(mq, HAS_MYQUANT=True, gmtrade_api=api):
+            bridge = MyQuantBridge(LIVE)
+
+            def cash(*_args, **_kwargs):
+                bridge._active_endpoint = LIVE["MQ_ENDPOINT_CANDIDATES"]
+                return {"nav": 1000}
+
+            api.get_cash.side_effect = cash
+            self.assertIsNone(bridge.pull_positions())
+            api.order_target_percent.assert_not_called()
+
     def test_legacy_target_binding_does_not_shift_side_into_order_type(self):
         called = []
 
@@ -233,12 +246,38 @@ class TestBrokerRoute(unittest.TestCase):
                 api.get_orders.side_effect = orders
                 if failed:
                     with self.assertRaisesRegex(MyQuantBridge.OrderSettlementFailed, "rejected"):
-                        bridge.rebalance({"000001": 0.1})
+                        bridge.rebalance({"000001": 0.1}, managed_codes={"000001", "600001"})
                     self.assertEqual(activity, ["SHSE.600001", "poll"])
                     self.assertEqual(bridge.last_stale_orders, [])
                 else:
-                    self.assertEqual(len(bridge.rebalance({"000001": 0.1})), 2)
+                    self.assertEqual(len(bridge.rebalance({"000001": 0.1}, managed_codes={"000001", "600001"})), 2)
                     self.assertEqual(activity, ["SHSE.600001", "poll", "SZSE.000001", "poll"])
+
+    def test_direct_targets_cannot_liquidate_unmanaged_positions(self):
+        api = fake_native(get_positions=Mock(return_value=[{"symbol": "SHSE.600001", "weight": 0.1}]))
+        with patch.multiple(mq, HAS_MYQUANT=True, gmtrade_api=api):
+            bridge = MyQuantBridge(LIVE)
+            for targets in ({}, {"000001": 0.1}):
+                with self.subTest(targets=targets), self.assertRaises(MyQuantBridge.BrokerStateUnavailable):
+                    bridge.rebalance(targets)
+            api.order_target_percent.assert_not_called()
+            bridge.rebalance({}, managed_codes={"600001"})
+            api.order_target_percent.assert_called_once()
+            self.assertEqual(api.order_target_percent.call_args.args[:2], ("SHSE.600001", 0.0))
+
+    def test_confirmed_sell_survives_later_leg_failure_until_positions_match(self):
+        account_positions = [{"symbol": "SHSE.600001", "weight": 0.1}]
+        api = fake_native(get_positions=Mock(return_value=account_positions))
+        with (patch.multiple(mq, HAS_MYQUANT=True, gmtrade_api=api),
+              patch.object(MyQuantBridge, "_risk_blocks_buys", side_effect=(False, True))):
+            bridge = MyQuantBridge(LIVE)
+            with self.assertRaises(MyQuantBridge.BrokerStateUnavailable):
+                bridge.rebalance({"000001": 0.1}, managed_codes={"600001", "000001"})
+            self.assertEqual(len(bridge.last_stale_orders), 1)
+            self.assertEqual(bridge.last_stale_orders[0]["target_percent"], 0)
+            self.assertEqual(len(bridge.unresolved_orders(bridge.last_stale_orders, positions={"600001": 0.1})), 1)
+            self.assertEqual(bridge.unresolved_orders(bridge.last_stale_orders, positions={}), [])
+            api.order_target_percent.assert_called_once()
 
     def test_late_ack_keeps_order_id_and_blocks_next_submission(self):
         tick = [0]
