@@ -43,13 +43,9 @@ class EveningCandidateLimitNormalizationTests(unittest.TestCase):
             }
         )
 
-        self.assertIn("limit_pct、limit_up、涨幅/涨停是连续比较维度", block)
         self.assertIn("limit_pct=10.0", block)
         self.assertIn("limit_up=True", block)
-        self.assertIn("涨幅/涨停=", block)
-        self.assertNotIn("涨7%", block)
-        self.assertNotIn("涨11%", block)
-        self.assertIn("不得把20cm未涨停的大涨票按绝对涨幅压过更接近自身涨停极限的10cm大涨", block)
+        self.assertIn("涨幅/涨停=0.996", block)
 
     def test_normalized_strength_is_continuous_not_fixed_example(self):
         lower_limit_progress = 0.73

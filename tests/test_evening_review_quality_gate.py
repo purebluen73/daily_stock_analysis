@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from tools.evening_review_quality_gate import load_config
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +72,24 @@ class EveningReviewQualityGateTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, msg=result.stdout + result.stderr)
             report = json.loads(result.stdout)
             self.assertIn("存在禁用短语", " ".join(report["failures"]))
+
+    def test_legacy_config_path_uses_authoritative_config(self) -> None:
+        self.assertEqual(load_config(DEFAULT_CONFIG), load_config(ROOT / DEFAULT_CONFIG.name))
+        result = run_gate(FIXTURES / "pass_case.md", "--config", ROOT / DEFAULT_CONFIG.name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_config_cache_refreshes_after_edit_and_defends_cached_lists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "custom_config.json"
+            path.write_text('{"banned_phrases": ["甲"]}', encoding="utf-8")
+            config = load_config(path)
+            config["banned_phrases"].append("修改副本")
+            self.assertEqual(load_config(path)["banned_phrases"], ["甲"])
+
+            stat = path.stat()
+            path.write_text('{"banned_phrases": ["乙"]}', encoding="utf-8")
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+            self.assertEqual(load_config(path)["banned_phrases"], ["乙"])
 
     def test_replay_7d_fixtures_dry_run(self) -> None:
         replay_dir = FIXTURES / "replay_7d"

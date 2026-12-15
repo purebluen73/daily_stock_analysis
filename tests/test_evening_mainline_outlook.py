@@ -30,10 +30,10 @@ class EveningMainlineOutlookTests(unittest.TestCase):
             {
                 "overall_accuracy_score": 60,
                 "bias_patterns": ["把前一日强方向线性外推"],
-                "theme_misses": [
-                    {"theme": "当日最强概念", "reason_missed": "前一日晚评未覆盖"}
-                ],
-                "stock_misses": [],
+                "theme_misses": [{"theme": "漏评题材甲", "reason_missed": "将它提升为主线"}],
+                "theme_hits": [{"theme": "命中题材乙", "hit": True}],
+                "stock_misses": [{"code": "600998", "reason_missed": "补入观察"}],
+                "stock_hits": [{"code": "688999", "hit": True}],
                 "emotion_accuracy": [],
             },
             ensure_ascii=False,
@@ -46,10 +46,9 @@ class EveningMainlineOutlookTests(unittest.TestCase):
         )
 
         self.assertEqual(concept_names, ["当日最强概念", "持续容量主线"])
-        self.assertIn("[RETROSPECTIVE_THEME_MISS_DATA_START]", prompt)
-        self.assertIn("not a recommendation for the next forecast", prompt)
-        self.assertIn("不得因为某方向是今日复盘遗漏项", prompt)
-        self.assertNotIn("You MUST explicitly analyze any today sector signal", prompt)
+        for label in ("漏评题材甲", "命中题材乙", "600998", "688999", "将它提升为主线"):
+            self.assertNotIn(label, prompt)
+        self.assertEqual(prompt.split("\n\n")[-1], evening_review.BOOST_METHODS[0][1])
 
     def test_mainline_outlook_is_preserved_by_meta_normalization(self):
         outlook = [

@@ -1,8 +1,10 @@
 import logging
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
+from core import report_context_store
 from core.evening_candidate_book import build_mainline_candidate_book
 from core.data_provider import ProviderResult
 
@@ -25,6 +27,18 @@ class FakeHistProvider:
 
 
 class CandidateBookSourceTests(unittest.TestCase):
+    def test_each_build_reads_one_context_snapshot_for_all_stocks(self):
+        with patch.object(report_context_store, "load_report_context", return_value={}) as load:
+            build_mainline_candidate_book(
+                market_date="2026-07-01",
+                concepts=[{"name": "测试主线", "top_gainers": [{"code": "600001"}, {"code": "600002"}]}],
+                demon_stocks=[{"code": "920001"}],
+                spot_lookup={},
+                logger=logging.getLogger(__name__),
+                provider=FakeHistProvider(),
+            )
+        load.assert_called_once_with()
+
     def test_uses_spot_lookup_as_market_snapshot_without_hqnode(self) -> None:
         provider = FakeHistProvider()
         concepts = [

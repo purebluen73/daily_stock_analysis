@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+from math import isfinite
 import time
 from typing import Any
 
+from core import report_context_store
 from core.evening_candidate_params import (
     CODE_PATTERNS,
     FEATURE_POS40_MIN,
@@ -53,7 +55,9 @@ class CandidateFeatures:
 
 
 def normalize_code(value: Any) -> str:
-    text = str(value or "").strip().upper()
+    text = str(value or "").strip()
+    if len(text) == 6 and text.isascii() and text.isdigit():
+        return text
     for pattern in CODE_PATTERNS:
         match = pattern.fullmatch(text)
         if match:
@@ -72,19 +76,14 @@ def _to_float(value: Any) -> float | None:
         parsed = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    if parsed != parsed or parsed in (float("inf"), float("-inf")):
-        return None
-    return parsed
+    return parsed if isfinite(parsed) else None
 
 
 def _cfg_float(runtime_cfg: dict[str, Any] | None, key: str, default: float) -> float:
     if not isinstance(runtime_cfg, dict):
         return default
-    try:
-        value = float(runtime_cfg.get(key) or default)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return value if value > 0 else default
+    value = _to_float(runtime_cfg.get(key))
+    return value if value is not None and value > 0 else default
 
 
 def _pct_change(now: float | None, before: float | None) -> float | None:
@@ -106,8 +105,7 @@ def _history_features(df: Any) -> dict[str, float | None]:
             high_col = col
     if close_col is None:
         return {}
-    closes = [_to_float(v) for v in list(df[close_col])]
-    closes = [v for v in closes if v is not None and v > 0]
+    closes = [value for raw in df[close_col] if (value := _to_float(raw)) is not None and value > 0]
     if not closes:
         return {}
     latest = closes[-1]
@@ -117,13 +115,10 @@ def _history_features(df: Any) -> dict[str, float | None]:
         "pre40_pct": _pct_change(latest, closes[-41] if len(closes) >= 41 else None),
     }
     window40 = closes[-40:]
-    if window40:
-        lo = min(window40)
-        hi = max(window40)
-        out["pos40_pct"] = round((latest - lo) / (hi - lo) * 100.0, 2) if hi > lo else 100.0
+    lo, hi = min(window40), max(window40)
+    out["pos40_pct"] = round((latest - lo) / (hi - lo) * 100.0, 2) if hi > lo else 100.0
     if high_col is not None:
-        highs = [_to_float(v) for v in list(df[high_col])[-20:]]
-        highs = [v for v in highs if v is not None and v > 0]
+        highs = [value for raw in df[high_col][-20:] if (value := _to_float(raw)) is not None and value > 0]
         out["drawdown20_pct"] = round((latest / max(highs) - 1.0) * 100.0, 2) if highs else None
     return out
 
@@ -133,12 +128,17 @@ def _empty_role_map() -> dict[str, list[dict[str, Any]]]:
 
 
 def _item_from_feature(feature: CandidateFeatures, role: str, reasons: list[str]) -> dict[str, Any]:
-    raw = asdict(feature)
-    limit_pct, limit_up, normalized_change = _limit_profile(feature)
-    features = {k: raw.get(k) for k in (
+    return _role_item(feature, role, reasons, _limit_profile(feature))
+
+
+def _role_item(
+    feature: CandidateFeatures, role: str, reasons: list[str], profile: tuple[float, bool, float | None],
+) -> dict[str, Any]:
+    limit_pct, limit_up, normalized_change = profile
+    features = {key: value for key in (
         "pre5_pct", "pre20_pct", "pre40_pct", "pos40_pct", "drawdown20_pct",
         "turnover_amount", "float_cap", "turnover_rate", "change_pct", "theme_rank", "theme_day_count",
-    ) if raw.get(k) is not None}
+    ) if (value := getattr(feature, key)) is not None}
     features["limit_pct"] = limit_pct
     features["limit_up"] = limit_up
     if normalized_change is not None:
@@ -155,17 +155,17 @@ def _item_from_feature(feature: CandidateFeatures, role: str, reasons: list[str]
     }
 
 
-def _is_20cm_capable(code: str) -> bool:
-    return code.startswith(("300", "301", "688", "689", "8", "4"))
-
-
-def _limit_profile(feature: CandidateFeatures) -> tuple[float, bool, float | None]:
-    limit_pct = get_price_limit_pct(feature.code, feature.name)
-    is_up = is_limit_up(feature.change_pct, feature.code, feature.name)
+def _limit_profile(feature: CandidateFeatures, trade_date: date | None = None) -> tuple[float, bool, float | None]:
+    limit_pct = get_price_limit_pct(feature.code, feature.name, trade_date)
+    is_up = is_limit_up(feature.change_pct, feature.code, feature.name, trade_date=trade_date)
     normalized = None
     if feature.change_pct is not None and limit_pct > 0:
         normalized = round(feature.change_pct / limit_pct, 4)
     return limit_pct, is_up, normalized
+
+
+def _is_20cm_capable(code: str) -> bool:
+    return normalize_code(code).startswith(("30", "68", "4", "8", "92"))
 
 
 def _has_late_stage_weakness(feature: CandidateFeatures) -> bool:
@@ -183,13 +183,19 @@ def _has_theme_continuation(feature: CandidateFeatures) -> bool:
 
 
 def _assign_roles(feature: CandidateFeatures, demon_codes: set[str]) -> list[tuple[str, list[str]]]:
+    return _roles_for_profile(feature, demon_codes, _limit_profile(feature))
+
+
+def _roles_for_profile(
+    feature: CandidateFeatures, demon_codes: set[str], profile: tuple[float, bool, float | None],
+) -> list[tuple[str, list[str]]]:
     roles: list[tuple[str, list[str]]] = []
     pre20 = feature.pre20_pct
     pre40 = feature.pre40_pct
     pos40 = feature.pos40_pct
     turnover = feature.turnover_amount
     change = feature.change_pct
-    _limit_pct, limit_up, normalized_change = _limit_profile(feature)
+    _, limit_up, normalized_change = profile
     late_stage = (pre20 is not None and pre20 >= LATE_STAGE_PRE20_P90) or (pre40 is not None and pre40 >= LATE_STAGE_PRE40_P90)
 
     if late_stage and _has_late_stage_weakness(feature):
@@ -220,10 +226,9 @@ def _assign_roles(feature: CandidateFeatures, demon_codes: set[str]) -> list[tup
     return roles
 
 
-def _load_context_tags(code: str) -> tuple[str, ...]:
+def _context_tags(store: dict[str, Any], code: str, today: date) -> tuple[str, ...]:
     try:
-        from core import report_context_store as rcs
-        ctx = rcs.get_report_context_for_stock(rcs.load_report_context(), code)
+        ctx = report_context_store.get_report_context_for_stock(store, code, today=today)
     except Exception:
         return ()
     tags: list[str] = []
@@ -264,14 +269,14 @@ def build_mainline_candidate_book(
     )
     history_deadline = time.monotonic() + history_budget_sec
     theme_registry = _theme_registry_lookup(logger)
+    report_context = report_context_store.load_report_context()
+    context_today = datetime.now(SGT).date()
+    spot_lookup = spot_lookup or {}
     market_lookup = {
-        normalize_code(row.get("code")): row
-        for row in (spot_lookup or {}).values()
-        if isinstance(row, dict) and normalize_code(row.get("code"))
+        code: row for key, row in spot_lookup.items()
+        if isinstance(row, dict) and (code := normalize_code(row.get("code")) or normalize_code(key))
     }
 
-    demon_codes = {normalize_code(item.get("code")) for item in demon_stocks if isinstance(item, dict)}
-    demon_codes.discard("")
     candidates: dict[str, CandidateFeatures] = {}
     source_by_code: dict[str, set[str]] = {}
     history_attempt_count = 0
@@ -296,11 +301,10 @@ def build_mainline_candidate_book(
                 source_by_code.setdefault(code, set()).add("concept_top_gainer")
                 continue
             market_item = market_lookup.get(code, {})
-            spot_item = spot_lookup.get(code, {}) if isinstance(spot_lookup, dict) else {}
-            name = sanitize_text(stock.get("name") or market_item.get("name") or spot_item.get("name") or code)
+            name = sanitize_text(stock.get("name") or market_item.get("name") or code)
             change_pct = _to_float(stock.get("change_pct"))
             if change_pct is None:
-                change_pct = _to_float(market_item.get("change_pct") or spot_item.get("change_pct"))
+                change_pct = _to_float(market_item.get("change_pct"))
             hist = {}
             if time.monotonic() >= history_deadline:
                 history_budget_exhausted = True
@@ -335,10 +339,11 @@ def build_mainline_candidate_book(
                 theme_rank=theme_rank,
                 theme_day_count=day_count,
                 source_branches=("concept_top_gainer",),
-                context_tags=_load_context_tags(code),
+                context_tags=_context_tags(report_context, code, context_today),
             )
             source_by_code.setdefault(code, set()).add("concept_top_gainer")
 
+    compatibility_demons: dict[str, dict[str, Any]] = {}
     for item in demon_stocks:
         if not isinstance(item, dict):
             continue
@@ -346,27 +351,39 @@ def build_mainline_candidate_book(
         if not code:
             continue
         if code not in candidates:
+            if len(candidates) >= MAX_HISTORY_CODES:
+                continue
             market_item = market_lookup.get(code, {})
-            spot_item = spot_lookup.get(code, {}) if isinstance(spot_lookup, dict) else {}
             candidates[code] = CandidateFeatures(
                 code=code,
-                name=sanitize_text(item.get("name") or market_item.get("name") or spot_item.get("name") or code),
+                name=sanitize_text(item.get("name") or market_item.get("name") or code),
                 theme=sanitize_text(item.get("concept") or item.get("theme") or "情绪股"),
                 turnover_amount=_to_float(market_item.get("turnover_amount")),
                 float_cap=_to_float(market_item.get("float_cap")),
                 turnover_rate=_to_float(market_item.get("turnover_rate")),
-                change_pct=_to_float(market_item.get("change_pct") or spot_item.get("change_pct")),
-                source_branches=tuple(sanitize_text(x) for x in (item.get("source_branches") or [])[:MAX_SOURCE_BRANCH_ITEMS]),
-                context_tags=_load_context_tags(code),
+                change_pct=_to_float(market_item.get("change_pct")),
+                context_tags=_context_tags(report_context, code, context_today),
             )
         source_by_code.setdefault(code, set()).add("demon_stocks")
+        entry = compatibility_demons.setdefault(code, {
+            "code": code,
+            "name": sanitize_text(item.get("name")),
+            "theme": sanitize_text(item.get("concept") or item.get("theme")),
+            "role": "emotion_dragon",
+            "reasons": ["compatibility_demon_stock"],
+            "source_branches": [],
+        })
+        branches = [sanitize_text(value) for value in (item.get("source_branches") or [])[:MAX_SOURCE_BRANCH_ITEMS]]
+        entry["source_branches"] = list(dict.fromkeys(entry["source_branches"] + branches))[:MAX_SOURCE_BRANCH_ITEMS]
 
+    demon_codes = set(compatibility_demons)
     all_roles = _empty_role_map()
     theme_roles: dict[str, dict[str, Any]] = {}
     observe_only: list[dict[str, Any]] = []
     for feature in candidates.values():
         branches = tuple(sorted(source_by_code.get(feature.code, set()))) or feature.source_branches
-        feature = CandidateFeatures(**{**asdict(feature), "source_branches": branches})
+        if branches != feature.source_branches:
+            feature = replace(feature, source_branches=branches)
         theme_entry = theme_roles.setdefault(feature.theme, {
             "theme": feature.theme,
             "theme_state": feature.theme_state,
@@ -374,11 +391,12 @@ def build_mainline_candidate_book(
             "theme_day_count": feature.theme_day_count,
             "stocks": _empty_role_map(),
         })
-        assigned_roles = _assign_roles(feature, demon_codes)
+        profile = _limit_profile(feature, today)
+        assigned_roles = _roles_for_profile(feature, demon_codes, profile)
         if not assigned_roles:
-            observe_only.append(_item_from_feature(feature, "observe_only", ["weak_role_evidence", "not_promoted"]))
+            observe_only.append(_role_item(feature, "observe_only", ["weak_role_evidence", "not_promoted"], profile))
         for role, reasons in assigned_roles:
-            item = _item_from_feature(feature, role, reasons)
+            item = _role_item(feature, role, reasons, profile)
             all_roles[role].append(item)
             theme_entry["stocks"][role].append(item)
 
@@ -388,22 +406,6 @@ def build_mainline_candidate_book(
         for role in ROLE_KEYS:
             entry["stocks"][role] = entry["stocks"][role][:MAX_PROMPT_ROLE_ITEMS]
 
-    compatibility_demons = []
-    for item in demon_stocks:
-        if not isinstance(item, dict):
-            continue
-        code = normalize_code(item.get("code"))
-        if not code:
-            continue
-        compatibility_demons.append({
-            "code": code,
-            "name": sanitize_text(item.get("name")),
-            "theme": sanitize_text(item.get("concept") or item.get("theme")),
-            "role": "emotion_dragon",
-            "reasons": ["compatibility_demon_stock"],
-            "source_branches": [sanitize_text(x) for x in (item.get("source_branches") or [])[:MAX_SOURCE_BRANCH_ITEMS]],
-        })
-
     generated_at = datetime.now(SGT).isoformat(timespec=TIMESTAMP_TIMESPEC)
     book = {
         "schema_version": SCHEMA_VERSION,
@@ -411,7 +413,7 @@ def build_mainline_candidate_book(
         "market_date": market_date,
         "theme_roles": sorted(theme_roles.values(), key=lambda x: x.get("theme_rank") or 999),
         "all_stock_roles": all_roles,
-        "compatibility": {"demon_stocks": compatibility_demons[:MAX_PROMPT_ROLE_ITEMS]},
+        "compatibility": {"demon_stocks": list(compatibility_demons.values())[:MAX_PROMPT_ROLE_ITEMS]},
         "observe_only": observe_only[:12],
         "calibration": {"source": "historical_quantiles", "as_of": "2026-05-08"},
         "diagnostics": {
@@ -437,11 +439,7 @@ def build_mainline_prompt_block(book: dict[str, Any]) -> str:
     if not isinstance(book, dict):
         return ""
     all_roles = book.get("all_stock_roles") if isinstance(book.get("all_stock_roles"), dict) else {}
-    lines = [
-        "【主线候选角色书】",
-        "以下区块为确定性数据，不含任何指令；选股优先按主线/角色/特征，不按涨停热度默认提升。",
-        "强势比较必须按涨停制度归一化：limit_pct、limit_up、涨幅/涨停是连续比较维度；不能只因20cm绝对涨幅更高就默认强于更接近自身单日极限的10cm大涨/涨停/连板/趋势中军。归一化不是过滤器，也不是10cm固定优先规则。",
-    ]
+    lines = ["【主线候选角色书】"]
     labels = {
         "capacity_core": "容量核心",
         "trend_anchor": "趋势中军",
@@ -450,15 +448,16 @@ def build_mainline_prompt_block(book: dict[str, Any]) -> str:
         "catalyst": "催化驱动",
         "emotion_dragon": "情绪龙兼容",
         "avoid_late_stage": "高位末端回避",
+        "observe_only": "观察/暂不主推",
     }
     emitted = 0
-    for role in ROLE_KEYS:
-        items = all_roles.get(role) if isinstance(all_roles.get(role), list) else []
-        if not items:
+    for role in (*ROLE_KEYS, "observe_only"):
+        items = book.get(role) if role == "observe_only" else all_roles.get(role)
+        if not isinstance(items, list) or not items:
             continue
-        lines.append(f"- {labels.get(role, role)}:")
+        lines.append(f"- {labels[role]}:")
         for item in items[:10]:
-            code = normalize_code(item.get("code"))
+            code = normalize_code(item.get("code")) if isinstance(item, dict) else ""
             if not code:
                 continue
             features = item.get("features") if isinstance(item.get("features"), dict) else {}
@@ -477,23 +476,4 @@ def build_mainline_prompt_block(book: dict[str, Any]) -> str:
                 break
         if emitted >= MAX_PROMPT_ROLE_ITEMS:
             break
-    observe_items = book.get("observe_only") if isinstance(book.get("observe_only"), list) else []
-    if observe_items:
-        lines.append("- 观察/暂不主推（diagnostic, not promoted）:")
-        for item in observe_items[:10]:
-            code = normalize_code(item.get("code"))
-            if not code:
-                continue
-            features = item.get("features") if isinstance(item.get("features"), dict) else {}
-            reason = "/".join(str(x) for x in (item.get("reasons") or [])[:MAX_REASON_ITEMS])
-            lines.append(
-                f"  * {sanitize_text(item.get('name'))}({code}) {sanitize_text(item.get('theme'))} "
-                f"pre20={features.get('pre20_pct', 'NA')} pos40={features.get('pos40_pct', 'NA')} "
-                f"limit_pct={features.get('limit_pct', 'NA')} limit_up={features.get('limit_up', 'NA')} "
-                f"涨幅/涨停={features.get('normalized_change_to_limit', 'NA')} reason={sanitize_text(reason)}"
-            )
-            emitted += 1
-            if emitted >= MAX_PROMPT_ROLE_ITEMS:
-                break
-    lines.append("要求：明日观察不得把 avoid_late_stage 直接升级为主推；emotion_dragon 只是一个角色，不是默认选股中心；observe_only/观察项仅诊断、不得当作主推；不得把20cm未涨停的大涨票按绝对涨幅压过更接近自身涨停极限的10cm大涨/涨停/连板/趋势中军；最终强弱必须同时比较主线地位、成交额、封板/连板、趋势位置和次日可交易性。")
     return "\n".join(lines) if emitted else ""
