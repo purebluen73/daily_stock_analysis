@@ -6,7 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -314,19 +314,47 @@ class TestBrokerRoute(unittest.TestCase):
             self.assertEqual(bridge.unresolved_orders([sale], positions={}), [sale])
             api.order_target_percent.assert_called_once()
 
-    def test_buy_quote_guard_is_rechecked_after_sell_confirmation(self):
+    def test_mixed_basket_requires_a_quote_for_each_planned_buy(self):
         holding = [{"symbol": "SHSE.600001", "weight": 0.1}]
-        api = fake_native(get_positions=Mock(side_effect=(holding, [])))
-        quote_check = Mock(side_effect=(True, False))
+        api = fake_native(get_positions=Mock(return_value=holding))
+        quote_check = Mock(side_effect=lambda code: code == "000001")
         with (patch.multiple(mq, HAS_MYQUANT=True, gmtrade_api=api),
               patch.object(MyQuantBridge, "_risk_blocks_buys", return_value=False)):
             bridge = MyQuantBridge(LIVE)
             with self.assertRaisesRegex(MyQuantBridge.BrokerStateUnavailable, "blocks increasing"):
-                bridge.rebalance({"000001": 0.1}, managed_codes={"600001", "000001"}, quote_check=quote_check)
-            self.assertEqual(quote_check.call_count, 2)
+                bridge.rebalance({"000001": 0.1, "000002": 0.1},
+                                 managed_codes={"600001", "000001", "000002"}, quote_check=quote_check)
+            self.assertEqual(quote_check.call_args_list, [call("000001"), call("000002")])
+            self.assertEqual(bridge.last_stale_orders, [])
+            api.order_target_percent.assert_not_called()
+
+    def test_buy_quote_guard_is_rechecked_after_sell_confirmation(self):
+        holding = [{"symbol": "SHSE.600001", "weight": 0.1}]
+        api = fake_native(get_positions=Mock(side_effect=(holding, [])))
+        api.order_target_percent.side_effect = lambda symbol, *_args, **_kwargs: {
+            "order_id": symbol, "status": "filled",
+        }
+        quote_status = {"000001": iter((True, True)), "000002": iter((True, False))}
+        quote_check = Mock(side_effect=lambda code: next(quote_status[code]))
+        with (patch.multiple(mq, HAS_MYQUANT=True, gmtrade_api=api),
+              patch.object(MyQuantBridge, "_risk_blocks_buys", return_value=False)):
+            bridge = MyQuantBridge(LIVE)
+            with self.assertRaisesRegex(MyQuantBridge.BrokerStateUnavailable, "blocks increasing"):
+                bridge.rebalance({"000001": 0.1, "000002": 0.1},
+                                 managed_codes={"600001", "000001", "000002"}, quote_check=quote_check)
+            self.assertEqual(quote_check.call_args_list, [call("000001"), call("000002")] * 2)
             self.assertEqual(api.get_positions.call_count, 2)
-            self.assertEqual(bridge.last_stale_orders[0]["order_id"], "fixture-1")
-            api.order_target_percent.assert_called_once()
+            self.assertEqual([order["order_id"] for order in bridge.last_stale_orders],
+                             ["SHSE.600001", "SZSE.000001"])
+            self.assertEqual([order.args[:2] for order in api.order_target_percent.call_args_list],
+                             [("SHSE.600001", 0.0), ("SZSE.000001", 0.1)])
+
+    def test_dry_run_does_not_consume_live_quote_predicate(self):
+        quote_check = Mock(return_value=False)
+        with patch.object(MyQuantBridge, "_risk_blocks_buys", return_value=False):
+            [order] = MyQuantBridge({}).rebalance({"600001": 0.1}, quote_check=quote_check)
+        self.assertTrue(order["dry_run"])
+        quote_check.assert_not_called()
 
     def test_late_ack_keeps_order_id_and_blocks_next_submission(self):
         tick = [0]

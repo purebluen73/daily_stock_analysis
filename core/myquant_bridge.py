@@ -568,9 +568,8 @@ class MyQuantBridge:
                 or risk_limit(self.config, "MQ_TAKE_PROFIT_PCT") is None
                 or daily_loss_blocked(self.config, BASE_DIR / "data", self.dry_run, today=market_date()))
 
-    def _increase_blocked(self, quote_check):
-        return (self._risk_blocks_buys()
-                or not self.dry_run and quote_check is not None and not quote_check())
+    def _quote_blocks_buy(self, code, quote_check):
+        return not self.dry_run and quote_check is not None and not quote_check(code)
 
     def _fits_portfolio_limits(self, weights):
         return (math.fsum(weights) <= 1.0 + _EPSILON
@@ -610,7 +609,8 @@ class MyQuantBridge:
                 buys.append((code, target))
             else:
                 unchanged.append(held)
-        if buys and (self._increase_blocked(quote_check)
+        if buys and (self._risk_blocks_buys()
+                     or any(self._quote_blocks_buy(code, quote_check) for code, _ in buys)
                      or not self._fits_portfolio_limits(unchanged + [weight for _, weight in sells + buys])):
             raise self.BrokerStateUnavailable("Risk policy blocks increasing broker exposure")
         self._check_deadline()
@@ -640,7 +640,7 @@ class MyQuantBridge:
         try:
             for code, target in targets:
                 self._check_deadline()
-                if increasing and self._increase_blocked(quote_check):
+                if increasing and (self._risk_blocks_buys() or self._quote_blocks_buy(code, quote_check)):
                     raise self.BrokerStateUnavailable("Risk policy blocks increasing broker exposure")
                 try:
                     order = self._order_target_percent(code, target)
