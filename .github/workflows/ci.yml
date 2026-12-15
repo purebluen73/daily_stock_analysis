@@ -14,10 +14,12 @@ jobs:
       - name: install-deps
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pandas numpy requests httpx openai akshare pytest fastapi pydantic python-dotenv PyYAML beautifulsoup4 lxml openpyxl tabulate tqdm
+          python -m pip install "pandas==3.0.0" numpy requests httpx "openai==2.17.0" "akshare==1.18.22" pytest fastapi pydantic python-dotenv PyYAML beautifulsoup4 lxml openpyxl tabulate tqdm
       - name: compile
         run: python -m py_compile data_fetcher.py llm_strategy.py main_fusion.py tg_bot.py stock_analyzer.py evolution_daemon.py self_reflection.py emergency_watcher.py core/config_loader.py core/data_provider.py core/memory_guard.py core/metrics.py core/risk_control.py
       - name: unit-tests
+        env:
+          OPENAI_API_KEY: test-dummy
         run: python -m unittest discover -s tests -p 'test_*.py' -v
       - name: smoke
         run: PYTHON=python bash scripts/smoke_test.sh
