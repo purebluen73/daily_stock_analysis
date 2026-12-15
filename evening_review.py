@@ -103,25 +103,8 @@ NORMALIZED_STRONG_MOVE_RATIO = 0.70
 PROFIT_EFFECT_HISTORY_WINDOW = 60
 PROFIT_EFFECT_HISTORY_MIN_SAMPLES = 10
 
-SENTIMENT_PROMPT = (
-    "用指数、成交额和宽度判断全市场风险。局部赚钱效应综合板别归一化强度、"
-    "历史分位、题材集中度、容量承接和可交易梯队，不得由单日涨停绝对数量决定。"
-    "指数弱而局部走强时，依据可验证主线考虑条件做多与降仓，不得按取最弱项机械决定。"
-    "极弱盘给出继续杀跌和超跌修复两种应对。"
-)
-OUTLOOK_PROMPT = (
-    "概念Top15只是当日强弱候选集，不是次日主线答案。比较多日持续性、生命周期、"
-    "容量、梯队和兑现风险，判断延续、分歧承接、轮动接棒或退潮。合并同源分支，"
-    "用当日细分概念原名给出确认和失效条件，不得按概念Top15顺序逐项照抄。"
-    "筛选2–4个值得跟踪的方向。高位加速时比较低位补涨、邻近分支和逆指数独立方向。"
-)
-STOCK_JUDGMENT_PROMPT = (
-    "按涨幅/自身涨停幅度、题材地位、成交额、趋势位置和次日可交易性比较老龙头、"
-    "新前排及容量核心。候选角色书的观察和高位回避项仅用于诊断。"
-    "情绪龙的熔断线使用板块失效条件。"
-)
 ARTICLE_PROMPT = (
-    "用短句写A股晚间复盘。先给 JSON，然后以 Markdown 写"
+    "依据本次输入，用短句写A股晚间复盘。先给 JSON，然后以 Markdown 写"
     "盘面定调、题材强度、明日观察、次日轮动候选和应对策略。"
     "题材分小标题及角色/股票/观察点/风险表，观察用清单写触发条件，策略写仓位、进攻、回撤和最坏情景。"
     "选两个当日细分概念作轮动候选，以三级编号小标题分段，表列辨识度龙头、弹性先锋、备选补位及晋级和降级条件。"
@@ -177,9 +160,7 @@ TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q={symbols}"
 TENCENT_SPOT_CHUNK_SIZE = 180
 MIN_TENCENT_SPOT_COVERAGE = 0.9
 
-SYSTEM_PROMPT = "\n".join((
-    SENTIMENT_PROMPT, OUTLOOK_PROMPT, STOCK_JUDGMENT_PROMPT, ARTICLE_PROMPT, build_meta_schema_prompt_block(),
-))
+SYSTEM_PROMPT = "\n".join((ARTICLE_PROMPT, build_meta_schema_prompt_block()))
 
 
 def setup_logger() -> logging.Logger:

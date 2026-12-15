@@ -184,9 +184,13 @@ class ResponseValidationTests(unittest.TestCase):
 
         text = self.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
         self.assertIn("原文关注样本：确认后跟随", text)
-        self.assertIn("先定位晚间解盘正文", text)
-        self.assertIn("冰点后重判强修复", text)
-        self.assertIn("默认候选视角", text)
+        self.assertIn("叙述省略股票代码", text)
+        self.assertIn("{key} 引用 1H_evidence", text)
+        self.assertIn("{stop_loss_price}", text)
+        self.assertNotIn("风格核对项", text)
+        schema = json.loads(text.split("JSON 结构 ", 1)[1].split("\n\n", 1)[0])
+        self.assertEqual(tuple(schema["checklist"]), llm_strategy.CHECKLIST_KEYS)
+        self.assertEqual(tuple(schema["scenarios"]), tuple(llm_strategy.SCENARIO_FIELDS))
         self.assertEqual(text.count('"anchors"'), 1)
         self.assertNotIn("valid_tr_days", text)
 
@@ -194,6 +198,7 @@ class ResponseValidationTests(unittest.TestCase):
         invalid = (
             [], {"final_decision": "BUY"},
             dict(self.payload, reason="N/A"),
+            dict(self.payload, identity="样本600123"),
             dict(self.payload, vpa_analysis=[]),
             dict(self.payload, scenarios={"primary": [], "secondary": "震荡", "circuit_breaker": "跌破"}),
             dict(self.payload, scenarios=dict(self.payload["scenarios"], primary="放量站稳999元")),

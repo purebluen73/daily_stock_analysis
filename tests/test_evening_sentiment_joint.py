@@ -200,5 +200,5 @@ def test_prompt_removes_raw_count_gate_and_min_layer_bias_rule():
     assert "强>80" not in er.SYSTEM_PROMPT
     assert "中40-80" not in er.SYSTEM_PROMPT
     assert "若任一为\"弱\"，bias最高只能" not in er.SYSTEM_PROMPT.replace(" ", "")
-    assert "不得按取最弱项机械决定" in er.SYSTEM_PROMPT
-    assert "不得由单日涨停绝对数量" in er.SYSTEM_PROMPT
+    assert "不得按取最弱项机械决定" not in er.SYSTEM_PROMPT
+    assert "不得由单日涨停绝对数量" not in er.SYSTEM_PROMPT

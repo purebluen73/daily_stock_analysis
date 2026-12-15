@@ -39,25 +39,8 @@ ANCHOR_FIELDS = ("target_price", "entry_price", "breakout_price", "breakout_conf
                  "chase_price", "reclaim_price", "resistance_price", "support_price",
                  "stop_loss_price", "limit_up_price", "limit_down_price")
 
-MARKET_GUIDANCE = """以威科夫结构和量价为主判断，近60根日线用于定阶段，长样本用于找压力。先定位晚间解盘正文中的标的，引用其角色、观察、晋级和失效条件；候选数据与历史复盘只作补充。观察/备选/补位写出触发和放弃条件。
-区分主线强势的钦定真龙、非主线但有倍量/突破/脉冲的野龙，以及缺少辨识度的跟风。普涨优先前排。风险、缩量或退潮时默认不接弱票；低吸方针与缩量急跌可共振。核心逆势进攻需要缩量锁筹、独立强势或 Phase C/E 的证据。
-冰点后重判强修复，指数放量与科技主线走强时优先检视核心趋势和容量锚。关键位站稳、持续承接或低开快速回收且不再创新低，可推翻昨晚 WAIT；量比温和仍看实际承接。非核心需多重确认。
-区分持续站稳与单根脉冲。若前一报告提示压力或不追高，引用确认价，早盘试盘后等二次确认，持续封板或锁量可先判。跌回确认位、量能骤降、容量锚失承接或压力位冲高回落，撤销进攻。远离确认位或高乖离时降低仓位或等待再确认。
-默认候选视角。Phase E、妖股或缩量新高优先评估无仓者的弱转强与续强条件；HOLD 用于明确持仓。若不进攻，说明等待的价位、量价确认与失效条件。"""
-
-TECHNICAL_GUIDANCE = """按 VWAP role 判读：context_only 只看成本背景，soft_reference 只参考 VWAP5，primary 用有效周期分析支撑压力与 Wyckoff。VWAP60 跌破收回支持 Spring，放量站上 VWAP20 支持 SOS，长周期过度乖离提示派发风险。
-区分压力附近放量分歧、浅跌洗盘后缩量新高的锁仓，与高位放量滞涨的 BC 派发。若有技术共振，说明其如何支持主副剧本；弱市仍需有价格承接。1H 证据引用输入 1H_evidence 的键，如 {intraday_attack}。"""
-
-STYLE_CHECKLIST = {
-    "⚡弱转强博弈": "真龙或野龙；放量站回 reclaim_price；昨日有量真弱；市场处于分歧震荡。",
-    "🦅空中加油": "有辨识度；调整缩量；放量站稳 breakout_confirm_price；未见 vol_spike_fake_breakout。",
-    "🎣超跌低吸": "有辨识度；未见 gap_down_panic_reversal；近5日量能收缩或持平；市场无失控。",
-    "🛡️趋势防守": "仍有压力前空间；无天量后骤降；Phase E 延续；有脉冲或趋势线未破。",
-    "❌核按钮": "倍量滞涨；触及主压力；题材退潮；近两日持续量增价滞。单次放量不足以确认出货。",
-}
-
-OUTPUT_GUIDANCE = """输出一个 JSON 对象。reason 用身份和证据解释选择，主剧本写最可能走势及触发，副剧本写失败或修复路径，熔断剧本写失效条件。价格和跳空阈值引用输入 anchors 的键，例如 {breakout_confirm_price}，符号和单位由程序填入。行情描述用定性语言；概率可写“概率70%”，成交结构用常用指标名。
-按当前风格顺序填写 checklist 对象内的四项状态。观望写清仍缺失的关键确认。主副剧本与熔断均为下一交易日。主剧本引用确认价，熔断线引用 {stop_loss_price}。"""
+OUTPUT_GUIDANCE = """依据本次输入，输出一个 JSON 对象。reason 用身份和证据解释选择，主剧本写最可能走势及触发，副剧本写失败或修复路径，熔断剧本写失效条件。叙述省略股票代码。价格和跳空阈值引用输入 anchors 的键，例如 {breakout_confirm_price}。日内证据同样用 {key} 引用 1H_evidence 的对应键，无键时省略。行情描述用定性语言，概率可写“概率70%”，成交结构用常用指标名。
+按输入证据填写 checklist 的四项状态，证据不足填 insufficient。观望写清仍缺失的关键确认。主副剧本与熔断均为下一交易日。主剧本引用确认价，熔断线引用 {stop_loss_price}。"""
 
 _CSV_ALIAS = {"日期": "date", "开盘": "open", "最高": "high", "最低": "low", "收盘": "close"}
 _ANCHOR_TOKEN = re.compile(r"\{([a-z][a-z_0-9]*)\}")
@@ -375,15 +358,13 @@ class FusionStrategy:
             data["1H_evidence"] = tech
         schema = dict.fromkeys(REPORT_TEXT_FIELDS, "文本")
         schema.update(
-            trade_style=" / ".join(style for styles in STYLES.values() for style in styles),
-            final_decision=" / ".join(STYLES), confidence="观望时填写数值",
+            trade_style="；".join(f"{decision} 对应 {' / '.join(styles)}" for decision, styles in STYLES.items()),
+            final_decision=" / ".join(STYLES), confidence="0–100 整数",
             checklist=dict.fromkeys(CHECKLIST_KEYS, "insufficient"),
             scenarios=dict.fromkeys(SCENARIO_FIELDS, "文本"),
         )
         article = str(article or "").strip()
         return "\n\n".join((
-            MARKET_GUIDANCE, TECHNICAL_GUIDANCE,
-            "风格核对项 " + json.dumps(STYLE_CHECKLIST, ensure_ascii=False),
             OUTPUT_GUIDANCE, "核对状态 " + " / ".join(CHECKLIST_SCORES),
             "JSON 结构 " + json.dumps(schema, ensure_ascii=False),
             "晚间解盘正文\n" + (article[:12000] + ("\n...[truncated]" if len(article) > 12000 else "") or "N/A"),

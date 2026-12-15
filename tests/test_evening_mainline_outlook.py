@@ -74,10 +74,13 @@ class EveningMainlineOutlookTests(unittest.TestCase):
         self.assertEqual(normalized["mainline_outlook"], outlook)
         self.assertEqual(normalized["rotation_candidates"], [])
 
-    def test_prompts_separate_same_day_strength_from_forward_outlook(self):
-        self.assertIn("概念Top15只是当日强弱候选集，不是次日主线答案", evening_review.SYSTEM_PROMPT)
-        self.assertIn("不得按概念Top15顺序逐项照抄", evening_review.SYSTEM_PROMPT)
-        self.assertIn("mainline_outlook", evening_review.build_meta_schema_prompt_block())
+    def test_compact_prompt_preserves_forward_outlook_schema(self):
+        article, meta = evening_review.SYSTEM_PROMPT.split("\n", 1)
+        self.assertIn("次日轮动候选", article)
+        schema = json.loads(meta)
+        outlook = schema["mainline_outlook"][0]
+        self.assertEqual(set(outlook), {"direction", "role", "outlook", "thesis", "confirmation", "invalidation"})
+        self.assertIn("rotation_candidates", schema)
         self.assertIn("not a recommendation engine", review_boost.EVAL_SYSTEM_PROMPT)
         self.assertIn("not direct T+2 recommendations", review_boost.build_eval_prompt([]))
 

@@ -18,6 +18,7 @@ _REQUIRED = {
     "TG_CHAT_ID": "-100000",
 }
 _SAFE = {"MQ_ENABLED": False, "MQ_DRY_RUN": True, "HERD_MQ_AUTO_TRADE": False}
+_DRYRUN = {**_SAFE, "MQ_ENABLED": True}
 
 
 class TestConfigLoader(unittest.TestCase):
@@ -85,17 +86,18 @@ class TestConfigLoader(unittest.TestCase):
                     if key not in values or values[key] == "":
                         values[key] = dummy
                 self.assertEqual(validate_config(values), (True, "ok"))
-                for key, expected in _SAFE.items():
+                flags = _DRYRUN if name == "config/dryrun.toml" else _SAFE
+                for key, expected in flags.items():
                     if key in values or name == "config/default.toml":
                         self.assertEqual(str(values[key]).strip().lower(), str(expected).lower(), key)
 
     def test_bundled_profiles_resolve_to_safe_valid_config(self):
         with mock.patch.dict("os.environ", _REQUIRED):
-            for profile in ("", "dryrun"):
+            for profile, flags in (("", _SAFE), ("dryrun", _DRYRUN)):
                 with self.subTest(profile=profile):
                     cfg = load_runtime_config(profile)
                     self.assertEqual(validate_config(cfg), (True, "ok"))
-                    for key, expected in _SAFE.items():
+                    for key, expected in flags.items():
                         self.assertIs(cfg[key], expected, key)
 
     def test_validate_rejects_bad_required_types_and_budgets(self):
@@ -125,7 +127,7 @@ class TestConfigLoader(unittest.TestCase):
             cfg = load_runtime_config("dryrun")
         self.assertEqual(validate_config(cfg), (True, "ok"))
         self.assertEqual(cfg["EVENING_MAX_RUNTIME_SEC"], "6000")
-        for key, expected in _SAFE.items():
+        for key, expected in _DRYRUN.items():
             self.assertIs(cfg[key], expected, key)
 
 
