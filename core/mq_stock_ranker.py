@@ -11,7 +11,7 @@ from core.herd_signal_loader import is_herd_active, load_herd_signal
 from core.llm_runtime import extract_chat_message_text, llm_completion_options
 from core.myquant_bridge import normalize_security_code
 from core.risk_control import configured_flag, configured_position_count, finite_number, write_json_snapshot
-from core.trading_calendar import MARKET_TZ
+from core.trading_calendar import MARKET_TZ, is_cn_trading_day
 
 logger = logging.getLogger(__name__)
 BASE_DIR = Path(os.environ.get("STOCK_BASE_DIR") or Path(__file__).resolve().parents[1])
@@ -247,9 +247,23 @@ class MQStockRanker:
     def load_cached_rank() -> dict | None:
         try:
             result = json.loads(RANK_CACHE_PATH.read_bytes())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
-        return result if isinstance(result, dict) else None
+        if not isinstance(result, dict) or result.get("cycle_id") not in ("open", "pm"):
+            return None
+        raw_timestamp = result.get("timestamp")
+        if not isinstance(raw_timestamp, str) or raw_timestamp[10:11] not in ("T", " "):
+            return None
+        try:
+            timestamp = datetime.fromisoformat(raw_timestamp)
+            market_timestamp = (timestamp.astimezone(MARKET_TZ) if timestamp.tzinfo is not None
+                                else timestamp.replace(tzinfo=MARKET_TZ))
+        except (ValueError, OverflowError):
+            return None
+        now = datetime.now(MARKET_TZ)
+        if market_timestamp.date() != now.date() or market_timestamp > now or not is_cn_trading_day(now.date()):
+            return None
+        return result
 
 
 def _active_herd(herd):
