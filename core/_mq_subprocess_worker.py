@@ -182,7 +182,7 @@ def _query_arguments(fn, args, kwargs):
 
 
 def _matches_write_account(fn, args, kwargs, account_id):
-    accounts = ("account", "account_id")
+    accounts = ("account", "account_id", "account_alias")
     if any(key in kwargs and kwargs[key] != account_id for key in accounts):
         return False
     try:
@@ -248,6 +248,22 @@ def _normalize_result(cmd, result):
     return [row] if cmd in _LIST_FIELDS else row
 
 
+def _cancel_arguments(api, args, account_id):
+    order_id = args[0].strip()
+    query = _sdk_function(api, "get_orders")
+    query_args, query_kwargs = _query_arguments(query, (account_id,), {})
+    orders = _normalize_result("get_orders", query(*query_args, **query_kwargs))
+    if not isinstance(orders, list):
+        raise ValueError("Cannot confirm cancellation order account")
+    accounts = {
+        str(row.get("account_id") or "") for row in orders
+        if isinstance(row, dict) and any(str(row.get(key) or "").strip() == order_id for key in _ORDER_ID_FIELDS)
+    }
+    if accounts != {account_id}:
+        raise ValueError("Cannot confirm cancellation order account")
+    return (order_id, *args[1:])
+
+
 def _emit(payload):
     sys.stdout.write(RESULT_PREFIX + json.dumps(payload, allow_nan=False) + "\n")
     sys.stdout.flush()
@@ -300,8 +316,11 @@ def main():
             args, kwargs = _target_order_arguments(api, fn, tuple(args), account_id)
         elif cmd in _LIST_FIELDS or cmd == "get_cash":
             args, kwargs = _query_arguments(fn, args, kwargs)
-        elif cmd in _WRITE_COMMANDS and not _matches_write_account(fn, args, kwargs, account_id):
-            return _fail("Write account differs from bound account")
+        elif cmd in _WRITE_COMMANDS:
+            if not _matches_write_account(fn, args, kwargs, account_id):
+                return _fail("Write account differs from bound account")
+            if cmd == "order_cancel":
+                args = _cancel_arguments(api, args, account_id)
         data = _normalize_result(cmd, fn(*args, **kwargs))
         _emit({"v": PROTOCOL_VERSION, "ok": True, "data": data})
     except Exception as error:
