@@ -253,6 +253,38 @@ class MQProperties(unittest.TestCase):
             self.assertFalse(restarted._dirty)
             target.assert_called_once()
 
+    def test_switch_restarts_without_resending_sale_or_buying_early(self):
+        holdings = [{"symbol": "SHSE.600001", "weight": 0.10}]
+        api = fake_native(get_positions=Mock(return_value=holdings))
+
+        def acknowledge(symbol, weight, **_kwargs):
+            if symbol == "SHSE.600002":
+                holdings.append({"symbol": symbol, "weight": weight})
+            return {"order_id": symbol, "status": "filled"}
+
+        api.order_target_percent.side_effect = acknowledge
+        config = dict(LIVE, MQ_MAX_POSITIONS=1)
+        with self.native(api):
+            first = MQSignalHandler(config, MyQuantBridge(config), data_dir=self.data)
+            first.intended_positions = {"600001": {"target_weight": 0.10}}
+            self.assertTrue(first.process_signal("600001", "SELL", 95, 10))
+            self.assertTrue(first.process_signal("600002", "BUY", 95, 10))
+            first.flush_pending_signals()
+            persisted = json.loads(first._state_path.read_bytes())
+            self.assertEqual(persisted["stale_orders"][0]["order_id"], "SHSE.600001")
+            self.assertEqual(persisted["last_upload_time"], 0.0)
+            api.order_target_percent.assert_called_once()
+
+            restarted = MQSignalHandler(config, MyQuantBridge(config), data_dir=self.data)
+            restarted.load_state()
+            restarted.flush_pending_signals()
+            api.order_target_percent.assert_called_once()
+            holdings.clear()
+            restarted.flush_pending_signals()
+            self.assertEqual([call.args[0] for call in api.order_target_percent.call_args_list],
+                             ["SHSE.600001", "SHSE.600002"])
+            self.assertFalse(restarted._dirty)
+
     def test_snapshot_mismatch_and_sync_contention_preserve_write_barrier(self):
         api = fake_native()
         with self.native(api):
@@ -357,6 +389,32 @@ class MQProperties(unittest.TestCase):
             base | {"timestamp": "2026-12-14T15:10:00", "nav": 1300},
         ], DAY, self.account_id)
         self.assertEqual(prior, base)
+
+    def test_non_trading_days_cannot_sample_nav_or_authorize_buys(self):
+        api = fake_native(get_cash=Mock(return_value={"nav": 1000, "cum_inout": 0}))
+        history = self.data / "mq_nav_history.json"
+        self.write(history, [self.nav])
+        before_history = history.read_bytes()
+        with self.native(api):
+            bridge = MyQuantBridge(LIVE)
+            for year, month, day in ((2026, 12, 19), (2026, 10, 1), (2030, 1, 3)):
+                with self.subTest(day=(year, month, day)):
+                    self.clock = datetime(year, month, day, 10, 30, tzinfo=risk_control.MARKET_TZ)
+                    sample = self.nav | {"date": self.clock.date().isoformat(), "timestamp": self.clock.isoformat()}
+                    self.write(self.nav_state, sample)
+                    before_state = self.nav_state.read_bytes()
+
+                    self.assertFalse(mq_sync.cmd_nav(LIVE))
+                    self.assertFalse(risk_control.nav_sample_is_fresh(sample, self.account_id, self.clock))
+                    self.assertTrue(risk_control.daily_loss_blocked(LIVE, self.data, False, today=self.clock.date()))
+                    with patch.object(myquant_bridge, "market_date", return_value=self.clock.date()):
+                        with self.assertRaises(MyQuantBridge.BrokerStateUnavailable):
+                            bridge.rebalance({"600001": 0.1})
+                    self.assertEqual(self.nav_state.read_bytes(), before_state)
+
+        self.assertEqual(history.read_bytes(), before_history)
+        api.get_cash.assert_not_called()
+        api.order_target_percent.assert_not_called()
 
     def test_intraday_nav_refresh_fails_closed_with_comparable_close_required(self):
         self.nav_state.unlink()

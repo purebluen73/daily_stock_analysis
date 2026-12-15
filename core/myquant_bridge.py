@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -515,6 +516,10 @@ class MyQuantBridge:
             logger.warning("[MQ] get_nav failed: %s", self._safe_error(error))
             return None
 
+    def _route_key(self):
+        route = json.dumps([self._account_id, self._active_endpoint], separators=(",", ":"))
+        return hashlib.sha256(route.encode()).hexdigest()
+
     def _order_target_percent(self, code: str, percent: float) -> dict:
         # A zero target may close an existing STAR holding even if new STAR buys are disabled.
         symbol = to_mq_code(code, allow_star_market=self.allow_star_market or percent == 0)
@@ -524,6 +529,7 @@ class MyQuantBridge:
         }
         if self.dry_run:
             return dict(submitted, order_id=f"dryrun-{symbol}-{time.time_ns()}", status="submitted", dry_run=True)
+        route_key = self._route_key()
         try:
             result = self._sdk_or_subprocess("order_target_percent", symbol, percent)
             [row] = self._validate_account_rows(_as_records(result))
@@ -533,7 +539,7 @@ class MyQuantBridge:
                 raise self.OrderSettlementFailed(f"Order for {code} {state}")
             if not order_id:
                 raise ValueError("Missing broker order ID")
-            return dict(submitted, order_id=order_id, status=state, raw=result)
+            return dict(submitted, order_id=order_id, status=state, route_key=route_key, raw=result)
         except (_MQWriteNonRetryableError, self.OrderSettlementFailed):
             raise
         except Exception as error:
@@ -562,17 +568,26 @@ class MyQuantBridge:
                 or risk_limit(self.config, "MQ_TAKE_PROFIT_PCT") is None
                 or daily_loss_blocked(self.config, BASE_DIR / "data", self.dry_run, today=market_date()))
 
-    def rebalance(self, target_weights: dict[str, float], *, managed_codes: set[str] | None = None) -> list[dict]:
+    def _increase_blocked(self, quote_check):
+        return (self._risk_blocks_buys()
+                or not self.dry_run and quote_check is not None and not quote_check())
+
+    def _fits_portfolio_limits(self, weights):
+        return (math.fsum(weights) <= 1.0 + _EPSILON
+                and sum(weight > 0 for weight in weights) <= configured_position_count(self.config))
+
+    def rebalance(self, target_weights: dict[str, float], *, managed_codes: set[str] | None = None,
+                  quote_check=None) -> list[dict]:
         with self._rebalance_lock:
             if self._live_unavailable or self.last_stale_orders:
                 raise self.BrokerStateUnavailable("Broker route unavailable or orders still unresolved")
             self._deadline = time.monotonic() + self.rebalance_timeout_sec
             try:
-                return self._rebalance(target_weights, managed_codes)
+                return self._rebalance(target_weights, managed_codes, quote_check)
             finally:
                 self._deadline = None
 
-    def _rebalance(self, target_weights, managed_codes):
+    def _rebalance(self, target_weights, managed_codes, quote_check):
         targets = self._validated_targets(target_weights)
         if not self.dry_run and not configured_flag(self.config, "MQ_ENABLED", False):
             raise self.BrokerStateUnavailable("Broker writes are disabled")
@@ -595,26 +610,37 @@ class MyQuantBridge:
                 buys.append((code, target))
             else:
                 unchanged.append(held)
-        if buys and (self._risk_blocks_buys()
-                     or math.fsum(unchanged + [weight for _, weight in sells + buys]) > 1.0 + _EPSILON
-                     or sum(weight > 0 for weight in unchanged) + sum(weight > 0 for _, weight in sells + buys)
-                     > configured_position_count(self.config)):
+        if buys and (self._increase_blocked(quote_check)
+                     or not self._fits_portfolio_limits(unchanged + [weight for _, weight in sells + buys])):
             raise self.BrokerStateUnavailable("Risk policy blocks increasing broker exposure")
         self._check_deadline()
+        route_key = self._route_key() if sells and buys and not self.dry_run else None
         submitted = self._submit_leg(sells)
         try:
-            return submitted + self._submit_leg(buys, increasing=True)
+            if route_key is not None:
+                latest = self._get_broker_positions()
+                self._check_deadline()
+                if (latest is None or self._route_key() != route_key or latest.keys() - managed
+                        or any(not _target_confirmed(latest.get(code, 0.0), target)
+                               for code, target in sells)):
+                    raise self.BrokerStateUnavailable("Broker positions do not confirm the sell leg")
+                buys = [(code, target) for code, target in buys
+                        if (held := latest.get(code, 0.0)) < target
+                        and (held == 0 or target - held > _REBALANCE_TOLERANCE)]
+                if not self._fits_portfolio_limits((latest | dict(buys)).values()):
+                    raise self.BrokerStateUnavailable("Latest broker weights exceed portfolio limits")
+            return submitted + self._submit_leg(buys, increasing=True, quote_check=quote_check)
         except Exception:
             if not self.dry_run:
                 self.last_stale_orders = [_pending_order(order) for order in submitted] + self.last_stale_orders
             raise
 
-    def _submit_leg(self, targets, *, increasing=False):
+    def _submit_leg(self, targets, *, increasing=False, quote_check=None):
         submitted = []
         try:
             for code, target in targets:
                 self._check_deadline()
-                if increasing and self._risk_blocks_buys():
+                if increasing and self._increase_blocked(quote_check):
                     raise self.BrokerStateUnavailable("Risk policy blocks increasing broker exposure")
                 try:
                     order = self._order_target_percent(code, target)
@@ -689,8 +715,12 @@ class MyQuantBridge:
         current = self.get_orders()
         reports = self.get_execution_reports()
         states = _build_order_state_map(current or [], reports or [])
+        route_key = self._route_key()
         unresolved = []
         for order in orders:
+            if order.get("route_key", route_key) != route_key:
+                unresolved.append(order)
+                continue
             state = states.get(str(order.get("order_id", "")), _order_state(order))
             target = _number(order.get("target_percent"))
             if state in _FAILED_ORDER_STATES:
@@ -710,7 +740,7 @@ def _target_confirmed(held, target):
 
 
 def _pending_order(order):
-    return {key: order[key] for key in ("order_id", "code", "target_percent", "status", "submit_ts", "reason") if key in order}
+    return {key: order[key] for key in ("order_id", "code", "target_percent", "status", "submit_ts", "reason", "route_key") if key in order}
 
 
 def _positive_int(value, default):

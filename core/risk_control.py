@@ -9,7 +9,7 @@ from datetime import date, datetime, time
 from functools import lru_cache
 from pathlib import Path
 
-from core.trading_calendar import MARKET_TZ, CalendarYearUnsupported, prev_cn_trading_days
+from core.trading_calendar import MARKET_TZ, CalendarYearUnsupported, is_cn_trading_day, prev_cn_trading_days
 
 logger = logging.getLogger(__name__)
 ABSOLUTE_MAX_POSITIONS = 10
@@ -97,11 +97,13 @@ def _sample_time(sample):
 
 
 def nav_sample_is_fresh(sample, account_id, now):
-    if (not isinstance(sample, dict) or not account_id or sample.get("account_id") != account_id
-            or sample.get("date") != now.date().isoformat() or sample.get("dry_run")):
+    today = now.date()
+    if (not is_cn_trading_day(today) or not isinstance(sample, dict)
+            or not account_id or sample.get("account_id") != account_id
+            or sample.get("date") != today.isoformat() or sample.get("dry_run")):
         return False
     stamp = _sample_time(sample)
-    return (stamp is not None and stamp.date() == now.date()
+    return (stamp is not None and stamp.date() == today
             and 0 <= (now - stamp).total_seconds() < _NAV_MAX_AGE_SEC)
 
 
@@ -206,20 +208,20 @@ def lock_risk_snapshot(path: Path):
 
 
 def sample_nav(bridge, data, account_id) -> bool:
-    if not account_id:
+    started = market_now()
+    if not account_id or not is_cn_trading_day(started.date()):
         return False
     state_path = data.parent / ".nav_state.json"
     history_path = data / "mq_nav_history.json"
     try:
         with lock_risk_snapshot(state_path):
-            return _write_nav_sample(bridge, account_id, state_path, history_path)
+            return _write_nav_sample(bridge, account_id, state_path, history_path, started)
     except (OSError, ValueError, TypeError) as error:
         logger.error("[MQ NAV] NAV update failed: %s", type(error).__name__)
         return False
 
 
-def _write_nav_sample(bridge, account_id, state_path, history_path):
-    started = market_now()
+def _write_nav_sample(bridge, account_id, state_path, history_path, started):
     today = started.date()
     state = read_risk_json(state_path)
     state = state if isinstance(state, dict) and state.get("account_id") == account_id else {}
