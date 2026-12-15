@@ -217,6 +217,28 @@ class TestBrokerRoute(unittest.TestCase):
                     self.assertEqual(bridge.pull_positions(), {"600001": valid["weight"]})
             api.get_cash.assert_not_called()
 
+    def test_derived_weight_rejects_real_exposure_that_would_become_zero(self):
+        api = fake_native()
+        symbol = "SHSE.600001"
+        with patch.multiple(mq, HAS_MYQUANT=True, gmtrade_api=api):
+            bridge = MyQuantBridge(LIVE)
+            api.get_positions.return_value = [{"symbol": symbol, "market_value": 0, "volume": 10}]
+            self.assertIsNone(bridge.pull_positions())
+            api.get_cash.assert_not_called()
+
+            api.get_cash.return_value = {"nav": 1e308}
+            api.get_positions.return_value = [{"symbol": symbol, "market_value": 5e-324}]
+            self.assertIsNone(bridge.pull_positions())
+            api.get_cash.assert_called_once()
+
+            api.get_cash.return_value = {"nav": 1000}
+            for position, weight in (({"market_value": 0, "volume": 0}, 0.0),
+                                     ({"market_value": 100, "volume": 10}, 0.1),
+                                     ({"weight": 0.1, "volume": 10}, 0.1)):
+                with self.subTest(position=position):
+                    api.get_positions.return_value = [{"symbol": symbol, **position}]
+                    self.assertEqual(bridge.pull_positions(), {"600001": weight})
+
     def test_position_weights_cannot_mix_cash_from_another_broker_endpoint(self):
         api = fake_native(get_positions=Mock(return_value=[{"symbol": "SHSE.600001", "market_value": 400}]))
         with patch.multiple(mq, HAS_MYQUANT=True, gmtrade_api=api):
@@ -306,6 +328,7 @@ class TestBrokerRoute(unittest.TestCase):
     def test_unconfirmed_sell_snapshot_blocks_buy_for_every_failure_shape(self):
         holding = [{"symbol": "SHSE.600001", "weight": 0.1}]
         for snapshot in (holding, None,
+                         [{"symbol": "SHSE.600001", "market_value": 0, "volume": 10}],
                          [{"symbol": "SHSE.600002", "weight": 0.1}],
                          [{"symbol": "SZSE.000001", "weight": 0.0, "account_id": "offline-other"}]):
             with self.subTest(snapshot=snapshot):

@@ -413,7 +413,9 @@ class MyQuantBridge:
                 raise self.BrokerStateUnavailable("Invalid broker position row")
             if str(row.get("side", "")).lower() in {"2", "short", "positionside_short"}:
                 raise self.BrokerStateUnavailable("Short broker positions are unsupported")
-            if _number(row.get("weight")) == 0 and any(
+            weight = _number(row.get("weight"))
+            zero_weight = weight == 0 or (weight is None and _number(row.get("market_value")) == 0)
+            if zero_weight and any(
                 (value := _number(row.get(key))) is not None and value > 0
                 for key in ("market_value", "volume")
             ):
@@ -443,7 +445,7 @@ class MyQuantBridge:
                     if nav is None or nav <= 0:
                         raise self.BrokerStateUnavailable("NAV unavailable for position weights")
                 weight = market_value / nav
-                if not math.isfinite(weight):
+                if not math.isfinite(weight) or (weight == 0 and market_value > 0):
                     raise self.BrokerStateUnavailable(f"Invalid derived weight for {code}")
             weights[code] = weight
         return weights
