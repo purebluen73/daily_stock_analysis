@@ -9,13 +9,13 @@ from datetime import date, datetime
 from functools import wraps
 from pathlib import Path
 
-from core.herd_signal_loader import is_herd_active
+from core.herd_signal_loader import _normalize_signal, is_herd_active
 from core.myquant_bridge import (
     MyQuantBridge, _FAILED_ORDER_STATES, _MQWriteNonRetryableError, _target_confirmed,
     confirmed_buy_fills, normalize_security_code, to_mq_code,
 )
 from core.risk_control import (
-    configured_flag, configured_position_count, daily_loss_blocked,
+    _unique_json_object, configured_flag, configured_position_count, daily_loss_blocked,
     effective_single_position_cap, finite_number, is_black_swan_active, lock_risk_snapshot, market_date,
     market_now, nav_sample_is_fresh, parse_market_date, read_risk_json, risk_limit, sample_nav,
     write_json_snapshot,
@@ -147,7 +147,7 @@ class MQSignalHandler:
             stamp = _snapshot_stamp(self._state_path)
             if self._live and stamp == self._state_stamp and not self._state_unavailable:
                 return
-            state = json.loads(self._state_path.read_bytes())
+            state = json.loads(self._state_path.read_bytes(), object_pairs_hook=_unique_json_object)
         except FileNotFoundError:
             if self._live and self._state_stamp is not None:
                 self._state_unavailable = True
@@ -452,15 +452,14 @@ class MQSignalHandler:
     def process_herd_signal(self, herd_data: dict | None) -> list[str]:
         if self._state_unavailable or not is_herd_active(herd_data):
             return []
-        sig = herd_data.get("signal")
-        snapshot = herd_data.get("snapshot_type")
-        if (not isinstance(sig, str) or sig not in {"ENTRY", "HOLD", "SWITCH", "EXIT_ALL", "EXIT_WARNING"}
-                or snapshot not in (None, "", "final")):
-            return []
-        auto_trade = _cfg_bool(self.config, "HERD_MQ_AUTO_TRADE", False)
-        if auto_trade and self._live and snapshot != "final":
-            return []
         today = market_date()
+        validated = _normalize_signal(herd_data, today, 1, True)
+        if not validated["active"]:
+            return []
+        sig = validated["signal"]
+        auto_trade = _cfg_bool(self.config, "HERD_MQ_AUTO_TRADE", False)
+        if auto_trade and self._live and validated["snapshot_type"] != "final":
+            return []
         trading_day = parse_market_date(herd_data.get("trading_day"))
         if (trading_day is None or trading_day > today or not is_supported_year(today.year)
                 or not is_cn_trading_day(trading_day)):
@@ -491,7 +490,7 @@ class MQSignalHandler:
         prior_exits, prior_dirty = self.pending_exits.copy(), self._dirty
         self._rollover_cooldown(today)
         try:
-            actions = self._apply_herd_signal(sig, holding, previous, herd_data, today, auto_trade)
+            actions = self._apply_herd_signal(sig, holding, previous, validated, today, auto_trade)
             if not actions:
                 if self.cooldown_date != prior_cooldown[1]:
                     self._save_state()
@@ -559,7 +558,7 @@ class MQSignalHandler:
         return {code: value / total for code, value in weights.items()} if total > 1.0 else weights
 
     @_portfolio_update
-    def flush_pending_signals(self):
+    def flush_pending_signals(self, *, quote_check=None):
         if (not self._dirty or self.untracked_broker_positions or self._state_unavailable
                 or getattr(self.bridge, "_live_unavailable", False) is True
                 or self.dry_run and getattr(self.bridge, "dry_run", True) is False):
@@ -591,7 +590,8 @@ class MQSignalHandler:
                 self._save_state()
                 return
 
-        blocked = self._increase_blocked(market_date())
+        blocked = ((self._live and quote_check is not None and not quote_check())
+                   or self._increase_blocked(market_date()))
         requested = weights
         if blocked:
             weights = {code: min(weight, self.broker_snapshot.get(code, 0.0)) for code, weight in weights.items()}
@@ -611,7 +611,9 @@ class MQSignalHandler:
 
         try:
             if isinstance(self.bridge, MyQuantBridge) and self._live:
-                orders = self.bridge.rebalance(weights, managed_codes=set(self.intended_positions) | self.pending_exits)
+                checks = {"quote_check": quote_check} if quote_check is not None else {}
+                orders = self.bridge.rebalance(weights, managed_codes=set(self.intended_positions) | self.pending_exits,
+                                               **checks)
             else:
                 orders = self.bridge.rebalance(weights)
             if isinstance(orders, list) and any(

@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core import mq_signal_handler as handler_module, risk_control
+from core.herd_signal_loader import _normalize_signal
 from core.mq_signal_handler import MQSignalHandler
 
 
@@ -146,6 +147,60 @@ class TestSignalHandlerState(unittest.TestCase):
                 self.assertEqual(self.handler.process_herd_signal(self.herd(**changes)), [])
         self.assertEqual(self.handler.intended_positions, {})
         self.assertFalse(self.handler._state_path.exists())
+
+    def test_live_herd_requires_explicit_final_and_consistent_target_in_both_paths(self):
+        config = self.config | {"MQ_DRY_RUN": False, "MQ_ACCOUNT_ID": "fixture"}
+        bridge = Mock(dry_run=False, _live_unavailable=False)
+        handler = MQSignalHandler(config, bridge, data_dir=self.data)
+        raw = self.herd(schema_version=3)
+        no_type = {key: value for key, value in raw.items() if key != "snapshot_type"}
+        conflicting = raw | {"layer2_candidates": [*raw["layer2_candidates"], {
+            "code": "600001", "score": 85, "latest_price": 12,
+        }]}
+        with patch.object(handler, "_increase_blocked", return_value=False):
+            for bad in (no_type, raw | {"snapshot_type": False}, conflicting):
+                for signal in (bad, _normalize_signal(bad, self.today, 1, True)):
+                    self.assertEqual(handler.process_herd_signal(signal), [])
+                    self.assertEqual(handler.intended_positions, {})
+                    self.assertFalse(handler._state_path.exists())
+            self.assertTrue(handler.process_herd_signal(raw))
+        bridge.rebalance.assert_not_called()
+
+    def test_live_flush_freezes_queued_increase_when_quotes_are_stale(self):
+        bridge = Mock(dry_run=False, _live_unavailable=False)
+        handler = MQSignalHandler(self.config | {"MQ_DRY_RUN": False, "MQ_ACCOUNT_ID": "fixture"},
+                                  bridge, data_dir=self.data)
+        with patch.object(handler, "_increase_blocked", return_value=False):
+            self.assertTrue(handler.process_signal("600001", "BUY", 90, 10))
+            bridge.pull_positions.return_value = {}
+            handler.flush_pending_signals(quote_check=lambda: False)
+            bridge.rebalance.assert_not_called()
+            self.assertTrue(handler._dirty)
+
+            self.assertTrue(handler.process_signal("600001", "SELL", 0, 0))
+            bridge.pull_positions.side_effect = [{"600001": 0.1}, {}]
+            bridge.rebalance.return_value = []
+            handler.flush_pending_signals(quote_check=lambda: False)
+            bridge.rebalance.assert_called_once_with({})
+            self.assertFalse(handler._dirty)
+
+    def test_duplicate_state_keys_cannot_erase_a_persisted_unknown_ack(self):
+        bridge = Mock(dry_run=False, _live_unavailable=False)
+        config = self.config | {"MQ_DRY_RUN": False, "MQ_ACCOUNT_ID": "fixture"}
+        handler = MQSignalHandler(config, bridge, data_dir=self.data)
+        with patch.object(handler, "_increase_blocked", return_value=False):
+            self.assertTrue(handler.process_signal("600001", "BUY", 90, 10))
+        clean = handler._state_path.read_text(encoding="utf-8")
+        corrupted = clean.replace('"stale_orders":[]',
+                                  '"stale_orders":[{"order_id":"","reason":"unknown"}],"stale_orders":[]')
+        self.assertNotEqual(corrupted, clean)
+        handler._state_path.write_text(corrupted, encoding="utf-8")
+        restored = MQSignalHandler(config, bridge, data_dir=self.data)
+        restored.load_state()
+        restored.flush_pending_signals()
+        self.assertTrue(restored._state_unavailable)
+        bridge.rebalance.assert_not_called()
+        self.assertEqual(restored._state_path.read_text(encoding="utf-8"), corrupted)
 
     def test_switch_preflights_target_and_can_reuse_the_released_slot(self):
         self.config.update(MQ_MAX_POSITIONS=1, MQ_RANK_EXEMPT_CONFIDENCE=85)

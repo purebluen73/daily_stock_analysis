@@ -144,6 +144,7 @@ class TradingInvariants(unittest.TestCase):
             with self.subTest(stale=stale, elapsed=elapsed):
                 now = CLOCK + timedelta(hours=10)
                 seen = []
+                flush_permissions = []
                 provider = SimpleNamespace(ok=True, stale=stale, data=frame,
                                            provider="cache" if stale else "sina", granularity="realtime")
 
@@ -159,6 +160,7 @@ class TradingInvariants(unittest.TestCase):
                 handler = Mock(intended_positions={CODE: {}})
                 handler.process_herd_signal.side_effect = herd
                 handler.check_auto_exit.side_effect = auto_exit
+                handler.flush_pending_signals.side_effect = lambda *, quote_check: flush_permissions.append(quote_check())
                 with (patch.object(evolution, "market_time", side_effect=lambda: now),
                       patch.object(evolution, "get_provider", return_value=Mock(get_spot_snapshot=Mock(return_value=provider))),
                       patch.object(evolution, "load_json", return_value={}),
@@ -169,6 +171,7 @@ class TradingInvariants(unittest.TestCase):
                         handler, Mock(), lambda: True, Mock(side_effect=[True, False]), lambda: 60,
                     )
                 self.assertEqual(seen, [expected])
+                self.assertEqual(flush_permissions, [bool(expected)])
                 self.assertEqual(rank.call_count, int(not stale))
                 handler.flush_pending_signals.assert_called_once()
 

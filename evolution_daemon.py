@@ -813,7 +813,7 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
                     if exited:
                         logger.info("[MQ] auto_exit triggered: %s", [item.get("code") for item in exited])
                 if can_act():
-                    handler.flush_pending_signals()
+                    handler.flush_pending_signals(quote_check=can_use_mq_quotes)
             except Exception:
                 logger.exception("[MQ] end-of-cycle sync failed")
         total_awakened += awakened

@@ -139,7 +139,8 @@ def _normalize_signal(
     date_text = _safe_text(raw.get("date"))
     trading_day = _safe_text(raw.get("trading_day"), date_text)
     signal_raw = str(raw.get("signal", "WAIT")).strip().upper()
-    snapshot_type = _safe_text(raw.get("snapshot_type"), "final").lower()
+    raw_snapshot_type = raw.get("snapshot_type", "")
+    snapshot_type = raw_snapshot_type.strip().lower() if isinstance(raw_snapshot_type, str) else ""
     schema_version = raw.get("schema_version", 1)
     data_quality = raw.get("data_quality", {})
     holding = _code_list(raw.get("holding"))
@@ -153,6 +154,8 @@ def _normalize_signal(
         reasons.append("missing_signal_file")
     if raw.get("_stale") or raw.get("stale"):
         reasons.append("source_stale_flag")
+    if not isinstance(raw_snapshot_type, str) or snapshot_type not in ("", "preview", "final"):
+        reasons.append("invalid_snapshot_type")
     if snapshot_type == "preview":
         reasons.append("preview_snapshot_not_authoritative")
     if not _supported_schema(schema_version):
