@@ -1,145 +1,141 @@
 #!/usr/bin/env python3
-"""
-紧急守护器（独立于 tg_bot.py）
-- 不再调用 Telegram getUpdates（避免与 tg_bot.py 轮询竞争导致 409 Conflict）
-- 仅做本地健康守护：监控 tg_bot.py 心跳文件 `.heartbeat`
-- 当心跳超时时，触发 `.force_restart` + 清理 tg_bot.py，由 keep_alive.sh 自动拉起
-"""
+"""Recover this installation's Telegram bot when its local heartbeat stalls."""
 
 import datetime
+import math
+import os
+import re
+import signal
 import subprocess
 import time
 from pathlib import Path
 
 from core.config_loader import load_runtime_config
-from core.http_client import post_form_with_retry
 
-BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.toml"
+BASE_DIR = Path(os.getenv("STOCK_BASE_DIR") or Path(__file__).parent).expanduser().resolve()
 HEARTBEAT_FILE = BASE_DIR / ".heartbeat"
 FORCE_RESTART_FILE = BASE_DIR / ".force_restart"
+BOT_SCRIPT = Path(__file__).resolve().with_name("tg_bot.py")
 
 HEARTBEAT_STALE_SEC = 120
+STARTUP_GRACE_SEC = HEARTBEAT_STALE_SEC
 CHECK_INTERVAL_SEC = 10
 RESTART_COOLDOWN_SEC = 300
-
-
-def parse_val(raw: str) -> str:
-    val = raw.strip()
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        return val[1:-1]
-    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
-        return val[1:-1]
-    return val
-
-
-def load_config() -> dict:
-    return load_runtime_config()
-
-
-def send_message(token: str, chat_id: str, text: str) -> None:
-    if not token or not chat_id:
-        return
-
-    result = post_form_with_retry(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data={"chat_id": chat_id, "text": text},
-        timeout=(5, 12),
-        max_retries=2,
-        backoff_base_sec=1.0,
-    )
-    if not result.ok:
-        print(
-            "[Watcher] notify failed "
-            f"type={result.error_type} status={result.status_code} "
-            f"attempts={result.attempts} err={result.error}"
-        )
-
-
-def list_bot_pids() -> list[str]:
-    check = subprocess.run(
-        ["pgrep", "-f", "tg_bot.py"],
-        capture_output=True,
-        text=True,
-    )
-    if check.returncode != 0:
-        return []
-    return [x.strip() for x in check.stdout.splitlines() if x.strip()]
-
-
-def kill_bot_processes() -> tuple[int, int]:
-    result = subprocess.run(
-        ["pkill", "-9", "-f", "tg_bot.py"],
-        capture_output=True,
-        text=True,
-    )
-    time.sleep(1)
-    remaining = len(list_bot_pids())
-    return result.returncode, remaining
+PYTHON_NAME = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?", re.IGNORECASE)
+BOT_COMMAND = re.compile(rf"(?:/.*?/)?{PYTHON_NAME.pattern}\s+(?P<script>/.*)", re.IGNORECASE)
 
 
 def heartbeat_age_sec() -> float:
-    if not HEARTBEAT_FILE.exists():
-        return 10**9
-    return max(0.0, time.time() - HEARTBEAT_FILE.stat().st_mtime)
+    try:
+        mtime = HEARTBEAT_FILE.stat().st_mtime
+    except FileNotFoundError:
+        return math.inf
+    return max(0.0, time.time() - mtime)
 
 
-def mark_force_restart(reason: str) -> None:
-    payload = f"{datetime.datetime.now().isoformat()}|source=watcher|reason={reason}\n"
+def should_restart(age: float, observed_for: float, since_restart: float) -> bool:
+    # A persistent heartbeat may predate a fresh bot process after VM replacement.
+    return age > HEARTBEAT_STALE_SEC and observed_for > STARTUP_GRACE_SEC and since_restart > RESTART_COOLDOWN_SEC
+
+
+def list_bot_pids() -> set[int]:
+    result = subprocess.run(
+        ["ps", "-axww", "-o", "pid=,ucomm=,args="], capture_output=True, text=True, check=True, timeout=5,
+    )
+    pids = set()
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=2)
+        if len(fields) != 3:
+            continue
+        pid, name, command = fields
+        if not pid.isdecimal() or int(pid) < 2 or not PYTHON_NAME.fullmatch(name):
+            continue
+        # systemd and keep_alive both invoke the script by absolute path.
+        matched = BOT_COMMAND.fullmatch(command)
+        if matched:
+            try:
+                script_path = Path(matched["script"]).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if script_path == BOT_SCRIPT:
+                pids.add(int(pid))
+    return pids
+
+
+def _notify(config, text):
+    token = config.get("TG_BOT_TOKEN")
+    chat_id = str(config.get("TG_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return
+    try:
+        from core.http_client import post_form_with_retry
+
+        result = post_form_with_retry(
+            f"https://api.telegram.org/bot{token}/sendMessage", data={"chat_id": chat_id, "text": text},
+            timeout=(5, 12), max_retries=2, backoff_base_sec=1.0, respect_retry_after=False,
+        )
+        if not result.ok:
+            print(f"[Watcher] notify failed type={result.error_type} status={result.status_code}", flush=True)
+    except Exception as exc:
+        print(f"[Watcher] notify failed: {exc}", flush=True)
+
+
+def _recover(pids, age, config):
+    payload = f"{datetime.datetime.now().isoformat()}|source=watcher|reason=heartbeat_stale\n"
     FORCE_RESTART_FILE.write_text(payload, encoding="utf-8")
+    signaled = failed = 0
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            signaled += 1
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            failed += 1
+            print(f"[Watcher] could not stop pid={pid}: {exc}", flush=True)
+    age_text = f"{int(age)}s" if math.isfinite(age) else "文件缺失"
+    message = f"🚨 [Watcher] tg_bot 心跳超时（{age_text}），已发出停止信号 {signaled} 个，失败 {failed} 个。"
+    print(message, flush=True)
+    _notify(config, message)
+
+
+def watch() -> None:
+    config = load_runtime_config()
+    print(f"[Watcher] started. stale={HEARTBEAT_STALE_SEC}s grace={STARTUP_GRACE_SEC}s", flush=True)
+    last_attempt = -math.inf
+    first_seen = {}
+    while True:
+        delay = CHECK_INTERVAL_SEC
+        try:
+            pids = list_bot_pids()
+            now = time.monotonic()
+            first_seen = {pid: first_seen.get(pid, now) for pid in pids}
+            if pids:
+                age = heartbeat_age_sec()
+                if (
+                    should_restart(age, now - max(first_seen.values()), now - last_attempt)
+                    and pids == list_bot_pids()
+                    and heartbeat_age_sec() > HEARTBEAT_STALE_SEC
+                ):
+                    last_attempt = now
+                    _recover(pids, age, config)
+        except Exception as exc:
+            print(f"[Watcher] guard error: {exc}", flush=True)
+            delay *= 2
+        time.sleep(delay)
 
 
 def main() -> None:
-    cfg = load_config()
-    token = cfg.get("TG_BOT_TOKEN", "")
-    admin_chat_id = str(cfg.get("TG_CHAT_ID", "")).strip()
+    def request_stop(_signum, _frame):
+        raise SystemExit(0)
 
-    print(
-        f"[Watcher] started. mode=heartbeat_guard "
-        f"stale={HEARTBEAT_STALE_SEC}s interval={CHECK_INTERVAL_SEC}s"
-    )
-    last_restart_ts = 0.0
-    # Startup grace: the heartbeat file lives in the persistent workspace,
-    # so after a VM replacement its mtime predates the fresh tg_bot start.
-    # Without a grace period the watcher kills the just-started bot and
-    # sends a false alert on every VM replacement (~every 30 min).
-    started_ts = time.time()
-
-    while True:
-        try:
-            pids = list_bot_pids()
-            if not pids:
-                time.sleep(CHECK_INTERVAL_SEC)
-                continue
-
-            age = heartbeat_age_sec()
-            now = time.time()
-            if (
-                age > HEARTBEAT_STALE_SEC
-                and (now - started_ts) > HEARTBEAT_STALE_SEC
-                and (now - last_restart_ts) > RESTART_COOLDOWN_SEC
-            ):
-                mark_force_restart("heartbeat_stale")
-                msg = f"🚨 [Watcher] 检测到 tg_bot 心跳超时({int(age)}s)，开始强制重启。"
-                print(msg)
-                send_message(token, admin_chat_id, msg)
-
-                rc, remaining = kill_bot_processes()
-                last_restart_ts = now
-
-                if remaining == 0:
-                    ok_msg = f"✅ [Watcher] 清理完成 (pkill_rc={rc})，等待 systemd（或 keep_alive 兜底）拉起。"
-                    print(ok_msg)
-                    send_message(token, admin_chat_id, ok_msg)
-                else:
-                    warn_msg = f"⚠️ [Watcher] 清理后仍有 {remaining} 个 tg_bot 进程 (pkill_rc={rc})。"
-                    print(warn_msg)
-                    send_message(token, admin_chat_id, warn_msg)
-
-            time.sleep(CHECK_INTERVAL_SEC)
-        except Exception as e:
-            print(f"[Watcher] guard error: {e}")
-            time.sleep(min(60, CHECK_INTERVAL_SEC * 2))
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        watch()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
