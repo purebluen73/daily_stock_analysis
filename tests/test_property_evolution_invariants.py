@@ -140,12 +140,16 @@ class TradingInvariants(unittest.TestCase):
 
     def test_mq_ignores_cached_and_expired_quotes_but_evaluates_holding_timeout(self):
         frame = pd.DataFrame({"代码": [CODE], "最新价": [5.0]})
-        for stale, elapsed, expected in ((True, 0, {}), (False, 301, {}), (False, 10, {CODE: 5.0})):
-            with self.subTest(stale=stale, elapsed=elapsed):
+        for stale, elapsed, quotes, expected in (
+            (True, 0, frame, {}), (False, 301, frame, {}), (False, 10, frame, {CODE: 5.0}),
+            (False, 0, frame.assign(最新价=0), {}), (False, 0, frame.assign(最新价=True), {}),
+            (False, 0, frame.assign(代码="000010"), {}), (False, 0, None, {}),
+        ):
+            with self.subTest(stale=stale, elapsed=elapsed, expected=expected):
                 now = CLOCK + timedelta(hours=10)
                 seen = []
                 flush_permissions = []
-                provider = SimpleNamespace(ok=True, stale=stale, data=frame,
+                provider = SimpleNamespace(ok=True, stale=stale, data=quotes,
                                            provider="cache" if stale else "sina", granularity="realtime")
 
                 def herd(_snapshot):
@@ -160,11 +164,12 @@ class TradingInvariants(unittest.TestCase):
                 handler = Mock(intended_positions={CODE: {}})
                 handler.process_herd_signal.side_effect = herd
                 handler.check_auto_exit.side_effect = auto_exit
-                handler.flush_pending_signals.side_effect = lambda *, quote_check: flush_permissions.append(quote_check())
+                handler.flush_pending_signals.side_effect = lambda *, quote_check: flush_permissions.append(quote_check(CODE))
                 with (patch.object(evolution, "market_time", side_effect=lambda: now),
                       patch.object(evolution, "get_provider", return_value=Mock(get_spot_snapshot=Mock(return_value=provider))),
                       patch.object(evolution, "load_json", return_value={}),
                       patch.object(evolution, "_load_herd_signal", return_value={}),
+                      patch.object(evolution.time, "sleep"),
                       patch.object(evolution, "_update_mq_ranks") as rank):
                     evolution._run_cycles(
                         Mock(), "model", {}, {}, {}, {}, [], {}, {}, Mock(),
@@ -172,8 +177,26 @@ class TradingInvariants(unittest.TestCase):
                     )
                 self.assertEqual(seen, [expected])
                 self.assertEqual(flush_permissions, [bool(expected)])
-                self.assertEqual(rank.call_count, int(not stale))
+                self.assertEqual(rank.call_count, int(not stale and quotes is not None))
                 handler.flush_pending_signals.assert_called_once()
+
+    def test_rank_hold_actions_require_an_observed_price_for_each_holding(self):
+        valid, unknown = CODE, "000010"
+        handler = Mock(intended_positions={valid: {}, unknown: {}})
+        ranker = Mock()
+        ranker.rank.return_value = {
+            "cycle_id": "open", "buy_candidates": [],
+            "hold_assessments": [{"code": valid, "action": "REDUCE"}, {"code": unknown, "action": "EXIT"}],
+        }
+        now = CLOCK + timedelta(hours=10)
+        frame = pd.DataFrame({"代码": [valid, unknown], "最新价": [5.0, 0.0]})
+        with patch.object(evolution, "load_json", return_value={}):
+            result = evolution._update_mq_ranks(
+                handler, ranker, set(), None, now, lambda: True, [],
+                frame, {}, {"battle_plan": "fixture", "source_concepts": []},
+            )
+        self.assertEqual(result["hold_assessments"], [{"code": valid, "action": "REDUCE"}])
+        handler.process_hold_assessments.assert_called_once_with(result)
 
     def test_canonical_spot_and_daily_slices_preserve_lots(self):
         rng = random.Random(69237)

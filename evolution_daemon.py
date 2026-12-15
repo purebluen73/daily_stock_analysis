@@ -369,11 +369,14 @@ def _build_rank_stock_data(stocks, realtime_df, history_cache):
 
 
 def _extract_latest_prices(realtime_df, codes):
+    from pandas.api.types import is_bool
+
     rows = _mq_quote_rows(realtime_df)
-    if rows is None:
+    if rows is None or "最新价" not in rows:
         return {}
-    prices = rows["最新价"]
-    return {code: _mq_float(prices.at[code]) for code in codes if code in prices.index}
+    prices = rows["最新价"].reindex(list(codes))
+    return {code: price for code, raw in prices.items()
+            if not is_bool(raw) and (price := finite_number(raw, 0.0)) > 0}
 
 
 INTRADAY_PROMPT = """结合方针、报告 R 与盘中证据给出模拟决策。
@@ -607,7 +610,8 @@ def _update_mq_ranks(handler, ranker, ranks_done, current_rank, now, can_act, st
         try:
             rank_context = f"battle_plan={context['battle_plan']}\nsource_concepts={','.join(context['source_concepts']) or 'none'}"
             if stock_data is None:
-                stock_data = _build_rank_stock_data(stocks, frame, history)
+                instruments = list(dict.fromkeys([*stocks, *handler.intended_positions]))
+                stock_data = _build_rank_stock_data(instruments, frame, history)
             stock_memory = load_json(DATA_DIR / "stock_memory.json", {}) or {}
             if not can_act():
                 break
@@ -620,6 +624,11 @@ def _update_mq_ranks(handler, ranker, ranks_done, current_rank, now, can_act, st
             current_rank = ranked
             ranks_done.add(rank_id)
             if current_rank:
+                priced = _extract_latest_prices(frame, handler.intended_positions)
+                assessments = [row for row in current_rank.get("hold_assessments", []) if row.get("code") in priced]
+                if not can_act():
+                    break
+                current_rank = current_rank | {"hold_assessments": assessments}
                 handler.process_hold_assessments(current_rank)
                 logger.info("[MQ] %s rank ready: buy=%d hold=%d", rank_id, len(current_rank.get("buy_candidates", [])),
                             len(current_rank.get("hold_assessments", [])))
@@ -687,6 +696,21 @@ def run_daemon():
         client.close()
 
 
+def _finish_mq_cycle(handler, frame, can_act, can_use_mq_quotes):
+    try:
+        prices = _extract_latest_prices(frame, handler.intended_positions) if can_use_mq_quotes() else {}
+        if can_act():
+            exited = handler.check_auto_exit(
+                lambda codes: {code: prices[code] for code in codes if code in prices} if can_use_mq_quotes() else {},
+            )
+            if exited:
+                logger.info("[MQ] auto_exit triggered: %s", [item.get("code") for item in exited])
+        if can_act():
+            handler.flush_pending_signals(quote_check=lambda code: code in prices and can_use_mq_quotes())
+    except Exception:
+        logger.exception("[MQ] end-of-cycle sync failed")
+
+
 def _run_cycles(client, model, settings, config, context, reports, stocks, history, previous,
                 analyzer, handler, ranker, can_act, before_close, remaining):
     rank_result, ranks_done = None, set()
@@ -707,6 +731,8 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
         if not can_act():
             continue
         if frame is None or frame.empty:
+            if handler:
+                _finish_mq_cycle(handler, None, can_act, lambda: False)
             time.sleep(min(60, seconds_to_close()))
             continue
         now = market_time()
@@ -806,16 +832,7 @@ def _run_cycles(client, model, settings, config, context, reports, stocks, histo
                 logger.exception("处理 %s 失败", code)
 
         if handler and can_act():
-            try:
-                prices = _extract_latest_prices(frame, handler.intended_positions) if can_use_mq_quotes() else {}
-                if can_act():
-                    exited = handler.check_auto_exit(lambda codes: {code: prices[code] for code in codes if code in prices})
-                    if exited:
-                        logger.info("[MQ] auto_exit triggered: %s", [item.get("code") for item in exited])
-                if can_act():
-                    handler.flush_pending_signals(quote_check=can_use_mq_quotes)
-            except Exception:
-                logger.exception("[MQ] end-of-cycle sync failed")
+            _finish_mq_cycle(handler, frame, can_act, can_use_mq_quotes)
         total_awakened += awakened
         logger.info("轮询 #%d: %d 只监控, %d 只行情匹配, %d 只完成计算, %d 只唤醒",
                     cycle, len(stocks), matched_quotes, evaluated_stocks, awakened)

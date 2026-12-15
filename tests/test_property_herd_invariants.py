@@ -484,6 +484,21 @@ class HerdFileProperties(unittest.TestCase):
         self.assertEqual(len(normalized["layer2_candidates"]), 1)
         self.assertEqual(normalized["layer2_candidates"][0]["latest_price"], 12)
 
+    def test_duplicate_snapshot_type_cannot_replace_preview_provenance(self):
+        raw = json.dumps(self.write_signal(), ensure_ascii=False)
+        canonical = '"snapshot_type": "final"'
+        for duplicate in (
+            '"snapshot_type": "preview", "snapshot_type": "final"',
+            '"snapshot_type": "final", "snapshot_type": "preview"',
+        ):
+            with self.subTest(duplicate=duplicate):
+                daily.SIGNAL_PATH.write_text(raw.replace(canonical, duplicate), encoding="utf-8")
+                signal = loader.load_herd_signal(path=daily.SIGNAL_PATH)
+                self.assertEqual((signal["signal"], signal["active"]), ("WAIT", False))
+                self.assert_no_trade(signal)
+        daily.SIGNAL_PATH.write_text(raw, encoding="utf-8")
+        self.assertEqual(loader.load_herd_signal(path=daily.SIGNAL_PATH)["signal"], "ENTRY")
+
     def test_pt14_legacy_invalid_files_ages_and_market_calendar(self):
         self.assertIn("missing_signal_file", loader.load_herd_signal(path=daily.SIGNAL_PATH)["meta"]["stale_reasons"])
         for invalid in ("{", "[]", json.dumps({"signal": "ENTRY"})):

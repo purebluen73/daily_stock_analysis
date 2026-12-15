@@ -475,9 +475,9 @@ class MQSignalHandler:
         previous = _herd_codes(herd_data.get("prev_holding"))
         if holding is None or previous is None:
             return []
-        signal_id = str(herd_data.get("signal_id") or "").strip()
+        signal_id = validated["signal_id"]
         if not signal_id:
-            identity = (trading_day.isoformat(), str(herd_data.get("strategy_version") or ""),
+            identity = (trading_day.isoformat(), validated["strategy_version"],
                         sig, tuple(holding), tuple(previous))
             signal_id = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:32]
         prior_seen = self.herd_signal_seen.copy()
@@ -590,9 +590,16 @@ class MQSignalHandler:
                 self._save_state()
                 return
 
-        blocked = ((self._live and quote_check is not None and not quote_check())
-                   or self._increase_blocked(market_date()))
         requested = weights
+        if self._live and quote_check is not None:
+            weights = {code: weight if quote_check(code) else min(weight, self.broker_snapshot.get(code, 0.0))
+                       for code, weight in weights.items()}
+            if weights != requested and all(
+                weights.get(code, 0.0) == self.broker_snapshot.get(code, 0.0)
+                for code in weights.keys() | self.broker_snapshot.keys()
+            ):
+                return
+        blocked = self._increase_blocked(market_date())
         if blocked:
             weights = {code: min(weight, self.broker_snapshot.get(code, 0.0)) for code, weight in weights.items()}
             if not any(weights.get(code, 0.0) < held for code, held in self.broker_snapshot.items()):

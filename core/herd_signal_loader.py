@@ -10,6 +10,7 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
+from core.risk_control import _unique_json_object
 from core.trading_calendar import MARKET_TZ, is_cn_trading_day, is_supported_year, supported_years
 
 log = logging.getLogger(__name__)
@@ -269,7 +270,7 @@ def _signal_for_version(
 ) -> Callable[[], dict[str, Any]]:
     try:
         with open(resolved_path, encoding="utf-8") as stream:
-            raw = _dict(json.load(stream))
+            raw = _dict(json.load(stream, object_pairs_hook=_unique_json_object))
     except (OSError, ValueError, RecursionError):
         raw = {}
     normalized = _normalize_signal(raw, dt.date.fromisoformat(today_iso), max_days, True)

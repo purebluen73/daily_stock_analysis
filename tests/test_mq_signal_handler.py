@@ -173,16 +173,26 @@ class TestSignalHandlerState(unittest.TestCase):
         with patch.object(handler, "_increase_blocked", return_value=False):
             self.assertTrue(handler.process_signal("600001", "BUY", 90, 10))
             bridge.pull_positions.return_value = {}
-            handler.flush_pending_signals(quote_check=lambda: False)
+            handler.flush_pending_signals(quote_check=lambda code: False)
             bridge.rebalance.assert_not_called()
             self.assertTrue(handler._dirty)
 
             self.assertTrue(handler.process_signal("600001", "SELL", 0, 0))
             bridge.pull_positions.side_effect = [{"600001": 0.1}, {}]
             bridge.rebalance.return_value = []
-            handler.flush_pending_signals(quote_check=lambda: False)
+            handler.flush_pending_signals(quote_check=lambda code: False)
             bridge.rebalance.assert_called_once_with({})
             self.assertFalse(handler._dirty)
+
+    def test_implicit_herd_identity_matches_between_direct_and_normalized_snapshots(self):
+        raw = self.herd()
+        del raw["strategy_version"]
+        self.assertTrue(self.handler.process_herd_signal(raw))
+        restored = self.new_handler()
+        restored.load_state()
+        self.assertEqual(restored.process_herd_signal(_normalize_signal(raw, self.today, 1, True)), [])
+        self.assertEqual(len(restored.herd_signal_seen), 1)
+        self.assertEqual(restored.intended_positions["600001"]["phase"], "probe")
 
     def test_duplicate_state_keys_cannot_erase_a_persisted_unknown_ack(self):
         bridge = Mock(dry_run=False, _live_unavailable=False)
