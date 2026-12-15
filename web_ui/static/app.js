@@ -1,62 +1,29 @@
 const $ = (id) => document.getElementById(id);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
-const state = {
-  dashboard: null,
-  watchlistCodes: [],
-  stockNames: {},
-};
-
-const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  "\"": "&quot;",
-  "'": "&#39;",
-}[ch]));
+const state = {dashboard: null, watchlistCodes: [], stockNames: {}, dashboardLoading: false};
+const ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"};
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
+const setText = (id, value) => { const el = $(id); if (el) el.textContent = value ?? "--"; };
+const normalizeCode = (value) => (String(value ?? "").match(/\d{6}/) || [""])[0];
+const stockName = (code, fallback = "") => String(fallback || state.stockNames[code] || "").trim();
+const toFinite = (value) => { const num = Number(value); return Number.isFinite(num) ? num : null; };
 
 async function api(path, options = {}) {
-  const url = path.startsWith("http") ? path : `${window.location.protocol}//${window.location.host}${path}`;
   const headers = {"Content-Type": "application/json", ...(options.headers || {})};
-  const res = await fetch(url, {...options, headers});
+  const res = await fetch(path, {...options, headers});
   const text = await res.text();
-  let data;
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = {raw: text};
+  let data = {};
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = {raw: text}; }
   }
-  if (!res.ok) {
-    throw new Error(`${res.status} ${JSON.stringify(data)}`);
-  }
+  if (!res.ok) throw new Error(`${res.status} ${JSON.stringify(data)}`);
   return data;
-}
-
-function setText(id, value) {
-  const el = $(id);
-  if (el) el.textContent = value ?? "--";
-}
-
-function normalizeCode(value) {
-  const match = String(value ?? "").match(/\d{6}/);
-  return match ? match[0] : "";
 }
 
 function uniqueCodes(values) {
   const seen = new Set();
-  const codes = [];
-  values.forEach((value) => {
-    const code = normalizeCode(value);
-    if (code && !seen.has(code)) {
-      seen.add(code);
-      codes.push(code);
-    }
-  });
-  return codes;
-}
-
-function stockName(code, fallback = "") {
-  return String(fallback || state.stockNames?.[code] || "").trim();
+  return values.map(normalizeCode).filter((code) => code && !seen.has(code) && seen.add(code));
 }
 
 function stockLabel(code, fallback = "") {
@@ -67,51 +34,37 @@ function stockLabel(code, fallback = "") {
 }
 
 function formatNumber(value, digits = 0) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return "--";
-  return new Intl.NumberFormat("zh-CN", {maximumFractionDigits: digits}).format(num);
+  const num = toFinite(value);
+  return num === null ? "--" : new Intl.NumberFormat("zh-CN", {maximumFractionDigits: digits}).format(num);
 }
 
-function formatPercent(value, digits = 2) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return "--";
-  return `${num.toFixed(digits)}%`;
-}
-
-function formatWeight(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return "--";
-  return `${(num * 100).toFixed(2)}%`;
-}
+const formatPercent = (value, digits = 2) => { const num = toFinite(value); return num === null ? "--" : `${num.toFixed(digits)}%`; };
+const formatWeight = (value) => { const num = toFinite(value); return num === null ? "--" : `${(num * 100).toFixed(2)}%`; };
 
 function formatMoney(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return "--";
-  if (Math.abs(num) >= 100000000) return `${(num / 100000000).toFixed(2)} 亿`;
-  if (Math.abs(num) >= 10000) return `${(num / 10000).toFixed(2)} 万`;
+  const num = toFinite(value);
+  if (num === null) return "--";
+  if (Math.abs(num) >= 1e8) return `${(num / 1e8).toFixed(2)} 亿`;
+  if (Math.abs(num) >= 1e4) return `${(num / 1e4).toFixed(2)} 万`;
   return formatNumber(num, 2);
 }
 
-function metric(label, value, hint = "", tone = "") {
-  return `<div class="metric ${esc(tone)}"><span>${esc(label)}</span><strong>${esc(value ?? "--")}</strong><small>${esc(hint ?? "")}</small></div>`;
-}
+const metric = (label, value, hint = "", tone = "") =>
+  `<div class="metric ${esc(tone)}"><span>${esc(label)}</span><strong>${esc(value ?? "--")}</strong><small>${esc(hint ?? "")}</small></div>`;
+const fact = (label, value) => `<div class="fact-row"><span>${esc(label)}</span><strong>${esc(value ?? "--")}</strong></div>`;
+const tag = (value, tone = "") => `<span class="tag ${esc(tone)}">${esc(value ?? "--")}</span>`;
 
-function fact(label, value) {
-  return `<div class="fact-row"><span>${esc(label)}</span><strong>${esc(value ?? "--")}</strong></div>`;
-}
-
-function tag(value, tone = "") {
-  return `<span class="tag ${esc(tone)}">${esc(value ?? "--")}</span>`;
+function buildTableHtml(headers, rows, emptyText = "No records.") {
+  const head = `<thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead>`;
+  const body = rows.length
+    ? rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")
+    : `<tr><td colspan="${headers.length}">${esc(emptyText)}</td></tr>`;
+  return `${head}<tbody>${body}</tbody>`;
 }
 
 function renderTable(id, headers, rows, emptyText = "No records.") {
   const table = $(id);
-  if (!table) return;
-  const head = `<thead><tr>${headers.map((header) => `<th>${esc(header)}</th>`).join("")}</tr></thead>`;
-  const bodyRows = rows.length
-    ? rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")
-    : `<tr><td colspan="${headers.length}">${esc(emptyText)}</td></tr>`;
-  table.innerHTML = `${head}<tbody>${bodyRows}</tbody>`;
+  if (table) table.innerHTML = buildTableHtml(headers, rows, emptyText);
 }
 
 function connection(ok, text) {
@@ -123,15 +76,16 @@ function connection(ok, text) {
 }
 
 function signalTone(signal) {
-  if (!signal) return "neutral";
-  if (String(signal).includes("EXIT") || String(signal).includes("WARNING")) return "warn";
-  if (String(signal).includes("BUY") || String(signal).includes("HOLD")) return "good";
+  const text = String(signal || "");
+  if (!text) return "neutral";
+  if (text.includes("EXIT") || text.includes("WARNING")) return "warn";
+  if (text.includes("BUY") || text.includes("HOLD")) return "good";
   return "info";
 }
 
 function renderDashboard(data) {
   state.dashboard = data;
-  state.stockNames = {...(state.stockNames || {}), ...(data.stock_names || {})};
+  state.stockNames = {...state.stockNames, ...(data.stock_names || {})};
   connection(true, "Live");
   setText("lastRefresh", data.generated_at || new Date().toLocaleString("zh-CN"));
   renderAnalysis(data);
@@ -148,8 +102,7 @@ function renderAnalysis(data) {
   const candidates = Array.isArray(rank.buy_candidates) ? rank.buy_candidates : [];
   const first = candidates[0] || {};
   const portfolio = data.mq_portfolio || {};
-  const report = data.report_context || {};
-  const latestEveningStock = report.latest?.evening_stock;
+  const latestEveningStock = data.report_context?.latest?.evening_stock;
   const herd = data.quant_herd || {};
 
   $("analysisMetrics").innerHTML = [
@@ -162,16 +115,13 @@ function renderAnalysis(data) {
   setText("mqRankMeta", `${rank.cycle_id || "--"} · ${rank.timestamp || "--"}`);
   setText("mqComment", rank.portfolio_comment || "No portfolio comment.");
 
-  renderTable("mqCandidateTable", ["Rank", "Code", "Name", "Tier", "Reason"], candidates.map((item) => {
-    const code = esc(item.code);
-    return [
-      esc(item.rank ?? "--"),
-      `<span class="code-cell">${code}</span>`,
-      `<span class="name-cell">${esc(stockName(item.code, item.name) || "--")}</span>`,
-      tag(item.weight_tier || "--", item.weight_tier === "heavy" ? "good" : "info"),
-      `<span class="reason-cell">${esc(item.reason || "")}</span>`,
-    ];
-  }), "No MQ candidates.");
+  renderTable("mqCandidateTable", ["Rank", "Code", "Name", "Tier", "Reason"], candidates.map((item) => [
+    esc(item.rank ?? "--"),
+    `<span class="code-cell">${esc(item.code)}</span>`,
+    `<span class="name-cell">${esc(stockName(item.code, item.name) || "--")}</span>`,
+    tag(item.weight_tier || "--", item.weight_tier === "heavy" ? "good" : "info"),
+    `<span class="reason-cell">${esc(item.reason || "")}</span>`,
+  ]), "No MQ candidates.");
 
   if (latestEveningStock) {
     setText("headerSubtitle", `${latestEveningStock.report_name || "Latest report"} · ${latestEveningStock.trade_date || ""}`);
@@ -186,15 +136,20 @@ function renderPortfolio(data) {
     fact("Last reconcile", mq.last_reconcile),
     fact("Intended positions", mq.intended_positions_count),
     fact("Exit cooldown", mq.exit_cooldown_count),
+    positions.length
+      ? `<div class="table-wrap"><table>${buildTableHtml(
+          ["Code", "Weight", "Phase", "Confidence", "Entry"],
+          positions.map(([code, item]) => [
+            `<span class="code-cell">${esc(stockLabel(code, item.name))}</span>`,
+            esc(formatWeight(item.target_weight)),
+            esc(item.phase || "--"),
+            esc(item.confidence ?? "--"),
+            esc(item.entry_date || "--"),
+          ]),
+        )}</table></div>`
+      : fact("Positions", "No intended positions."),
   ];
-  if (positions.length) {
-    rows.push(`<div class="table-wrap"><table><thead><tr><th>Code</th><th>Weight</th><th>Phase</th><th>Confidence</th><th>Entry</th></tr></thead><tbody>${positions.map(([code, item]) => `<tr><td class="code-cell">${esc(stockLabel(code, item.name))}</td><td>${esc(formatWeight(item.target_weight))}</td><td>${esc(item.phase || "--")}</td><td>${esc(item.confidence ?? "--")}</td><td>${esc(item.entry_date || "--")}</td></tr>`).join("")}</tbody></table></div>`);
-  } else {
-    rows.push(fact("Positions", "No intended positions."));
-  }
-  if (Array.isArray(mq.stale_orders) && mq.stale_orders.length) {
-    rows.push(fact("Stale orders", `${mq.stale_orders.length} item(s)`));
-  }
+  if (Array.isArray(mq.stale_orders) && mq.stale_orders.length) rows.push(fact("Stale orders", `${mq.stale_orders.length} item(s)`));
   $("portfolioBody").innerHTML = rows.join("");
 }
 
@@ -202,17 +157,26 @@ function renderReports(data) {
   const report = data.report_context || {};
   const evening = data.evening_review || {};
   const latest = report.latest || {};
+  const fmtReport = (item) => (item ? `${item.trade_date || "--"} · ${item.report_name || "--"} · ${item.status || "--"}` : "--");
   setText("reportMeta", report.updated_at || evening.updated_at || "--");
   const concepts = Array.isArray(evening.concepts) ? evening.concepts.slice(0, 6) : [];
+  const conceptsBlock = concepts.length
+    ? `<div class="table-wrap"><table>${buildTableHtml(
+        ["Concept", "Change", "Top gainers"],
+        concepts.map((c) => [
+          esc(c.name),
+          esc(formatPercent(c.change_pct, 2)),
+          esc((c.top_gainers || []).slice(0, 4).map((x) => `${x.code || ""} ${x.name || ""} ${formatPercent(x.change_pct, 2)}`).join(" / ")),
+        ]),
+      )}</table></div>`
+    : fact("Concepts", "No concept snapshot.");
+
   $("reportBody").innerHTML = [
-    fact("Evening stock report", latest.evening_stock ? `${latest.evening_stock.trade_date || "--"} · ${latest.evening_stock.report_name || "--"} · ${latest.evening_stock.status || "--"}` : "--"),
-    fact("Watchlist report", latest.watchlist ? `${latest.watchlist.trade_date || "--"} · ${latest.watchlist.report_name || "--"} · ${latest.watchlist.status || "--"}` : "--"),
+    fact("Evening stock report", fmtReport(latest.evening_stock)),
+    fact("Watchlist report", fmtReport(latest.watchlist)),
     fact("Market breadth", evening.date ? `涨 ${formatNumber(evening.advancers)} / 跌 ${formatNumber(evening.decliners)} · 涨停 ${formatNumber(evening.limit_up)} / 跌停 ${formatNumber(evening.limit_down)}` : "--"),
     fact("Turnover", formatMoney(evening.turnover_total)),
-    concepts.length ? `<div class="table-wrap"><table><thead><tr><th>Concept</th><th>Change</th><th>Top gainers</th></tr></thead><tbody>${concepts.map((concept) => {
-      const gainers = (concept.top_gainers || []).slice(0, 4).map((x) => `${x.code || ""} ${x.name || ""} ${formatPercent(x.change_pct, 2)}`).join(" / ");
-      return `<tr><td>${esc(concept.name)}</td><td>${esc(formatPercent(concept.change_pct, 2))}</td><td>${esc(gainers)}</td></tr>`;
-    }).join("")}</tbody></table></div>` : fact("Concepts", "No concept snapshot."),
+    conceptsBlock,
   ].join("");
 }
 
@@ -257,7 +221,7 @@ function renderHerd(data) {
     esc(item.name || stockName(item.code) || "--"),
     esc(item.score ?? "--"),
     esc(item.latest_price ?? "--"),
-    esc(formatMoney(Number(item.turnover_amount) * 100000000)),
+    esc(formatMoney(Number(item.turnover_amount) * 1e8)),
     esc(formatPercent(item.turnover_rate, 2)),
     tag(item.price_pattern || "--", "info"),
   ]), "No Quant Herd layer-2 candidates.");
@@ -266,16 +230,12 @@ function renderHerd(data) {
 function renderOps(data) {
   const ops = data.ops_metrics || {};
   const payload = ops.data || {};
-  const counters = payload.counters || {};
-  const timers = payload.timers || {};
   setText("opsMeta", payload.updated_at || ops.meta?.mtime || "--");
-  const counterRows = Object.entries(counters).slice(0, 8).map(([key, value]) => fact(key, value));
-  const timerRows = Object.entries(timers).slice(0, 6).map(([key, value]) => fact(key, `count=${value.count ?? "--"} max=${formatNumber(value.max_ms, 0)}ms`));
   $("opsBody").innerHTML = [
     fact("Last fusion", payload.last_success?.["fusion.run"] || "--"),
     fact("Last bot", payload.last_success?.["bot.run"] || "--"),
-    ...counterRows,
-    ...timerRows,
+    ...Object.entries(payload.counters || {}).slice(0, 8).map(([key, value]) => fact(key, value)),
+    ...Object.entries(payload.timers || {}).slice(0, 6).map(([key, value]) => fact(key, `count=${value.count ?? "--"} max=${formatNumber(value.max_ms, 0)}ms`)),
   ].join("");
 }
 
@@ -284,10 +244,7 @@ function renderWatchlist() {
   setText("watchlistMeta", `${codes.length} codes`);
   const input = $("watchlistInput");
   if (input && document.activeElement !== input) {
-    input.value = codes.map((code) => {
-      const name = stockName(code);
-      return name ? `${code} ${name}` : code;
-    }).join("\n");
+    input.value = codes.map((code) => stockLabel(code)).join("\n");
   }
   renderTable("watchlistTable", ["#", "Code", "Name", "Action"], codes.map((code, index) => [
     esc(index + 1),
@@ -295,29 +252,31 @@ function renderWatchlist() {
     esc(stockName(code) || "--"),
     `<button class="ghost-button" type="button" data-remove-code="${esc(code)}">Remove</button>`,
   ]), "No watchlist codes.");
-  $$("[data-remove-code]").forEach((button) => {
-    button.addEventListener("click", () => {
-      state.watchlistCodes = state.watchlistCodes.filter((code) => code !== button.dataset.removeCode);
-      setText("watchlistResult", "Preview changed. Save to persist.");
-      renderWatchlist();
-    });
-  });
+}
+
+function updateWatchlistPreview(codes) {
+  state.watchlistCodes = codes;
+  setText("watchlistResult", "Preview changed. Save to persist.");
+  renderWatchlist();
 }
 
 async function loadDashboard() {
+  if (state.dashboardLoading) return;
+  state.dashboardLoading = true;
   setText("connectionStatus", "Loading");
   try {
-    const data = await api("/api/dashboard");
-    renderDashboard(data);
+    renderDashboard(await api("/api/dashboard"));
   } catch (err) {
     connection(false, "Error");
     setText("lastRefresh", `Load failed: ${err.message}`);
+  } finally {
+    state.dashboardLoading = false;
   }
 }
 
 async function loadWatchlist() {
   const data = await api("/api/watchlist");
-  state.stockNames = {...(state.stockNames || {}), ...(data.stock_names || {})};
+  state.stockNames = {...state.stockNames, ...(data.stock_names || {})};
   state.watchlistCodes = Array.isArray(data.codes) ? data.codes.map(String) : [];
   setText("watchlistMeta", `${state.watchlistCodes.length} codes · ${data.meta?.mtime || "--"}`);
   setText("watchlistResult", "");
@@ -329,10 +288,7 @@ async function saveWatchlist() {
   button.disabled = true;
   setText("watchlistResult", "Saving...");
   try {
-    const data = await api("/api/watchlist", {
-      method: "POST",
-      body: JSON.stringify({codes: state.watchlistCodes}),
-    });
+    const data = await api("/api/watchlist", {method: "POST", body: JSON.stringify({codes: state.watchlistCodes})});
     setText("watchlistResult", `Saved ${data.count} codes · audit=${data.audit_status || "--"}`);
     await loadWatchlist();
   } catch (err) {
@@ -342,24 +298,11 @@ async function saveWatchlist() {
   }
 }
 
-function applyWatchlistText() {
-  state.watchlistCodes = uniqueCodes(($("watchlistInput").value.match(/\d{6}/g) || []));
-  setText("watchlistResult", "Preview changed. Save to persist.");
-  renderWatchlist();
-}
-
 function addWatchCode() {
   const code = normalizeCode($("quickCode").value);
-  if (!code) {
-    setText("watchlistResult", "Enter a 6-digit code.");
-    return;
-  }
-  if (!state.watchlistCodes.includes(code)) {
-    state.watchlistCodes = [...state.watchlistCodes, code];
-  }
+  if (!code) return setText("watchlistResult", "Enter a 6-digit code.");
   $("quickCode").value = "";
-  setText("watchlistResult", "Preview changed. Save to persist.");
-  renderWatchlist();
+  updateWatchlistPreview(state.watchlistCodes.includes(code) ? state.watchlistCodes : [...state.watchlistCodes, code]);
 }
 
 async function showDetail(name) {
@@ -396,7 +339,7 @@ async function loadSelectedLog() {
   if (source === "task_run") params.set("name", $("taskLogSelect").value || "");
   setText("logViewer", "Loading...");
   try {
-    const data = await api(`/api/logs/${source}?${params}`);
+    const data = await api(`/api/logs/${encodeURIComponent(source)}?${params}`);
     setText("logMeta", `${source} · lines=${data.lines ?? "--"} · ok=${data.ok ?? true}`);
     $("logViewer").textContent = data.text || "";
   } catch (err) {
@@ -408,10 +351,7 @@ async function runTask(task, button) {
   button.disabled = true;
   $("taskResult").textContent = `${task} running...`;
   try {
-    const data = await api("/api/tasks/run", {
-      method: "POST",
-      body: JSON.stringify({task}),
-    });
+    const data = await api("/api/tasks/run", {method: "POST", body: JSON.stringify({task})});
     $("taskResult").textContent = JSON.stringify(data, null, 2);
     await loadDashboard();
     await loadLogList();
@@ -423,47 +363,28 @@ async function runTask(task, button) {
 }
 
 function activateTab(name) {
-  $$("[data-tab-target]").forEach((button) => {
-    button.classList.toggle("active", button.dataset.tabTarget === name);
-  });
-  $$(".tab-page").forEach((page) => {
-    page.classList.toggle("active", page.id === `page-${name}`);
-  });
+  $$("[data-tab-target]").forEach((btn) => btn.classList.toggle("active", btn.dataset.tabTarget === name));
+  $$(".tab-page").forEach((page) => page.classList.toggle("active", page.id === `page-${name}`));
 }
 
 function setupEvents() {
-  $$("[data-tab-target]").forEach((button) => {
-    button.addEventListener("click", () => activateTab(button.dataset.tabTarget));
+  $$("[data-tab-target]").forEach((btn) => btn.addEventListener("click", () => activateTab(btn.dataset.tabTarget)));
+  $$("[data-detail-button]").forEach((btn) => btn.addEventListener("click", () => showDetail(btn.dataset.detailButton)));
+  $$("[data-task]").forEach((btn) => btn.addEventListener("click", () => runTask(btn.dataset.task, btn)));
+  $("watchlistTable").addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-remove-code]");
+    if (btn) updateWatchlistPreview(state.watchlistCodes.filter((code) => code !== btn.dataset.removeCode));
   });
-  $$("[data-detail-button]").forEach((button) => {
-    button.addEventListener("click", () => showDetail(button.dataset.detailButton));
-  });
-  $$("[data-task]").forEach((button) => {
-    button.addEventListener("click", () => runTask(button.dataset.task, button));
-  });
-
-  $("refreshAll").addEventListener("click", async () => {
-    await loadDashboard();
-    await loadWatchlist();
-    await loadLogList();
-  });
+  $("refreshAll").addEventListener("click", async () => { await loadDashboard(); await loadWatchlist(); await loadLogList(); });
   $("reloadWatchlist").addEventListener("click", () => loadWatchlist().catch((err) => setText("watchlistResult", `Load failed: ${err.message}`)));
   $("saveWatchlist").addEventListener("click", saveWatchlist);
   $("addWatchCode").addEventListener("click", addWatchCode);
-  $("quickCode").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") addWatchCode();
-  });
-  $("applyWatchlistText").addEventListener("click", applyWatchlistText);
-
-  $("clearDetail").addEventListener("click", () => {
-    setText("detailMeta", "Click a JSON button above.");
-    setText("detailViewer", "No detail loaded.");
-  });
+  $("quickCode").addEventListener("keydown", (event) => { if (event.key === "Enter") addWatchCode(); });
+  $("applyWatchlistText").addEventListener("click", () => updateWatchlistPreview(uniqueCodes($("watchlistInput").value.match(/\d{6}/g) || [])));
+  $("clearDetail").addEventListener("click", () => { setText("detailMeta", "Click a JSON button above."); setText("detailViewer", "No detail loaded."); });
   $("refreshLogs").addEventListener("click", loadLogList);
   $("loadLog").addEventListener("click", loadSelectedLog);
-  $("logSource").addEventListener("change", () => {
-    $("taskLogSelect").disabled = $("logSource").value !== "task_run";
-  });
+  $("logSource").addEventListener("change", () => { $("taskLogSelect").disabled = $("logSource").value !== "task_run"; });
   $("toggleWrap").addEventListener("click", () => $("logViewer").classList.toggle("nowrap"));
   $("copyLog").addEventListener("click", async () => {
     try {
