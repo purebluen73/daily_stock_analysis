@@ -67,6 +67,7 @@ class MQSignalHandler:
                             else self._data_dir / state_name)
         self._state_stamp = None
         self._account_id = str(config.get("MQ_ACCOUNT_ID") or "").strip()
+        self._account_key = hashlib.sha256(self._account_id.encode()).hexdigest() if self._account_id else ""
 
         self.intended_positions: dict[str, dict] = {}
         self.broker_snapshot: dict[str, float] = {}
@@ -112,7 +113,7 @@ class MQSignalHandler:
             write_json_snapshot(self._state_path, {
                 "last_updated": _timestamp(),
                 "dry_run": not self._live,
-                "account_id": self._account_id if self._live else "",
+                "account_key": self._account_key if self._live else "",
                 "intended_positions": self.intended_positions,
                 "broker_snapshot": self.broker_snapshot,
                 "broker_snapshot_confirmed": self._broker_snapshot_confirmed,
@@ -159,10 +160,10 @@ class MQSignalHandler:
 
         try:
             if self._live:
-                owner = state.get("account_id")
+                owner = state.get("account_key")
                 unowned_intent = not owner and any(state.get(key) for key in
                                                   ("intended_positions", "pending_exits", "stale_orders"))
-                if state.get("dry_run", False) is not False or unowned_intent or (owner and owner != self._account_id):
+                if state.get("dry_run", False) is not False or unowned_intent or (owner and owner != self._account_key):
                     raise ValueError("Portfolio state lacks matching live ownership")
             positions = {}
             for code, position in state.get("intended_positions", {}).items():

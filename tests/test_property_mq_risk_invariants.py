@@ -298,6 +298,8 @@ class MQProperties(unittest.TestCase):
             self.assertTrue(second.process_signal("000001", "BUY", 95, 10))
             self.assertEqual(set(second.intended_positions), {"600001", "000001"})
             before = first._state_path.read_bytes()
+            self.assertNotIn(self.account_id.encode(), before)
+            self.assertEqual(len(json.loads(before)["account_key"]), 64)
             dry = MQSignalHandler({}, MyQuantBridge({}), data_dir=self.data)
             dry.load_state()
             self.assertEqual(dry.intended_positions, {})
