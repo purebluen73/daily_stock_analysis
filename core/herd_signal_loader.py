@@ -138,7 +138,7 @@ def _normalize_signal(
     raw: dict[str, Any], today: dt.date, max_days: int, exists: bool,
 ) -> dict[str, Any]:
     date_text = _safe_text(raw.get("date"))
-    trading_day = _safe_text(raw.get("trading_day"), date_text)
+    trading_day = _safe_text(raw.get("trading_day"), "" if "expected_trading_day" in raw else date_text)
     signal_raw = str(raw.get("signal", "WAIT")).strip().upper()
     raw_snapshot_type = raw.get("snapshot_type", "")
     snapshot_type = raw_snapshot_type.strip().lower() if isinstance(raw_snapshot_type, str) else ""

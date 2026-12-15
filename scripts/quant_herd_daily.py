@@ -23,8 +23,10 @@ from typing import Any
 import httpx
 
 from core.config_loader import load_runtime_config
+from core.herd_signal_loader import _normalize_signal
 from core.price_limit import DEFAULT_LIMIT_TOLERANCE_PCT, price_pattern
-from core.trading_calendar import MARKET_TZ
+from core.risk_control import _unique_json_object
+from core.trading_calendar import CalendarYearUnsupported, MARKET_TZ, is_cn_trading_day, is_supported_year, prev_cn_trading_days
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -79,7 +81,12 @@ _COMPACT_TIME_FORMATS = {14: "%Y%m%d%H%M%S", 12: "%Y%m%d%H%M", 8: "%Y%m%d"}
 _QUOTE_TIME_FIELDS = ("quote_time_raw", "f124", "quote_time", "ticktime", "time", "trade_time", "update_time", "datetime")
 _CLOSE_QUOTE_START = dt.time(14, 55)
 _CLOSE_QUOTE_END = dt.time(15, 5)
+_MARKET_OPEN = dt.time(9, 15)
+_LUNCH_START = dt.time(11, 30)
+_LUNCH_END = dt.time(13)
 _MARKET_CLOSE = dt.time(15)
+# The 15:30 final job has a 30-minute runner budget.
+_FINAL_WINDOW_END = dt.time(16)
 _MIN_LIMIT_TRIGGER = 5.0 - DEFAULT_LIMIT_TOLERANCE_PCT
 
 log = logging.getLogger("quant_herd_daily")
@@ -1546,6 +1553,8 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
                 return "未发送（缺少接收对象）"
             if reason == "auto_push_disabled":
                 return "未发送（自动推送关闭）"
+            if reason == "outside_trading_session":
+                return "未发送（非交易时段）"
             return f"未发送（{reason}）"
         if status.get("ok") is True:
             return "成功"
@@ -1563,6 +1572,7 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     cautions = _load_memory_cautions(selected_codes)
 
     stale = bool(signal_data.get("_stale"))
+    historical = stale and signal_data.get("_stale_reason") in {"previous_trading_day_signal", "closing_signal_reused"}
     degraded = bool(dq.get("degraded_mode"))
     run_state = "STALE" if stale else ("DEGRADED" if degraded else "NORMAL")
     run_state_cn = {"NORMAL": "正常", "DEGRADED": "降级", "STALE": "过期"}.get(run_state, run_state)
@@ -1573,7 +1583,11 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     source_display = signal_data.get("source") or signal_data.get("_source") or ""
 
     lines: list[str] = []
-    if snapshot_type == "preview":
+    if historical:
+        lines.append(f"# 抱团信号归档回看 - {signal_data['trading_day']}")
+    elif "expected_trading_day" in signal_data:
+        lines.append(f"# 抱团信号不可用 - {signal_data['date']}")
+    elif snapshot_type == "preview":
         lines.append(f"# 抱团信号尾盘快照 - {signal_data.get('date', '')}（不是收盘确认）")
     else:
         lines.append(f"# 抱团信号收盘确认 - {signal_data.get('date', '')}")
@@ -1582,9 +1596,17 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     lines.append(f"- 快照类型: {snapshot_label}")
     lines.append(f"- 运行状态: {run_state_cn} ({run_state})")
     lines.append(f"- 信号: {_zh_signal(signal_raw)} ({signal_raw})")
-    lines.append(f"- 当前持仓: {', '.join(signal_data.get('holding', []) or []) or '无'}")
+    if stale:
+        lines.append(f"- STALE 原因: {signal_data.get('_stale_reason', '')}")
+        if signal_data.get("trading_day") and signal_data.get("prev_signal_before_stale"):
+            prior_signal = signal_data["prev_signal_before_stale"]
+            lines.append(f"- 归档信号: {_zh_signal(prior_signal)} ({prior_signal})")
+        if signal_data.get("expected_trading_day"):
+            lines.append(f"- 待核对交易日: {signal_data['expected_trading_day']}")
+    holding_label = "归档持仓" if historical else "当前持仓"
+    lines.append(f"- {holding_label}: {', '.join(signal_data.get('holding', []) or []) or '无'}")
     lines.append(f"- 数据源: {source_display}")
-    if snapshot_type == "preview":
+    if snapshot_type == "preview" and not stale:
         lines.append("- 注意: 人工决策需结合最后10分钟盘口。")
     lines.append("")
 
@@ -1937,23 +1959,30 @@ def send_feishu_document(signal_data: dict[str, Any], cfg: dict[str, Any], repor
     }
 
 
-def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], output_profile: str = "final") -> dict[str, Any]:
+def _finalize_signal_outputs(
+    signal_data: dict[str, Any], cfg: dict[str, Any], output_profile: str = "final", *, off_session: bool = False,
+) -> dict[str, Any]:
     if output_profile not in {"preview", "final"}:
         raise ValueError(f"invalid output_profile={output_profile}")
 
     now = dt.datetime.now(MARKET_TZ)
-    day = str(signal_data.get("snapshot_time") or now.date().isoformat())[:10]
+    stamp = signal_data.get("generated_at" if off_session else "snapshot_time")
+    day = str(stamp or now.date().isoformat())[:10]
     hhmmss = now.strftime("%H%M%S")
     safe_id = _sanitize_token_for_filename(str(signal_data.get("signal_id") or ""))
 
-    if output_profile == "preview":
+    if off_session:
+        signal_archive_dir = report_archive_dir = DATA_DIR / "quant_herd" / "off_session" / output_profile / day
+    elif output_profile == "preview":
         signal_archive_dir = DATA_DIR / "quant_herd" / "preview_signals" / day
         report_archive_dir = DATA_DIR / "quant_herd" / "preview_reports" / day
     else:
         signal_archive_dir = DATA_DIR / "quant_herd" / "signals" / day
         report_archive_dir = DATA_DIR / "quant_herd" / "reports" / day
 
-    if output_profile == "preview" and (signal_archive_dir.parts[-2] != "preview_signals" or report_archive_dir.parts[-2] != "preview_reports"):
+    if output_profile == "preview" and not off_session and (
+        signal_archive_dir.parts[-2] != "preview_signals" or report_archive_dir.parts[-2] != "preview_reports"
+    ):
         raise RuntimeError("preview output profile resolved to authoritative final paths")
 
     signal_archive_path = _next_available_path(signal_archive_dir / f"{hhmmss}_{safe_id}.json")
@@ -1964,16 +1993,18 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
     signal_data["latest_report_path"] = str(report_archive_dir / "latest.md")
 
     signal_data["report_path"] = str(report_archive_path)
+    if off_session:
+        signal_data["notify_status"] = {"ok": True, "skipped": True, "reason": "outside_trading_session", "attempts": 0}
     report_md = build_markdown_report(signal_data)
     final_report_path = _exclusive_write_text(report_archive_path, report_md)
     signal_data["report_path"] = str(final_report_path)
 
-    notify_status = send_tg_document(signal_data, cfg, final_report_path)
-    signal_data["notify_status"] = notify_status
-    try:
-        send_feishu_document(signal_data, cfg, final_report_path)
-    except Exception:
-        pass
+    if not off_session:
+        signal_data["notify_status"] = send_tg_document(signal_data, cfg, final_report_path)
+        try:
+            send_feishu_document(signal_data, cfg, final_report_path)
+        except Exception:
+            pass
     report_md = build_markdown_report(signal_data)
     _atomic_write_text(final_report_path, report_md)
 
@@ -1986,8 +2017,94 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
 
     if output_profile == "final":
         _atomic_write_json(SIGNAL_PATH, signal_data)
-        _atomic_write_json(STATE_PATH, signal_data.get("_state", {}))
+        if not off_session:
+            _atomic_write_json(STATE_PATH, signal_data.get("_state", {}))
     return signal_data
+
+
+def _latest_final_signal(trading_day: dt.date, now: dt.datetime) -> dict[str, Any] | None:
+    day = trading_day.isoformat()
+    archive = DATA_DIR / "quant_herd" / "signals" / day
+    # A failed rerun can replace latest.json while the valid immutable archive remains.
+    paths = [archive / "latest.json", SIGNAL_PATH, *sorted(archive.glob("[0-9]*_*.json"), reverse=True)]
+    for path in paths:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+            if not isinstance(raw, dict) or raw.get("trading_day", raw.get("date")) != day or raw.get("date", day) != day:
+                continue
+            if raw.get("snapshot_type", "final") != "final" or raw.get("freshness_status") not in {"OK", "WARN"}:
+                continue
+            if not isinstance(raw.get("data_quality"), dict) or raw["data_quality"].get("quality_gate_passed") is not True:
+                continue
+            snapshot_dt = _market_datetime(dt.datetime.fromisoformat(raw["snapshot_time"]))
+            quote_dt = _market_datetime(dt.datetime.fromisoformat(raw["quote_time"]))
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            continue
+        if snapshot_dt.date() != trading_day or snapshot_dt.time() < _MARKET_CLOSE or snapshot_dt > now:
+            continue
+        if quote_dt.time() < _CLOSE_QUOTE_START or _quote_freshness(quote_dt, snapshot_dt) not in {"OK", "WARN"}:
+            continue
+        signal = _normalize_signal(raw, trading_day, 0, True)
+        candidates = signal["layer2_candidates"]
+        if signal["_stale"] or signal["signal"] != raw.get("signal") or not isinstance(raw.get("layer2_candidates"), list):
+            continue
+        if len(candidates) != len(raw["layer2_candidates"]) or any(
+            candidate["latest_price"] <= 0 or type(item.get("score")) is not int
+            for candidate, item in zip(candidates, raw["layer2_candidates"])
+        ):
+            continue
+        if signal["signal"] in {"ENTRY", "SWITCH"} and not candidates:
+            continue
+        if any(signal[key] != raw.get(key, []) for key in ("holding", "prev_holding")):
+            continue
+        if any(not isinstance(raw.get(key, {}), dict) for key in ("market_context", "uniqueness")):
+            continue
+        if any(
+            not isinstance(raw.get(key, []), list) or any(not isinstance(item, dict) for item in raw.get(key, []))
+            for key in ("core_watchlist", "_source_attempts")
+        ):
+            continue
+        return raw
+    return None
+
+
+def _finish_off_session(
+    now: dt.datetime, trading_day: dt.date | None, historical: dict[str, Any] | None,
+    state: dict[str, Any], cfg: dict[str, Any], snapshot_type: str,
+) -> dict[str, Any]:
+    generated_at = now.strftime("%Y-%m-%d %H:%M:%S")
+    if historical:
+        day = trading_day.isoformat()
+        reason = "previous_trading_day_signal" if trading_day < now.date() else "closing_signal_reused"
+        result = dict(historical, date=day, trading_day=day, prev_signal_before_stale=historical["signal"])
+    else:
+        reason = "missing_latest_trading_day_signal" if trading_day else "unsupported_calendar_year"
+        result = {
+            "date": now.date().isoformat(),
+            "trading_day": None,
+            "expected_trading_day": trading_day.isoformat() if trading_day else None,
+            "signal_id": str(uuid.uuid4())[:8],
+            "holding": [],
+            "prev_holding": [],
+            "layer2_candidates": [],
+            "core_watchlist": [],
+            "uniqueness": apply_uniqueness([]),
+            "_source": "snapshot_fallback",
+            "data_quality": {"quality_gate_passed": False},
+        }
+    result.update(
+        schema_version=SCHEMA_VERSION,
+        snapshot_type=snapshot_type,
+        snapshot_label="历史收盘信号" if historical else "缺少有效收盘信号",
+        signal="WAIT",
+        generated_at=generated_at,
+        freshness_status="STALE",
+        _stale=True,
+        _stale_reason=reason,
+        _stale_at=generated_at,
+        _state=state,
+    )
+    return _finalize_signal_outputs(result, cfg, output_profile=snapshot_type, off_session=True)
 
 
 def _day_baseline(state: dict[str, Any], cached: dict[str, Any], today: str) -> dict[str, Any]:
@@ -2029,11 +2146,27 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
     with open(LOCK_PATH, "w", encoding="utf-8") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
 
-        today = dt.datetime.now(MARKET_TZ).date().isoformat()
+        started_at = dt.datetime.now(MARKET_TZ)
+        run_day = started_at.date()
+        today = run_day.isoformat()
         cached = _safe_read_json(SIGNAL_PATH, {})
         if not isinstance(cached, dict):
             cached = {}
         state = _snapshot_state(cached)
+        clock = started_at.time()
+        trading_day = is_cn_trading_day(run_day)
+        if trading_day and clock >= _FINAL_WINDOW_END and not force:
+            historical = _latest_final_signal(run_day, started_at)
+            return _finish_off_session(started_at, run_day, historical, state, cfg, snapshot_type)
+        if not trading_day or clock < _MARKET_OPEN or _LUNCH_START < clock < _LUNCH_END:
+            try:
+                previous_day = prev_cn_trading_days(run_day, 1)[0] if is_supported_year(run_day.year) else None
+            except CalendarYearUnsupported:
+                previous_day = None
+            historical = _latest_final_signal(previous_day, started_at) if previous_day else None
+            return _finish_off_session(started_at, previous_day, historical, state, cfg, snapshot_type)
+
+        closing_run = clock >= _MARKET_CLOSE
         cached_quality = cached.get("data_quality", {})
         if (
             snapshot_type == "final" and not force and state.get("last_updated") == today
@@ -2046,7 +2179,6 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             if _safe_read_json(STATE_PATH, None) != state:
                 _atomic_write_json(STATE_PATH, state)
             return cached
-
         all_stocks, source_name, source_attempts, eastmoney_partial, repair_counts = fetch_market_snapshot_with_fallback()
         snapshot_dt = dt.datetime.now(MARKET_TZ)
         today = snapshot_dt.date().isoformat()
@@ -2080,11 +2212,21 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
         notify_pending = {"ok": False, "skipped": False, "reason": "not_sent_yet"}
 
         def finish_fallback(reason: str | None = None) -> dict[str, Any]:
+            if closing_run and not force:
+                historical = _latest_final_signal(snapshot_dt.date(), snapshot_dt)
+                if historical:
+                    return _finish_off_session(snapshot_dt, snapshot_dt.date(), historical, state, cfg, snapshot_type)
             stale_state = dict(state, last_updated=str(state.get("last_updated", "")))
             fallback = build_dual_failure_fallback(today, stale_state, source_attempts, data_quality)
             fallback.update(snapshot_fields, notify_status=notify_pending)
             if reason:
                 fallback["_stale_reason"] = reason
+            if closing_run:
+                fallback.update(
+                    date=today, trading_day=None, expected_trading_day=today, freshness_status="STALE",
+                    holding=[], prev_holding=[], layer2_candidates=[], core_watchlist=[], uniqueness=apply_uniqueness([]),
+                    market_context={},
+                )
             return _finalize_signal_outputs(fallback, cfg, output_profile=snapshot_type)
 
         if not all_stocks or not accepted_attempt:
@@ -2289,7 +2431,19 @@ if __name__ == "__main__":
     args = parse_args()
     try:
         result = run_daily(snapshot_type=args.snapshot_type, force=args.force)
-        print("Snapshot: %s | Signal: %s | Holding: %s | L2: %d" % (result.get("snapshot_type", args.snapshot_type), _display_signal(result), result.get("holding", []), len(result.get("layer2_candidates", []))))
+        status = "STALE" if result.get("_stale") else result.get("freshness_status", "UNKNOWN")
+        print(
+            f"Snapshot: {result.get('snapshot_type', args.snapshot_type)} | Status: {status}"
+            f" | Signal date: {result.get('trading_day') or 'none'} | Signal: {_display_signal(result)}"
+            f" | Holding: {result.get('holding', [])} | L2: {len(result.get('layer2_candidates', []))}"
+        )
+        if result.get("_stale"):
+            print(f"STALE reason: {result.get('_stale_reason')}")
+        if result.get("trading_day") and result.get("prev_signal_before_stale"):
+            print(f"Archived signal: {result['prev_signal_before_stale']}")
+        if "expected_trading_day" in result:
+            print(f"Expected trading day: {result['expected_trading_day'] or 'unknown'}")
+            raise SystemExit(1)
         raise SystemExit(0)
     except Exception as exc:
         log.exception("quant_herd_daily failed: %s", exc)

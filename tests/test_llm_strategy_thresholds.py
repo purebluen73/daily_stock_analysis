@@ -197,6 +197,7 @@ class ResponseValidationTests(unittest.TestCase):
     def test_invalid_schema_fails_closed(self):
         invalid = (
             [], {"final_decision": "BUY"},
+            dict(self.payload, final_decision="N/A"),
             dict(self.payload, reason="N/A"),
             dict(self.payload, identity="样本600123"),
             dict(self.payload, vpa_analysis=[]),
@@ -213,8 +214,39 @@ class ResponseValidationTests(unittest.TestCase):
                     self.assertEqual(result["final_decision"], "ERROR")
                     self.assertEqual(result["confidence"], 0)
 
+    def test_real_chat_responses_accept_observed_numbers_and_missing_intraday_evidence(self):
+        # Final content from two baseline requests and a follow-up on the same HTTP route.
+        responses = Path(__file__).with_name("fixtures") / "single_stock_llm_response.jsonl"
+        self.history = self.history.replace("07-01", "12-11").replace("07-02", "12-14").replace("07-03", "12-15")
+        self.quant.update(volume_ratio=0.6397, limit_up_count_6d=0, bias_ma5=-0.983)
+        samples = responses.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(samples), 3)
+        for index, content in enumerate(samples):
+            with self.subTest(response=index):
+                self.client.chat.completions.create.return_value = SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+                )
+                result = self.strategy.analyze("600123", "样本银行", self.quant, self.history, "", [])
+                self.assertEqual(result["final_decision"], "WAIT")
+                self.assertEqual(result["trade_style"], "👀观望")
+                self.assertIn("量比", result["reason"])
+                self.assertNotIn("1H_evidence", result["reason"])
+                self.assertIn(f"{result['stop_loss_price']:.2f}", result["scenarios"]["circuit_breaker"])
+                self.assertNotIn("{", result["scenarios"]["primary"])
+
+    def test_factual_number_compatibility_rejects_invented_values_and_prices(self):
+        self.quant.update(volume_ratio=0.6397, limit_up_count_6d=0, bias_ma5=-0.983)
+        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
+            for text in (
+                "量比约0.63", "量比为0.64元", "量比约0.64，跌到9.99进场",
+                "7月4日曾放量", "涨停次数为1", "缺少1H_evidence，1H收盘站上MA30",
+                "MA5偏离约-1.98%", "MA5偏离约-0.98元", "量比约0.64%",
+            ):
+                with self.subTest(text=text):
+                    self.assertEqual(self._analyze(dict(self.payload, reason=text))["final_decision"], "ERROR")
+
     def test_invalid_close_fails_before_any_model_call(self):
-        for price in (0, -1, None, float("nan"), float("inf")):
+        for price in (0, -1, None, True, float("nan"), float("inf")):
             with self.subTest(price=price):
                 self.quant["current_price"] = price
                 result = self._analyze(self.payload)
@@ -244,6 +276,9 @@ class ResponseValidationTests(unittest.TestCase):
             result = self.strategy.analyze("600123", "样本", self.quant, self.history, "", [])
         self.assertEqual(result["final_decision"], "BUY")
         self.assertEqual(self.client.chat.completions.create.call_count, 2)
+        first, second = self.client.chat.completions.create.call_args_list
+        self.assertNotIn(llm_strategy.RETRY_GUIDANCE, first.kwargs["messages"][0]["content"])
+        self.assertTrue(second.kwargs["messages"][0]["content"].endswith(llm_strategy.RETRY_GUIDANCE))
         sleep.assert_called_once_with(2)
 
     def test_missing_intraday_input_is_neutral(self):

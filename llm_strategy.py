@@ -39,8 +39,9 @@ ANCHOR_FIELDS = ("target_price", "entry_price", "breakout_price", "breakout_conf
                  "chase_price", "reclaim_price", "resistance_price", "support_price",
                  "stop_loss_price", "limit_up_price", "limit_down_price")
 
-OUTPUT_GUIDANCE = """依据本次输入，输出一个 JSON 对象。reason 用身份和证据解释选择，主剧本写最可能走势及触发，副剧本写失败或修复路径，熔断剧本写失效条件。叙述省略股票代码。价格和跳空阈值引用输入 anchors 的键，例如 {breakout_confirm_price}。日内证据同样用 {key} 引用 1H_evidence 的对应键，无键时省略。行情描述用定性语言，概率可写“概率70%”，成交结构用常用指标名。
+OUTPUT_GUIDANCE = """依据本次输入，输出一个 JSON 对象。reason 用身份和证据解释选择，主剧本写最可能走势及触发，副剧本写失败或修复路径，熔断剧本写失效条件。叙述省略股票代码。价格和跳空阈值引用输入 anchors 的键，例如 {breakout_confirm_price}。日内证据用 {key} 引用 1H_evidence 的对应键，无键时可写“日内证据不足”。行情描述用定性语言。引用日线日期、量比、MA5 偏离或涨停次数时与输入保持一致，量比和偏离可四舍五入，概率可写“概率70%”。trade_style 只填对应风格文本。
 按输入证据填写 checklist 的四项状态，证据不足填 insufficient。观望写清仍缺失的关键确认。主副剧本与熔断均为下一交易日。主剧本引用确认价，熔断线引用 {stop_loss_price}。"""
+RETRY_GUIDANCE = """上一份 JSON 未通过报告校验。请按原结构和输入证据重新生成。正文里的价格和阈值只写对应的 anchors 引用，其余量价、日期和概率改用定性描述。主剧本用 {breakout_confirm_price} 作触发，熔断剧本用 {stop_loss_price} 作失效条件。日内研判引用输入证据，缺失时写“日内证据不足”。"""
 
 _CSV_ALIAS = {"日期": "date", "开盘": "open", "最高": "high", "最低": "low", "收盘": "close"}
 _ANCHOR_TOKEN = re.compile(r"\{([a-z][a-z_0-9]*)\}")
@@ -49,10 +50,23 @@ _CONTEXT_NUMBERS = re.compile(
     r"|概率\s*(?:100(?:\.0+)?|[1-9]?\d(?:\.\d+)?)\s*[%％]"
     r"|\d{1,3}\s*(?:分钟|交易日|日线|日|次|板|cm)"
 )
+_OBSERVED_DATE = re.compile(r"(?<![\d.])(?:(?:\d{4}年)?\d{1,2}月\d{1,2}日|\d{4}-\d{2}-\d{2})(?!\d)")
+_OBSERVED_METRIC = re.compile(
+    r"(量比|涨停次数|MA5\s*(?:偏离|乖离(?:率)?))\s*(?:仅约|仅为|约为|约|仅|为|[:：=])?\s*"
+    r"([+-]?\d+(?:\.\d+)?)(\s*[%％])?(?!\d|\.\d|\s*(?:[%％元块]|港元|美元|个百分点))",
+    re.IGNORECASE,
+)
+_MISSING_INTRADAY = re.compile(r"(?:缺少|未提供|暂无)\s*1H_evidence(?![A-Za-z0-9_])", re.IGNORECASE)
 _INTRADAY_TERMS = re.compile(r"1\s*h|60\s*分钟|[一1]小时|小时线|双孕线|(?<![a-z])MA30(?!\d)", re.IGNORECASE)
 
 
+class ReportValidationError(ValueError):
+    """A rejected report with a diagnostic that is safe to log."""
+
+
 def _safe_float(value, default=0.0):
+    if isinstance(value, bool):
+        return default
     try:
         number = float(value)
         return number if math.isfinite(number) else default
@@ -124,6 +138,7 @@ def _technical_evidence(payload):
 
 def _read_history(history_csv):
     rows = []
+    observed_days = set()
     day = previous_close = last_close = None
     try:
         reader = csv.DictReader(io.StringIO((history_csv or "").strip()))
@@ -137,14 +152,15 @@ def _read_history(history_csv):
             if row.get("date"):
                 try:
                     day = date.fromisoformat(row["date"][:10])
+                    observed_days.add(day)
                 except ValueError:
                     pass
             high, low = (_safe_float(row.get(key), None) for key in ("high", "low"))
             if None not in (high, low) and high >= low > 0:
                 rows.append((high, low, close))
     except (TypeError, AttributeError, csv.Error):
-        return [], None, None, "csv_parse_error"
-    return rows, day, previous_close, ""
+        return [], None, None, "csv_parse_error", set()
+    return rows, day, previous_close, "", observed_days
 
 
 def _price_band(reference, limit_pct):
@@ -237,18 +253,49 @@ def _memory_for(symbol):
     return context
 
 
-def _render_text(value, refs):
+def _validate_text_numbers(prose, observed_dates, volume_ratio, limit_up_count, bias_ma5):
+    def validate_date(match):
+        if tuple(map(int, re.findall(r"\d+", match[0]))) not in observed_dates:
+            raise ReportValidationError("date is absent from the supplied daily bars")
+        return ""
+
+    def validate_metric(match):
+        metric, literal, percent = match.groups()
+        number = _safe_float(literal, None)
+        if metric == "涨停次数":
+            matched = not percent and len(literal) == 1 and literal in "0123456" and number == limit_up_count
+        else:
+            observed = volume_ratio if metric == "量比" else bias_ma5
+            expected_percent = metric != "量比"
+            places = len(literal.partition(".")[2])
+            matched = (bool(percent) == expected_percent and observed is not None and number is not None
+                       and number == round(observed, places))
+        if matched:
+            return ""
+        raise ReportValidationError("market metric does not match the supplied data")
+
+    prose = _OBSERVED_DATE.sub(validate_date, prose)
+    prose = _OBSERVED_METRIC.sub(validate_metric, prose)
+    if re.search(r"\d|[零〇一二三四五六七八九十百千万亿两]+(?:元|块(?:钱)?|个百分点)",
+                 _CONTEXT_NUMBERS.sub("", prose)):
+        raise ReportValidationError("unstructured numeric anchor")
+
+
+def _render_text(value, refs, numeric_context):
     if not isinstance(value, str) or value.strip().upper() in {"", "N/A", "NA", "NONE", "NULL"}:
-        raise ValueError("missing report text")
-    prose = _ANCHOR_TOKEN.sub("", value)
-    if re.search(r"\d|[零〇一二三四五六七八九十百千万亿两]+(?:元|块(?:钱)?|个百分点)", _CONTEXT_NUMBERS.sub("", prose)):
-        raise ValueError("unstructured numeric anchor")
+        raise ReportValidationError("missing report text")
+    if not any(key.startswith("intraday_") for key in refs):
+        value = _MISSING_INTRADAY.sub("缺少日内证据", value)
+    prose = _ANCHOR_TOKEN.sub("…", value)
+    if "{" in prose or "}" in prose:
+        raise ReportValidationError("malformed anchor reference")
+    _validate_text_numbers(prose, *numeric_context)
     if _INTRADAY_TERMS.search(prose):
-        raise ValueError("1H evidence must reference observations")
+        raise ReportValidationError("1H evidence must reference observations")
     try:
         return _ANCHOR_TOKEN.sub(lambda match: refs[match[1]], value.strip())
     except KeyError as exc:
-        raise ValueError("unknown anchor reference") from exc
+        raise ReportValidationError("unknown anchor reference") from exc
 
 
 class FusionStrategy:
@@ -280,7 +327,7 @@ class FusionStrategy:
         return self._build_plan(symbol, name, quant_data, history_csv)[0]
 
     def _build_plan(self, symbol, name, quant, history_csv):
-        rows, day, previous_close, fallback_reason = _read_history(history_csv)
+        rows, day, previous_close, fallback_reason, observed_days = _read_history(history_csv)
         day = day or datetime.now(MARKET_TZ).date()
         next_day = day + timedelta(days=1)
         if is_supported_year(day.year):
@@ -338,7 +385,7 @@ class FusionStrategy:
                 "raw_reclaim_price": round(raw_reclaim, 2), "raw_breakout_confirm_price": round(raw_breakout, 2),
             },
         }
-        return _clamp_thresholds(thresholds, price, board, tomorrow), today, tomorrow, day
+        return _clamp_thresholds(thresholds, price, board, tomorrow), today, tomorrow, day, observed_days
 
     def _build_prompt(self, symbol, name, day, quant, history_csv, concepts, sentiment, article, anchors, tech):
         vwap = quant.get("vwap_data") or {}
@@ -372,24 +419,25 @@ class FusionStrategy:
             f"日线 CSV\n{history_csv or ''}",
         ))
 
-    def _normalize_result(self, result, thresholds, refs, today, tomorrow, price):
-        if not isinstance(result, dict) or not isinstance(result.get("final_decision"), str):
-            raise ValueError("invalid response object or decision")
+    def _normalize_result(self, result, thresholds, refs, today, tomorrow, price, numeric_context):
+        decision = result.get("final_decision") if isinstance(result, dict) else None
+        if not isinstance(decision, str) or decision.strip().upper() not in STYLES:
+            raise ReportValidationError("invalid response object or decision")
         if not isinstance(result.get("scenarios"), dict):
-            raise ValueError("missing scenarios")
+            raise ReportValidationError("missing scenarios")
         source = result["scenarios"]
-        normalized = {key: _render_text(result.get(key), refs) for key in REPORT_TEXT_FIELDS}
+        normalized = {key: _render_text(result.get(key), refs, numeric_context) for key in REPORT_TEXT_FIELDS}
         next_refs = {key: value for key, value in refs.items() if not key.startswith("today_")}
         scenarios = {field: source.get(field, source.get(alias)) for field, alias in SCENARIO_FIELDS.items()}
         primary, circuit = scenarios["primary"], scenarios["circuit_breaker"]
         if not isinstance(primary, str) or not any(
             key in next_refs and not key.startswith("intraday_") for key in _ANCHOR_TOKEN.findall(primary)
         ):
-            raise ValueError("primary scenario requires a trigger anchor")
+            raise ReportValidationError("primary scenario requires a trigger anchor")
         if not isinstance(circuit, str) or "{stop_loss_price}" not in circuit:
-            raise ValueError("circuit breaker requires the calculated stop")
+            raise ReportValidationError("circuit breaker requires the calculated stop")
         normalized["scenarios"] = {
-            field: _render_text(value, next_refs) for field, value in scenarios.items()
+            field: _render_text(value, next_refs, numeric_context) for field, value in scenarios.items()
         }
         for key, band in (("", tomorrow), ("next_day_", tomorrow), ("today_", today)):
             for field in ANCHOR_FIELDS:
@@ -417,7 +465,7 @@ class FusionStrategy:
 
     def analyze(self, symbol, name, quant_data, history_csv, news, source_concepts,
                 market_sentiment="无", evening_article=""):
-        thresholds, today, tomorrow, day = self._build_plan(symbol, name, quant_data, history_csv)
+        thresholds, today, tomorrow, day, observed_days = self._build_plan(symbol, name, quant_data, history_csv)
         price = _safe_float(quant_data.get("current_price"))
         failed = dict.fromkeys(REPORT_TEXT_FIELDS, "N/A")
         failed.update(final_decision="ERROR", confidence=0, trade_style="N/A",
@@ -437,19 +485,30 @@ class FusionStrategy:
                 for key, value in anchors.items()}
         tech = _technical_evidence(quant_data.get("technical_signals"))
         refs.update(tech)
+        observed_dates = {(bar_day.month, bar_day.day) for bar_day in observed_days}
+        observed_dates.update((bar_day.year, bar_day.month, bar_day.day) for bar_day in observed_days)
+        numeric_context = (
+            observed_dates, _safe_float(quant_data.get("volume_ratio"), None),
+            _safe_float(quant_data.get("limit_up_count_6d"), None),
+            _safe_float(quant_data.get("bias_ma5"), None),
+        )
         prompt = self._build_prompt(symbol, name, day.isoformat(), quant_data, history_csv,
                                     source_concepts, market_sentiment, evening_article, anchors, tech)
+        request_prompt = prompt
         for attempt in range(self.max_attempts):
             try:
                 response = self.client.chat.completions.create(
-                    model=self.model, messages=[{"role": "user", "content": prompt}], temperature=0.2,
+                    model=self.model, messages=[{"role": "user", "content": request_prompt}], temperature=0.2,
                     **llm_completion_options(CFG, "STOCK_ANALYSIS_MAX_COMPLETION_TOKENS", 16000,
                                              effort_key="STOCK_ANALYSIS_LLM_REASONING_EFFORT"),
                 )
                 return self._normalize_result(self._extract_json(extract_chat_message_text(response)), thresholds,
-                                              refs, today, tomorrow, price)
+                                              refs, today, tomorrow, price, numeric_context)
             except Exception as exc:
-                LOGGER.warning("Stock LLM attempt %d/%d failed: %s", attempt + 1, self.max_attempts, type(exc).__name__)
+                detail = str(exc) if isinstance(exc, ReportValidationError) else type(exc).__name__
+                LOGGER.warning("Stock LLM attempt %d/%d failed: %s", attempt + 1, self.max_attempts, detail)
                 if attempt + 1 < self.max_attempts:
+                    if isinstance(exc, (ReportValidationError, json.JSONDecodeError)):
+                        request_prompt = f"{prompt}\n\n{RETRY_GUIDANCE}"
                     time.sleep(2)
         return failed

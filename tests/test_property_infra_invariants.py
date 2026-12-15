@@ -25,8 +25,9 @@ _ARTIFACT_CHECKS = {
     "self_reflection": "training_report",
     "mq_data_push": "mq_data_report",
 }
-_MANUAL_TASKS = {
+_TASKS_WITHOUT_RUNNER_DATE_GUARD = {
     "evening_stock_analysis_manual", "watchlist_fusion_manual", "single_stock_analysis_manual",
+    "quant_herd",
 }
 
 
@@ -268,7 +269,7 @@ class InfraInvariants(unittest.TestCase):
                         }.get(name, ["--date", today.isoformat()])
                         argv = ["task_runner.py", name, *(["--force"] if force else []), *args]
                         expected = non_trading_code
-                        if name in _MANUAL_TASKS or expected is None:
+                        if name in _TASKS_WITHOUT_RUNNER_DATE_GUARD or expected is None:
                             expected = 37
                         elif force and tty.return_value:
                             expected = 1

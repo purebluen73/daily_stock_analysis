@@ -133,7 +133,7 @@ TASK_REGISTRY: dict[str, dict] = {
         ],
     },
     "quant_herd": {
-        "requires_trading_day": True,
+        "requires_trading_day": False,  # The entry point also serves dated signals outside trading hours.
         "allow_force": False,
         "script": "scripts/quant_herd_daily.py",
         "default_args": [],

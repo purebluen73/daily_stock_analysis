@@ -49,7 +49,7 @@ class TaskRunnerRegistryTests(unittest.TestCase):
                 mock.patch.object(task_runner.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
             ):
                 cfg = TASK_REGISTRY[name]
-                self.assertIs(cfg["requires_trading_day"], True)
+                self.assertIs(cfg["requires_trading_day"], name != "quant_herd")
                 self.assertIs(cfg["allow_force"], False)
                 self.assertEqual(task_runner.run_task_once(name, cfg, extra), 0)
                 resolve.assert_called_once_with(preferred)

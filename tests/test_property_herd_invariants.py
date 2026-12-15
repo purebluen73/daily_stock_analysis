@@ -499,6 +499,19 @@ class HerdFileProperties(unittest.TestCase):
         dump(daily.STATE_PATH, state)
         return state
 
+    def archive_final(self, day, **updates):
+        payload = {
+            "schema_version": 3, "snapshot_type": "final", "signal": "ENTRY",
+            "date": day, "trading_day": day, "snapshot_time": day + " 15:30:00",
+            "quote_time": day + " 15:00:00", "freshness_status": "OK",
+            "holding": ["600001"], "layer2_candidates": [{"code": "600001", "latest_price": 12, "score": 64}],
+            "data_quality": {"quality_gate_passed": True},
+        } | updates
+        path = daily.DATA_DIR / "quant_herd" / "signals" / day / "latest.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        dump(path, payload)
+        return path
+
     def assert_no_trade(self, payload):
         broker = mock.Mock()
         handler = MQSignalHandler({"HERD_MQ_AUTO_TRADE": True}, broker)
@@ -745,6 +758,8 @@ class HerdFileProperties(unittest.TestCase):
             with self.subTest(previous_signal=previous_signal):
                 daily.SIGNAL_PATH.unlink(missing_ok=True)
                 daily.STATE_PATH.unlink(missing_ok=True)
+                for path in (daily.DATA_DIR / "quant_herd" / "signals" / DAY).glob("*.json"):
+                    path.unlink()
                 prior = {"last_updated": ""}
                 if previous_signal:
                     prior = self.seed_state(holding=["600002"], prev_signal=previous_signal)
@@ -827,6 +842,127 @@ class HerdFileProperties(unittest.TestCase):
         self.assertEqual(stale["date"], DAY)
         self.assertEqual(stale["generated_at"], DAY + " 00:30:00")
         self.assertEqual(Path(stale["archive_path"]).parent.name, DAY)
+
+    def test_preopen_recovers_the_previous_final_without_mutating_strategy_state(self):
+        with mock.patch.object(daily, "fetch_market_snapshot_with_fallback", return_value=snapshot([stock()])):
+            final = daily.run_daily()
+        final_archive = Path(final["archive_path"])
+        final_bytes = final_archive.read_bytes()
+        state_bytes = daily.STATE_PATH.read_bytes()
+
+        # A later stale run replaced the dated latest pointer. The immutable final still exists.
+        stale = dict(final, signal="WAIT", _stale=True, freshness_status="STALE")
+        dump(Path(final["latest_json_path"]), stale)
+        dump(daily.SIGNAL_PATH, stale)
+        next_morning = CLOSE.replace(hour=7) + dt.timedelta(days=1)
+        with (
+            mock.patch.object(MarketClock, "instant", next_morning),
+            mock.patch.object(daily, "fetch_market_snapshot_with_fallback") as fetch,
+            mock.patch.object(daily, "send_tg_document") as telegram,
+            mock.patch.object(daily, "send_feishu_document") as feishu,
+        ):
+            result = daily.run_daily()
+            fetch.assert_not_called()
+            telegram.assert_not_called()
+            feishu.assert_not_called()
+        self.assertEqual((result["trading_day"], result["prev_signal_before_stale"]), (DAY, "ENTRY"))
+        self.assertEqual((result["signal"], result["freshness_status"]), ("WAIT", "STALE"))
+        self.assertEqual(result["_stale_reason"], "previous_trading_day_signal")
+        self.assertEqual(result["quote_time"], final["quote_time"])
+        self.assertEqual(result["layer2_candidates"], final["layer2_candidates"])
+        self.assertEqual(daily.STATE_PATH.read_bytes(), state_bytes)
+        self.assertEqual(final_archive.read_bytes(), final_bytes)
+        self.assertEqual(Path(result["latest_json_path"]).parent.name, next_morning.date().isoformat())
+        self.assertIn("归档信号: 建仓 (ENTRY)", Path(result["latest_report_path"]).read_text())
+        self.assert_no_trade(json.loads(daily.SIGNAL_PATH.read_text()))
+
+    def test_weekend_holiday_and_lunch_use_the_most_recent_completed_trading_day(self):
+        cases = (
+            (dt.datetime(2026, 12, 19, 10, tzinfo=MARKET_TZ), "2026-12-18"),
+            (dt.datetime(2026, 10, 6, 15, 30, tzinfo=MARKET_TZ), "2026-09-30"),
+            (dt.datetime(2026, 12, 16, 12, tzinfo=MARKET_TZ), DAY),
+        )
+        for instant, day in cases:
+            path = self.archive_final(day)
+            before = path.read_bytes()
+            with (
+                self.subTest(instant=instant),
+                mock.patch.object(MarketClock, "instant", instant),
+                mock.patch.object(daily, "fetch_market_snapshot_with_fallback") as fetch,
+            ):
+                result = daily.run_daily()
+                self.assertEqual(result["trading_day"], day)
+                self.assertEqual(result["layer2_candidates"][0]["score"], 64)
+                self.assertEqual(result["_stale_reason"], "previous_trading_day_signal")
+                self.assertEqual(path.read_bytes(), before)
+                fetch.assert_not_called()
+
+    def test_preopen_missing_or_invalid_latest_day_fails_closed(self):
+        older = self.archive_final(PREVIOUS_DAY)
+        dump(daily.SIGNAL_PATH, json.loads(older.read_text()))
+        state = self.seed_state(holding=["600002"])
+        for invalid in (
+            None, {"_stale": True}, {"snapshot_type": "preview"},
+            {"data_quality": {"quality_gate_passed": False}}, {"trading_day": PREVIOUS_DAY},
+            {"quote_time": PREVIOUS_DAY + " 15:00:00"},
+            {"layer2_candidates": [{"code": "600001", "latest_price": True, "score": 64}]},
+            {"layer2_candidates": []},
+        ):
+            if invalid is not None:
+                self.archive_final(DAY, **invalid)
+            with (
+                self.subTest(invalid=invalid),
+                mock.patch.object(MarketClock, "instant", CLOSE.replace(hour=7) + dt.timedelta(days=1)),
+                mock.patch.object(daily, "fetch_market_snapshot_with_fallback") as fetch,
+            ):
+                result = daily.run_daily()
+                self.assertEqual((result["trading_day"], result["expected_trading_day"]), (None, DAY))
+                self.assertEqual((result["signal"], result["freshness_status"]), ("WAIT", "STALE"))
+                self.assertEqual(result["_stale_reason"], "missing_latest_trading_day_signal")
+                self.assertEqual((result["layer2_candidates"], result["holding"]), ([], []))
+                self.assertEqual(json.loads(daily.STATE_PATH.read_text()), state)
+                normalized = loader.load_herd_signal(path=daily.SIGNAL_PATH)
+                self.assertEqual(normalized["trading_day"], "")
+                self.assertEqual(normalized["_stale_reason"], result["_stale_reason"])
+                fetch.assert_not_called()
+
+    def test_after_close_recovers_dated_archive_without_replacing_it(self):
+        archive = self.archive_final(DAY)
+        original = archive.read_bytes()
+        for instant, fetch_count in ((CLOSE, 1), (CLOSE.replace(hour=20), 0)):
+            with (
+                self.subTest(instant=instant),
+                mock.patch.object(MarketClock, "instant", instant),
+                mock.patch.object(daily, "fetch_market_snapshot_with_fallback", return_value=snapshot([])) as fetch,
+            ):
+                result = daily.run_daily()
+                self.assertEqual(fetch.call_count, fetch_count)
+                self.assertEqual(result["trading_day"], DAY)
+                self.assertEqual(result["_stale_reason"], "closing_signal_reused")
+                self.assertEqual(archive.read_bytes(), original)
+
+    def test_unknown_calendar_year_cannot_infer_a_reference_session(self):
+        with (
+            mock.patch.object(MarketClock, "instant", dt.datetime(2027, 1, 4, 7, tzinfo=MARKET_TZ)),
+            mock.patch.object(daily, "fetch_market_snapshot_with_fallback") as fetch,
+        ):
+            result = daily.run_daily()
+            fetch.assert_not_called()
+        self.assertIsNone(result["expected_trading_day"])
+        self.assertEqual(result["_stale_reason"], "unsupported_calendar_year")
+        self.assertEqual(result["layer2_candidates"], [])
+
+    def test_live_session_uses_current_market_snapshot(self):
+        self.archive_final(PREVIOUS_DAY)
+        live = CLOSE.replace(hour=10, minute=0)
+        with (
+            mock.patch.object(MarketClock, "instant", live),
+            mock.patch.object(daily, "fetch_market_snapshot_with_fallback",
+                              return_value=snapshot([stock(stamp="20261215100000")])) as fetch,
+        ):
+            result = daily.run_daily()
+            fetch.assert_called_once()
+        self.assertEqual((result["trading_day"], result["signal"], result["freshness_status"]), (DAY, "ENTRY", "OK"))
 
     def test_inv14_layer2_watchlist_boundaries_and_hs300_cache(self):
         codes = [f"{600010 + i:06d}" for i in range(26)]
