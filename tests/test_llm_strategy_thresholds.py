@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,7 +67,8 @@ class LlmRuntimeTests(unittest.TestCase):
 
 class DynamicThresholdTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.strategy = FusionStrategy()
+        with patch.object(llm_strategy, "OpenAI", return_value=object()):
+            self.strategy = FusionStrategy()
         self.history_csv = "\n".join(
             [
                 "date,open,high,low,close",
@@ -118,43 +121,162 @@ class DynamicThresholdTests(unittest.TestCase):
         self.assertEqual(thresholds["price_anchor_note"], "无")
 
 
-class PromptDisciplineTests(unittest.TestCase):
-    def test_strong_index_repair_discipline_is_present(self) -> None:
-        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+class ResponseValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        with patch.object(llm_strategy, "OpenAI", return_value=self.client):
+            self.strategy = FusionStrategy(max_attempts=1)
+        self.quant = {
+            "current_price": 10.25, "support_levels": [8], "resistance_levels": [30],
+            "semantic_tags": {"turn_red_price": 10, "stop_loss_price": 7},
+        }
+        self.history = (
+            "date,open,high,low,close\n"
+            "2026-07-01,9.80,10.50,9.60,9.85\n"
+            "2026-07-02,9.80,10.50,9.60,10.00\n"
+            "2026-07-03,10.00,10.50,9.60,10.25"
+        )
+        self.payload = {
+            "identity": "核心趋势",
+            "wyckoff_phase": "Phase D",
+            "reason": "主线强势，等待量价确认",
+            "main_force_analysis": "缩量锁筹",
+            "vpa_analysis": "低开回收后承接稳定",
+            "support_resistance_analysis": "放量站回{resistance_price}",
+            "final_decision": " buy ",
+            "trade_style": " 🦅空中加油 ",
+            "confidence": 500,
+            "checklist": {"C1": "MET", "C2": "partial", "C3": ["bad"], "C4": "met"},
+            "scenarios": {
+                "primary": "概率70%，放量站稳{breakout_confirm_price}",
+                "secondary": "低开不超过{weak_open_pct}，等待站回{reclaim_price}",
+                "circuit_breaker": "跌破{stop_loss_price}失效",
+            },
+        }
 
-        self.assertIn("强指数科技修复纠偏", prompt_source)
-        self.assertIn("站上4000", prompt_source)
-        self.assertIn("科技硬件、通信、半导体、PCB、MLCC/被动元件", prompt_source)
-        self.assertIn("量比温和但价格承接稳定，不得简单判为量能不足", prompt_source)
-        self.assertIn("这不是追高许可", prompt_source)
+    def _response(self, payload):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
 
-    def test_candidate_demon_attack_discipline_is_present(self) -> None:
-        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+    def _analyze(self, payload, **kwargs):
+        self.client.chat.completions.create.return_value = self._response(payload)
+        return self.strategy.analyze("600123", "*ST样本", self.quant, self.history, "样本新闻",
+                                     ["科技"], "强修复", **kwargs)
 
-        self.assertIn("候选视角与妖股进攻纪律", prompt_source)
-        self.assertIn("晚间解盘股票分析是候选机会报告", prompt_source)
-        self.assertIn("不得因为 Phase E、妖股认证、缩量新高或锁仓链条而自动给 HOLD", prompt_source)
-        self.assertIn("必须优先评估 BUY", prompt_source)
-        self.assertIn("不能让 `trade_style=🛡️趋势防守` 淹没候选机会", prompt_source)
-        self.assertNotIn("Phase E + 妖股 = 锁仓 (HOLD)", prompt_source)
-        self.assertNotIn("邮件股票分析", prompt_source)
+    def test_canonical_schema_uses_computed_values_and_market_date(self):
+        self.payload.update(dynamic_thresholds={"panic_gap_pct": 999, "breakout_confirm_price": 999},
+                            stop_loss_price=-9, target_price=999, today_entry_price=999,
+                            today_limit_down_price=-100, next_day_chase_price=999)
+        result = self._analyze(self.payload, evening_article="原文关注样本：确认后跟随")
 
-    def test_technical_signal_discipline_is_present(self) -> None:
-        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+        self.assertEqual(result["final_decision"], "BUY")
+        self.assertEqual(result["trade_style"], "🦅空中加油")
+        self.assertEqual(result["checklist"]["C3"], "insufficient")
+        self.assertEqual(result["confidence"], 76)
+        self.assertEqual(result["today_entry_price"], 10.50)
+        self.assertEqual(result["today_limit_down_price"], 9.50)
+        self.assertEqual(result["dynamic_thresholds"]["board_limit_pct"], 10)
+        self.assertEqual(result["dynamic_thresholds"]["breakout_confirm_price"], 11.28)
+        self.assertEqual(result["target_price"], 11.28)
+        self.assertEqual(result["next_day_chase_price"], 11.28)
+        self.assertEqual(result["stop_loss_price"], 9.23)
+        self.assertIn("11.28", result["scenarios"]["primary"])
+        self.assertIn("9.23", result["scenarios"]["circuit_breaker"])
 
-        self.assertIn("1H技术信号证据层", prompt_source)
-        self.assertIn("1H双孕线上破 + 1H站上MA30", prompt_source)
-        self.assertIn("不得单独扣分、不得把股票机械降级为观望/趋势防守", prompt_source)
-        self.assertIn("不得新增操作风格枚举", prompt_source)
-        self.assertIn("市场regime必须作为先验", prompt_source)
+        text = self.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("原文关注样本：确认后跟随", text)
+        self.assertIn("先定位晚间解盘正文", text)
+        self.assertIn("冰点后重判强修复", text)
+        self.assertIn("默认候选视角", text)
+        self.assertEqual(text.count('"anchors"'), 1)
+        self.assertNotIn("valid_tr_days", text)
 
-    def test_evening_review_article_is_primary_prompt_context(self) -> None:
-        prompt_source = (ROOT / "llm_strategy.py").read_text(encoding="utf-8")
+    def test_invalid_schema_fails_closed(self):
+        invalid = (
+            [], {"final_decision": "BUY"},
+            dict(self.payload, reason="N/A"),
+            dict(self.payload, vpa_analysis=[]),
+            dict(self.payload, scenarios={"primary": [], "secondary": "震荡", "circuit_breaker": "跌破"}),
+            dict(self.payload, scenarios=dict(self.payload["scenarios"], primary="放量站稳999元")),
+            dict(self.payload, scenarios=dict(self.payload["scenarios"], secondary="低开31%")),
+            dict(self.payload, scenarios=dict(self.payload["scenarios"], primary="站稳{today_limit_up_price}")),
+            dict(self.payload, scenarios=dict(self.payload["scenarios"], circuit_breaker="跌破{reclaim_price}")),
+        )
+        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
+            for response in invalid:
+                with self.subTest(response=response):
+                    result = self._analyze(response)
+                    self.assertEqual(result["final_decision"], "ERROR")
+                    self.assertEqual(result["confidence"], 0)
 
-        self.assertIn("evening_article", prompt_source)
-        self.assertIn("完整晚间解盘正文（最高语义事实）", prompt_source)
-        self.assertIn("必须先在完整晚间解盘正文中定位该股及其上下文", prompt_source)
-        self.assertIn("不得凭隐藏字段或候选书角色给它贴回避标签", prompt_source)
+    def test_invalid_close_fails_before_any_model_call(self):
+        for price in (0, -1, None, float("nan"), float("inf")):
+            with self.subTest(price=price):
+                self.quant["current_price"] = price
+                result = self._analyze(self.payload)
+                self.assertEqual(result["final_decision"], "ERROR")
+        self.client.chat.completions.create.assert_not_called()
+
+    def test_invalid_buy_style_falls_back_to_wait_and_confidence_is_finite(self):
+        result = self._analyze(dict(self.payload, trade_style=["追涨"], confidence=float("inf")))
+        self.assertEqual(result["final_decision"], "WAIT")
+        self.assertEqual(result["trade_style"], "👀观望")
+        self.assertEqual(result["confidence"], 40)
+        self.assertTrue(result["_trade_style_corrected"])
+
+    def test_missing_checklist_gets_no_points_and_legacy_scenario_keys_are_accepted(self):
+        self.payload.pop("checklist")
+        self.payload["scenarios"] = {alias: self.payload["scenarios"][key]
+                                     for key, alias in llm_strategy.SCENARIO_FIELDS.items()}
+        result = self._analyze(self.payload)
+        self.assertEqual(result["confidence"], 40)
+        self.assertEqual(set(result["checklist"].values()), {"insufficient"})
+        self.assertEqual(set(result["scenarios"]), {"primary", "secondary", "circuit_breaker"})
+
+    def test_retry_recovers_from_invalid_schema(self):
+        self.strategy.max_attempts = 2
+        self.client.chat.completions.create.side_effect = [self._response([]), self._response(self.payload)]
+        with patch.object(llm_strategy.time, "sleep") as sleep, self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
+            result = self.strategy.analyze("600123", "样本", self.quant, self.history, "", [])
+        self.assertEqual(result["final_decision"], "BUY")
+        self.assertEqual(self.client.chat.completions.create.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_missing_intraday_input_is_neutral(self):
+        baseline = self._analyze(self.payload)
+        self.quant["technical_signals"] = {
+            "status": "unavailable", "triggered_above_ma30": True, "score_hint": -12,
+            "double_inside_1h": {"state": "failed"}, "evidence": {"risk": ["伪造的1H风险"]},
+        }
+        result = self._analyze(self.payload)
+        self.assertEqual(result, baseline)
+        text = self.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        self.assertNotIn("伪造的1H风险", text)
+        self.assertNotIn('"1H_evidence"', text)
+        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
+            result = self._analyze(dict(self.payload, reason="缺少1H信号因此扣分"))
+        self.assertEqual(result["final_decision"], "ERROR")
+
+    def test_only_ready_observed_1h_failure_enters_prompt(self):
+        self.quant["technical_signals"] = {
+            "status": "ready", "double_inside_1h": {"state": "none"},
+            "evidence": {"attack": [], "trend": ["1H收盘站上MA30"], "risk": ["无上破风险"]},
+        }
+        result = self._analyze(dict(self.payload, reason="{intraday_trend}，承接有力"))
+        self.assertEqual(result["final_decision"], "BUY")
+        call = self.client.chat.completions.create.call_args.kwargs
+        self.assertIn("1H收盘站上MA30", call["messages"][0]["content"])
+        self.assertNotIn("无上破风险", call["messages"][0]["content"])
+        self.assertIn("1H收盘站上MA30", result["reason"])
+        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
+            unsupported = self._analyze(dict(self.payload, reason="{intraday_risk}因此扣分"))
+        self.assertEqual(unsupported["final_decision"], "ERROR")
+
+        self.quant["technical_signals"]["double_inside_1h"]["state"] = "failed"
+        self.quant["technical_signals"]["evidence"]["risk"] = ["1H双孕线下破失败"]
+        result = self._analyze(dict(self.payload, reason="{intraday_risk}，等待结构修复"))
+        call = self.client.chat.completions.create.call_args.kwargs
+        self.assertIn("1H双孕线下破失败", call["messages"][0]["content"])
+        self.assertIn("1H双孕线下破失败", result["reason"])
 
 
 if __name__ == "__main__":

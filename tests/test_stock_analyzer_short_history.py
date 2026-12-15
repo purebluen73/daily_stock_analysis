@@ -31,5 +31,26 @@ class StockAnalyzerShortHistoryTests(unittest.TestCase):
         self.assertEqual(result.semantic_tags["data_history"]["bars"], 8)
 
 
+    def test_flat_trend_retains_fallback_instead_of_rounding_ma_below_price(self):
+        frame = pd.DataFrame({"close": [19.84] * 27, "high": [20.1] * 27,
+                              "low": [19.7] * 27, "volume": [1000] * 27})
+        result = StockTrendAnalyzer().analyze(frame, "002428")
+        self.assertEqual((result.ma5, result.ma10, result.ma20), (19.84, 19.84, 19.84))
+        self.assertEqual(result.semantic_tags["stop_loss_price"], 18.85)
+
+    def test_confirmed_momentum_preserves_roles_and_price_level_ordering(self):
+        frame = pd.DataFrame({"close": [10.0] * 19 + [9.0], "high": [10.0] * 20,
+                              "low": [8.5] * 20, "open": [9.0] * 20, "volume": [10.0] * 20})
+        roles = ["primary", "soft_reference", "context_only"]
+        for count, role in zip((0, 2, 4), roles):
+            frame["pct_chg"] = [0] * (19 - count) + [10] * count + [-10]
+            result = StockTrendAnalyzer().analyze(frame, "002428")
+            self.assertEqual(result.limit_up_count_6d, count)
+            self.assertEqual(result.is_demon, count == 4)
+            self.assertEqual(result.vwap_data["role"], role)
+            self.assertLessEqual(max(result.support_levels), result.current_price)
+            self.assertGreaterEqual(min(result.resistance_levels), result.current_price)
+
+
 if __name__ == "__main__":
     unittest.main()
