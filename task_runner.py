@@ -26,8 +26,11 @@ import sys
 import time
 from pathlib import Path
 
-BASE_DIR = Path("/opt/daily_stock_analysis")
-PY_BIN_DEFAULT = BASE_DIR / "venv" / "bin" / "python3"
+BASE_DIR = Path(os.environ.get("STOCK_BASE_DIR") or Path(__file__).resolve().parent).resolve()
+_PROJECT_PYTHON = BASE_DIR / "venv" / "bin" / "python3"
+PY_BIN_DEFAULT = Path(sys.executable)
+if not os.environ.get("PYTHON") and os.access(_PROJECT_PYTHON, os.X_OK):
+    PY_BIN_DEFAULT = _PROJECT_PYTHON
 PY_BIN_MQ310 = BASE_DIR / "venv_mq310" / "bin" / "python"
 
 # ---------------------------------------------------------------------------
@@ -38,7 +41,7 @@ PY_BIN_MQ310 = BASE_DIR / "venv_mq310" / "bin" / "python"
 #   default_args:          Always appended (module's own CLI args)
 #   env_overrides:         Extra env vars for this task
 #   py_bin:                Override Python binary (default: PY_BIN_DEFAULT)
-#   pre_steps:             List of {script, args, timeout_sec, fail_fatal}
+#   pre_steps:             List of {script, args, timeout_sec, timeout_env_key, fail_fatal}
 #                          Run before main script; fail_fatal=False means
 #                          failure is logged but does not abort main task.
 #   default_args_from_env: List of (flag, env_key, default) tuples.
@@ -119,14 +122,12 @@ TASK_REGISTRY: dict[str, dict] = {
         "max_attempts": 2,
         "retry_delay_sec": 30,
         "post_run_check": "training_report",
-        # Mirror run_reflection.sh: enrich MQ data first (venv/bin/python3, same as wrapper),
-        # then run self_reflection. enrich failure is non-fatal.
         "pre_steps": [
             {
                 "script": "mq_sync.py",
                 "args": ["enrich"],
-                # No py_bin override — uses venv/bin/python3, matching run_reflection.sh.
                 "timeout_sec": 1800,
+                "timeout_env_key": "MQ_ENRICH_TIMEOUT_SEC",
                 "fail_fatal": False,
             },
         ],
@@ -136,7 +137,7 @@ TASK_REGISTRY: dict[str, dict] = {
         "allow_force": False,
         "script": "scripts/quant_herd_daily.py",
         "default_args": [],
-        "env_overrides": {"PYTHONPATH": "/opt/daily_stock_analysis"},
+        "env_overrides": {"PYTHONPATH": str(BASE_DIR)},
     },
     "mq_sync": {
         "requires_trading_day": True,
@@ -207,12 +208,19 @@ def resolve_py_bin(py_bin_override) -> Path:
 
 
 def run_pre_steps(task_name: str, pre_steps: list[dict], env: dict) -> bool:
-    """Run pre_steps in order. Returns True if all non-fatal steps passed."""
+    """Run pre-steps in order and stop on a failure marked fatal."""
     for step in pre_steps:
         script = BASE_DIR / step["script"]
         py_bin = resolve_py_bin(step.get("py_bin"))
         cmd = [str(py_bin), str(script)] + step.get("args", [])
         timeout_sec = step.get("timeout_sec", 1800)
+        if timeout_key := step.get("timeout_env_key"):
+            try:
+                override = int(env.get(timeout_key, ""))
+            except (TypeError, ValueError):
+                override = 0
+            if override > 0:
+                timeout_sec = override
         fail_fatal = step.get("fail_fatal", False)
         logger.info("[%s] pre_step: %s", task_name, script.name)
         try:
@@ -239,12 +247,13 @@ def build_default_args(task_cfg: dict) -> list[str]:
 
 def _arg_value(args: list[str], flag: str) -> str:
     prefix = f"{flag}="
+    value = ""
     for idx, arg in enumerate(args):
         if arg == flag and idx + 1 < len(args):
-            return args[idx + 1]
-        if arg.startswith(prefix):
-            return arg[len(prefix):]
-    return ""
+            value = args[idx + 1]
+        elif arg.startswith(prefix):
+            value = arg[len(prefix):]
+    return value
 
 
 def _expected_market_date(extra_args: list[str]) -> str:
@@ -469,6 +478,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Unified task runner for daily_stock_analysis cron jobs.",
         usage="task_runner.py <task_name> [--force] [extra_args...]",
+        allow_abbrev=False,
     )
     parser.add_argument("task_name", choices=sorted(TASK_REGISTRY.keys()),
                         help="Registered task name.")

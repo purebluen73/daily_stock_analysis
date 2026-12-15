@@ -2,7 +2,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PYTHON="${PYTHON:-python3}"
-"$PYTHON" -m py_compile data_fetcher.py llm_strategy.py main_fusion.py tg_bot.py stock_analyzer.py evolution_daemon.py self_reflection.py emergency_watcher.py core/config_loader.py core/data_provider.py core/memory_guard.py core/metrics.py core/risk_control.py
-"$PYTHON" -c "from core.config_loader import load_runtime_config, validate_config; c=load_runtime_config(); print('config_ok', validate_config(c)[0])"
+"$PYTHON" - <<'PY'
+import os
+from pathlib import Path
+import subprocess
+
+tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py"])
+sources = [Path(os.fsdecode(entry)) for entry in tracked.split(b"\0") if entry]
+existing = [source for source in sources if source.is_file()]
+for source in existing:
+    compile(source.read_bytes(), str(source), "exec")
+print(f"compiled {len(existing)} tracked Python files")
+PY
+"$PYTHON" -m unittest discover -s tests -p 'test_config_loader.py'
 "$PYTHON" -c "import main_fusion, tg_bot, data_fetcher; print('import_ok')"
 echo "smoke ok"

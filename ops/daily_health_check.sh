@@ -2,8 +2,10 @@
 # Daily 4AM health check — kill hung 23:30 jobs, verify all modules
 # Round 9: SIGTERM-first kill; fixed container name; sleep values documented
 
-LOG=/opt/daily_stock_analysis/logs/health_check.log
-mkdir -p /opt/daily_stock_analysis/logs
+BASE_DIR="$(CDPATH= cd -- "${STOCK_BASE_DIR:-$(dirname "$0")/..}" && pwd -P)" || exit 1
+PY_BIN="${BASE_DIR}/venv/bin/python3"
+LOG="${BASE_DIR}/logs/health_check.log"
+mkdir -p "${BASE_DIR}/logs" || exit 1
 
 log() {
     local ts
@@ -23,35 +25,36 @@ check_port() {
     fi
 }
 
-# 1. Kill hung 23:30 processes (alive at 4AM = definitely stuck)
-#    Strict pattern: only match crontab-launched venv process
-for script in "main_fusion\\.py" "evening_stock_feed\\.py"; do
-    pattern="/opt/daily_stock_analysis/venv/bin/python3.*${script}"
+# Match the exact interpreter and absolute script used by task_runner.py.
+task_pids() {
+    ps -ww -eo pid=,args= | awk -v cmd="$PY_BIN $BASE_DIR/$1" '
+        { pid = $1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "") }
+        $0 == cmd || index($0, cmd " ") == 1 { print pid }
+    '
+}
 
-    # Safety guard: never proceed with empty pattern
-    [ -n "$pattern" ] || { log "ERROR empty pattern for $script, skipping"; continue; }
-
-    pids=$(pgrep -f "$pattern" 2>/dev/null || true)
+# 1. Kill hung 23:30 processes (alive at 4AM = definitely stuck).
+for script in main_fusion.py evening_stock_feed.py; do
+    pids=$(task_pids "$script")
 
     if [ -n "$pids" ]; then
-        matched_cmds=$(pgrep -af "$pattern" 2>/dev/null || true)
-        log "TERM $script — matched: $matched_cmds"
+        log "TERM $script — matched pids: $pids"
         kill -TERM $pids 2>/dev/null || true
         sleep 3
-        remaining=$(pgrep -f "$pattern" 2>/dev/null || true)
+        remaining=$(task_pids "$script")
         if [ -n "$remaining" ]; then
             log "KILL $script still alive after SIGTERM, forcing SIGKILL (pids: $remaining)"
             kill -9 $remaining 2>/dev/null || true
             sleep 1
         fi
-        final=$(pgrep -f "$pattern" 2>/dev/null || true)
+        final=$(task_pids "$script")
         if [ -z "$final" ]; then
             log "OK $script terminated"
         else
             log "WARN $script still running after SIGKILL (pids: $final) — manual check required"
         fi
     else
-        log "OK $script not running (pattern=$pattern)"
+        log "OK $script not running"
     fi
 done
 

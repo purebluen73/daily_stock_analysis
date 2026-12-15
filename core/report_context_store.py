@@ -1,16 +1,23 @@
+import fcntl
 import hashlib
 import json
 import os
 import tempfile
-from datetime import datetime
+from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from core.evening_candidate_params import CODE_PATTERNS
 
 
 SGT = ZoneInfo("Asia/Singapore")
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 REPORT_CONTEXT_PATH = DATA_DIR / "report_strategy_context.json"
+MAX_REPORT_AGE_DAYS = 10
+_MAX_REPORT_LEAD_DAYS = 12
+_REPORT_TYPES = ("watchlist", "evening_stock")
 
 
 def _now_str():
@@ -50,28 +57,49 @@ def _trim(text, limit=160):
     return text if len(text) <= limit else text[:limit] + "..."
 
 
-def load_report_context():
-    try:
-        with open(REPORT_CONTEXT_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                return _empty_store()
-            if not isinstance(data.get("latest"), dict):
-                return _empty_store()
-            if not isinstance(data.get("history"), dict):
-                return _empty_store()
-
-            data.setdefault("schema_version", 1)
-            data.setdefault("updated_at", "")
-            data["latest"].pop("email", None)
-            data["history"].pop("email", None)
-            data["latest"].setdefault("evening_stock", None)
-            data["latest"].setdefault("watchlist", None)
-            data["history"].setdefault("evening_stock", [])
-            data["history"].setdefault("watchlist", [])
-            return data
-    except Exception:
+@lru_cache(maxsize=1)
+def _read_snapshot(path, mtime_ns, size):
+    with path.open(encoding="utf-8") as stream:
+        data = json.load(stream)
+        opened = os.fstat(stream.fileno())
+    if (opened.st_mtime_ns, opened.st_size) != (mtime_ns, size):
+        # The file changed between the path stat and the read.
+        raise OSError("report context changed during read")
+    if not isinstance(data, dict):
         return _empty_store()
+    if not isinstance(data.get("latest"), dict) or not isinstance(data.get("history"), dict):
+        return _empty_store()
+
+    data.setdefault("schema_version", 1)
+    data.setdefault("updated_at", "")
+    data["latest"].pop("email", None)
+    data["history"].pop("email", None)
+    for report_type in _REPORT_TYPES:
+        data["latest"].setdefault(report_type, None)
+        data["history"].setdefault(report_type, [])
+    return data
+
+
+def _copy_snapshot(value):
+    # JSON containers are mutable and their scalar values can be shared.
+    if type(value) is dict:
+        return {key: _copy_snapshot(item) for key, item in value.items()}
+    if type(value) is list:
+        return [_copy_snapshot(item) for item in value]
+    return value
+
+
+def load_report_context():
+    path = REPORT_CONTEXT_PATH
+    for _ in range(2):
+        try:
+            info = path.stat()
+            return _copy_snapshot(_read_snapshot(path, info.st_mtime_ns, info.st_size))
+        except FileNotFoundError:
+            break
+        except (OSError, ValueError, RecursionError):
+            continue
+    return _empty_store()
 
 
 def save_report_context(payload):
@@ -88,6 +116,7 @@ def save_report_context(payload):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, REPORT_CONTEXT_PATH)
+        _read_snapshot.cache_clear()
     except Exception:
         try:
             os.remove(tmp_path)
@@ -164,74 +193,76 @@ def _build_hash(report_type, trade_date, valid_codes, stocks):
     return hashlib.md5(raw).hexdigest()[:8]
 
 
+def _parse_report_date(value):
+    value = value.strip()
+    if len(value) == 8 and value.isdecimal():
+        value = f"{value[:4]}-{value[4:6]}-{value[6:]}"
+    return date.fromisoformat(value[:10])
+
+
 def _report_freshness_key(report_type, report):
-    """Sort report contexts by freshness, with same-time watchlist taking precedence."""
     if not isinstance(report, dict):
-        return ("", "", 0)
-    trade_date = str(report.get("trade_date") or "")
+        return None
     generated_at = str(report.get("generated_at") or "")
-    type_priority = 1 if report_type == "watchlist" else 0
-    return (trade_date, generated_at, type_priority)
-
-
-MAX_REPORT_AGE_DAYS = 10
-
-
-def _report_is_fresh(report, today, max_age_days=MAX_REPORT_AGE_DAYS):
-    """A report may only pose as 'last night's report' while it is recent.
-
-    Without this guard a months-old watchlist report (e.g. trade_date
-    2026-05-24 still selected in Dec 2026) feeds stale price anchors to
-    intraday decisions and self-reflection. Ten calendar days covers
-    weekends and long holidays while rejecting genuinely stale reports.
-    Reports with no parseable date are treated as stale.
-    """
-    raw = str(report.get("trade_date") or report.get("generated_at") or "")[:10]
+    raw_date = str(report.get("trade_date") or "").strip()
     try:
-        report_date = datetime.strptime(raw, "%Y-%m-%d").date()
+        timestamp = datetime.fromisoformat(generated_at)
     except ValueError:
-        return False
-    age_days = (today - report_date).days
-    return -1 <= age_days <= max_age_days
+        if not raw_date:
+            return None
+        timestamp = datetime.min
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=SGT)
+    try:
+        report_date = _parse_report_date(raw_date) if raw_date else timestamp.astimezone(SGT).date()
+    except (ValueError, OverflowError):
+        return None
+    return report_date, timestamp, report_type == "watchlist"
 
 
 def get_report_context_for_stock(store, code, today=None):
+    """Pick valid reports by trade date, generation time, and watchlist on ties.
+
+    The market-date window covers ten days back and twelve days forward to
+    allow a next-session report across holidays. Undated reports use their
+    generation date.
+    """
     latest = (store or {}).get("latest", {}) or {}
-    code = str(code).strip()
+    result = {"selected_type": "", "selected": {}, "watchlist": {}, "evening_stock": {}}
+    if not isinstance(latest, dict):
+        return result
+
+    query = str(code).strip()
+    for pattern in CODE_PATTERNS:
+        match = pattern.fullmatch(query)
+        if match:
+            code = match["code"]
+            break
+    else:
+        return result
+
     if today is None:
         today = datetime.now(SGT).date()
     elif isinstance(today, str):
-        today = datetime.strptime(today, "%Y-%m-%d").date()
+        today = _parse_report_date(today)
 
-    watchlist_report = latest.get("watchlist") or {}
-    evening_report = latest.get("evening_stock") or {}
-    watchlist_ctx = (watchlist_report.get("stocks") or {}).get(code)
-    evening_ctx = (evening_report.get("stocks") or {}).get(code)
-    if watchlist_ctx and not _report_is_fresh(watchlist_report, today):
-        watchlist_ctx = None
-    if evening_ctx and not _report_is_fresh(evening_report, today):
-        evening_ctx = None
-
-    candidates = []
-    if evening_ctx:
-        candidates.append(("evening_stock", evening_report, evening_ctx))
-    if watchlist_ctx:
-        candidates.append(("watchlist", watchlist_report, watchlist_ctx))
-
-    selected_type = ""
-    selected = {}
-    if candidates:
-        selected_type, _report, selected = max(
-            candidates,
-            key=lambda item: _report_freshness_key(item[0], item[1]),
-        )
-
-    return {
-        "selected_type": selected_type,
-        "selected": selected,
-        "watchlist": watchlist_ctx or {},
-        "evening_stock": evening_ctx or {},
-    }
+    selected_key = None
+    for report_type in _REPORT_TYPES:
+        report = latest.get(report_type)
+        if not isinstance(report, dict) or report.get("status") != "valid":
+            continue
+        key = _report_freshness_key(report_type, report)
+        if key is None or not -_MAX_REPORT_LEAD_DAYS <= (today - key[0]).days <= MAX_REPORT_AGE_DAYS:
+            continue
+        stocks = report.get("stocks")
+        if not isinstance(stocks, dict) or not stocks.get(code):
+            continue
+        result[report_type] = stocks[code]
+        if selected_key is None or key > selected_key:
+            selected_key = key
+            result["selected_type"] = report_type
+            result["selected"] = stocks[code]
+    return result
 
 
 def write_report_context(
@@ -244,7 +275,7 @@ def write_report_context(
     trade_date="",
     quality_passed=True,
 ):
-    if report_type not in ("evening_stock", "watchlist"):
+    if report_type not in _REPORT_TYPES:
         raise ValueError("unsupported report_type: %s" % report_type)
 
     trade_date = trade_date or _today_str()
@@ -286,51 +317,44 @@ def write_report_context(
         )
     )
 
+    # Separate report tasks can write to the same store simultaneously.
+    REPORT_CONTEXT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with REPORT_CONTEXT_PATH.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _record_report(payload)
+
+
+def _record_report(payload):
+    report_type = payload["report_type"]
+    new_key = _report_freshness_key(report_type, payload)
+    if new_key is None:
+        payload["status"] = "invalid"
     store = load_report_context()
-    store["updated_at"] = _now_str()
-
-    current_latest = (store.get("latest", {}) or {}).get(report_type)
-    is_duplicate = bool(current_latest) and current_latest.get("hash") == payload["hash"]
-
-    # Guard: prevent older context from overwriting newer latest.
-    # NOTE: This relies on generated_at format "%Y-%m-%d %H:%M:%S" so lexicographic compare equals time compare.
-    if current_latest:
-        latest_ts = str(current_latest.get("generated_at", ""))
-        new_ts = str(payload.get("generated_at", ""))
-        if latest_ts and new_ts and new_ts < latest_ts:
-            return {
-                "path": str(REPORT_CONTEXT_PATH),
-                "status": payload["status"],
-                "report_type": report_type,
-                "upgraded_latest": False,
-                "is_duplicate": is_duplicate,
-                "valid_stock_count": len(valid_codes),
-                "hash": payload["hash"],
-                "reason": "older_than_latest",
-            }
-
-    history_entry = {
-        "report_id": payload["report_id"],
-        "generated_at": payload["generated_at"],
-        "status": payload["status"],
-        "hash": payload["hash"],
-    }
-    history = (store.get("history", {}) or {}).setdefault(report_type, [])
-    history.insert(0, history_entry)
-    del history[20:]
-
-    if is_valid_report and not is_duplicate:
-        store.setdefault("latest", {})
-        store["latest"][report_type] = payload
-
-    save_report_context(store)
-
-    return {
+    latest = store["latest"].get(report_type)
+    current_key = _report_freshness_key(report_type, latest)
+    outcome = {
         "path": str(REPORT_CONTEXT_PATH),
         "status": payload["status"],
         "report_type": report_type,
-        "upgraded_latest": bool(is_valid_report and not is_duplicate),
-        "is_duplicate": is_duplicate,
-        "valid_stock_count": len(valid_codes),
+        "upgraded_latest": False,
+        "is_duplicate": isinstance(latest, dict) and latest.get("hash") == payload["hash"],
+        "valid_stock_count": len(payload["stocks"]),
         "hash": payload["hash"],
     }
+
+    if current_key is not None and new_key is not None and new_key < current_key:
+        return {**outcome, "reason": "older_than_latest"}
+
+    store["updated_at"] = _now_str()
+    history = store["history"][report_type]
+    if not isinstance(history, list):
+        history = store["history"][report_type] = []
+    history.insert(0, {key: payload[key] for key in ("report_id", "generated_at", "status", "hash")})
+    del history[20:]
+
+    if payload["status"] == "valid" and not outcome["is_duplicate"]:
+        store["latest"][report_type] = payload
+        outcome["upgraded_latest"] = True
+
+    save_report_context(store)
+    return outcome

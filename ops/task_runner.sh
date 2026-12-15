@@ -7,17 +7,25 @@
 # Trading day guard is handled by task_runner.py (Python layer).
 set -u
 
-BASE_DIR="/opt/daily_stock_analysis"
-PY_BIN="${BASE_DIR}/venv/bin/python3"
+BASE_DIR="$(CDPATH= cd -- "${STOCK_BASE_DIR:-$(dirname "$0")/..}" && pwd -P)" || exit 1
+cd "${BASE_DIR}" || exit 1
+export STOCK_BASE_DIR="${BASE_DIR}"
+PY_BIN="${PYTHON:-${BASE_DIR}/venv/bin/python3}"
+if [ -z "${PYTHON:-}" ] && [ ! -x "${PY_BIN}" ]; then
+  PY_BIN=python3
+fi
 RUNNER_SCRIPT="${BASE_DIR}/task_runner.py"
 RUNNER_LOG="${BASE_DIR}/task_runner.log"
 
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  exec "${PY_BIN}" "${RUNNER_SCRIPT}" --help
+fi
 TASK_NAME="${1:?Usage: task_runner.sh <task_name> [args...]}"
 shift
 
 # --- Validate task_name: only lowercase alphanumeric + underscore ---
-if ! echo "${TASK_NAME}" | grep -qE '^[a-z][a-z0-9_]*$'; then
-  echo "[$(date '+%F %T %z')] REJECT task=${TASK_NAME} reason=invalid_name" >> "${RUNNER_LOG}"
+if ! [[ "${TASK_NAME}" =~ ^[a-z][a-z0-9_]*$ ]]; then
+  echo "[$(date '+%F %T %z')] REJECT reason=invalid_name" >> "${RUNNER_LOG}"
   exit 1
 fi
 
@@ -55,7 +63,7 @@ MAX_TIMEOUT_SEC=21600
 if [ "${TASK_NAME}" = "evolution_daemon" ]; then
   MAX_TIMEOUT_SEC=54000
 fi
-if ! echo "${TIMEOUT_SEC}" | grep -qE '^[0-9]+$' || [ "${TIMEOUT_SEC}" -lt 60 ] || [ "${TIMEOUT_SEC}" -gt "${MAX_TIMEOUT_SEC}" ]; then
+if ! [[ "${TIMEOUT_SEC}" =~ ^[0-9]{1,5}$ ]] || (( 10#${TIMEOUT_SEC} < 60 || 10#${TIMEOUT_SEC} > MAX_TIMEOUT_SEC )); then
   echo "[$(date '+%F %T %z')] WARN task=${TASK_NAME} invalid_timeout=${TIMEOUT_SEC} using_default=5400" >> "${RUNNER_LOG}"
   TIMEOUT_SEC=5400
 fi
@@ -65,19 +73,32 @@ start_human=$(date "+%F %T %z")
 
 echo "[${start_human}] START task=${TASK_NAME} pid=$$ timeout=${TIMEOUT_SEC}s" >> "${RUNNER_LOG}"
 
-# Per-task flock.
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
+# The lock belongs to the open descriptor inherited from this shell.
+exec 9>"${LOCK_FILE}" || exit 1
+"${PY_BIN}" - <<'PY'
+import fcntl
+import sys
+
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)
+PY
+lock_rc=$?
+if [ "${lock_rc}" -eq 75 ]; then
   echo "[${start_human}] SKIP task=${TASK_NAME} reason=lock_held" >> "${RUNNER_LOG}"
   exit 0
 fi
+if [ "${lock_rc}" -ne 0 ]; then
+  echo "[${start_human}] END task=${TASK_NAME} rc=${lock_rc} reason=lock_failed" >> "${RUNNER_LOG}"
+  exit "${lock_rc}"
+fi
 
-cd "${BASE_DIR}" || {
-  echo "[${start_human}] END task=${TASK_NAME} rc=1 reason=cd_failed" >> "${RUNNER_LOG}"
-  exit 1
-}
-
-/usr/bin/timeout --signal=TERM --kill-after=30s "${TIMEOUT_SEC}" \
+timeout_bin=timeout
+if ! command -v timeout >/dev/null 2>&1; then
+  timeout_bin=gtimeout
+fi
+"${timeout_bin}" --signal=TERM --kill-after=30s "${TIMEOUT_SEC}" \
   "${PY_BIN}" "${RUNNER_SCRIPT}" "${TASK_NAME}" "$@"
 rc=$?
 

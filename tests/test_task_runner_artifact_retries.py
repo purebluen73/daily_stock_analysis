@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import task_runner
 
@@ -104,6 +105,16 @@ class TaskRunnerArtifactRetryTests(unittest.TestCase):
                 ok, message = task_runner.check_training_report(["--date", "2026-07-01"])
         finally:
             task_runner.BASE_DIR = old_base_dir
+        self.assertTrue(ok, message)
+
+    def test_post_run_date_matches_last_cli_override(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base_dir = Path(directory)
+            reports = base_dir / "reports" / "training_report"
+            reports.mkdir(parents=True)
+            (reports / "training_report_2026-07-02.md").write_text("x" * 60, encoding="utf-8")
+            with mock.patch.object(task_runner, "BASE_DIR", base_dir):
+                ok, message = task_runner.check_training_report(["--date", "2026-07-01", "--date=2026-07-02"])
         self.assertTrue(ok, message)
 
     def test_mq_data_report_post_check_accepts_timestamped_report(self) -> None:

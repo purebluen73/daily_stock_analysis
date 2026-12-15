@@ -6,16 +6,35 @@ from collections.abc import Mapping
 from typing import Any
 
 
+_MAX_COMPLETION_TOKENS = 32_000
+_GLOBAL_EFFORT_KEY = "LLM_REASONING_EFFORT"
+
+
 class LLMResponseError(RuntimeError):
     """Raised when the provider returned no usable final answer text."""
 
 
-def _positive_int(config: Mapping[str, Any] | None, key: str, default: int) -> int:
-    try:
-        value = int(str((config or {}).get(key, default)).strip())
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
+def _routed_text(config: Mapping[str, Any], task_key: str, shared_key: str) -> str:
+    task_value = str(config.get(task_key) or "").strip()
+    return task_value or str(config.get(shared_key) or "").strip()
+
+
+def _completion_budget(value: Any, floor: int) -> int:
+    if type(value) is int:
+        requested = value
+    else:
+        raw = str(value).strip()
+        try:
+            requested = int(raw)
+        except ValueError:
+            # A large decimal string can exceed Python's integer parsing limit.
+            groups = raw.removeprefix("+").split("_")
+            if not all(group.isdecimal() for group in groups):
+                return floor
+            digits = "".join(groups).lstrip("0")
+            limit_digits = len(str(_MAX_COMPLETION_TOKENS)) + 1
+            requested = int(digits[:limit_digits] or "0")
+    return min(_MAX_COMPLETION_TOKENS, max(floor, requested))
 
 
 def llm_completion_options(
@@ -28,18 +47,23 @@ def llm_completion_options(
 ) -> dict[str, Any]:
     """Build the one shared request contract used by all LLM callers.
 
-    `max_completion_tokens` is intentional: reasoning tokens and final answer
-    tokens share the completion budget for reasoning-capable models.
+    Reasoning and final text share the completion budget. The caller's default
+    is the lower bound within the project's calibrated ceiling.
     """
 
-    effort = str(
-        (config or {}).get(effort_key)
-        or (config or {}).get("LLM_REASONING_EFFORT")
-        or "xhigh"
-    ).strip()
+    config = config or {}
+    effort = _routed_text(config, effort_key, _GLOBAL_EFFORT_KEY) or "xhigh"
+    floor = min(_MAX_COMPLETION_TOKENS, max(1, default_budget))
+    # The Luna evening-review route exhausted 16k with xhigh (7a38a8f).
+    if (
+        budget_key == "EVENING_REVIEW_MAX_COMPLETION_TOKENS"
+        and effort == "xhigh"
+        and _routed_text(config, "EVENING_REVIEW_LLM_MODEL", "LLM_MODEL") == "gpt-5.6-luna"
+    ):
+        floor = _MAX_COMPLETION_TOKENS
     options: dict[str, Any] = {
-        "reasoning_effort": effort or "xhigh",
-        "max_completion_tokens": _positive_int(config, budget_key, default_budget),
+        "reasoning_effort": effort,
+        "max_completion_tokens": _completion_budget(config.get(budget_key), floor),
     }
     if timeout is not None:
         options["timeout"] = timeout

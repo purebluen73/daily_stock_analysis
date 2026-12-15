@@ -25,6 +25,19 @@ class TestLlmRuntime(unittest.TestCase):
         )
         self.assertEqual(options["reasoning_effort"], "high")
 
+    def test_luna_evening_floor_follows_effective_model(self):
+        budget_key = "EVENING_REVIEW_MAX_COMPLETION_TOKENS"
+        cfg = {"LLM_MODEL": "gpt-5.6-luna", "EVENING_REVIEW_LLM_MODEL": "  ", budget_key: "25000"}
+        self.assertEqual(llm_completion_options(cfg, budget_key, 16000)["max_completion_tokens"], 32000)
+        cfg["EVENING_REVIEW_LLM_MODEL"] = "other-model"
+        self.assertEqual(llm_completion_options(cfg, budget_key, 16000)["max_completion_tokens"], 25000)
+
+    def test_budget_strings_beyond_python_int_limit_still_cap(self):
+        for value, expected in (("9" * 5000, 32000), ("0" * 5000 + "8000", 8000)):
+            with self.subTest(expected=expected):
+                cfg = {"TEST_BUDGET": value}
+                self.assertEqual(llm_completion_options(cfg, "TEST_BUDGET", 4000)["max_completion_tokens"], expected)
+
     def test_extracts_text_content(self):
         response = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=[{"text": '{"ok":true}'}]), finish_reason="stop")]
