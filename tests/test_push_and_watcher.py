@@ -23,6 +23,7 @@ import emergency_watcher as watcher
 import mq_data_report
 import tg_bot as bot
 from core import http_client
+from core.trading_calendar import MARKET_TZ
 
 RUN_PYTHON = subprocess.run
 ADMIN = -100501
@@ -343,10 +344,12 @@ class TelegramTests(OfflineTestCase):
 
     def test_herd_frozen_loader_rendering_property_and_readonly_access(self):
         rng = random.Random(54)
+        trading_day = MidnightClock.now(MARKET_TZ).date().isoformat()
         path = self.base / "data" / "quant_herd_signal.json"
         path.parent.mkdir()
         with (
             patch.object(bot, "load_herd_signal", wraps=bot.load_herd_signal) as loader,
+            patch("core.herd_signal_loader.dt.datetime", MidnightClock),
             patch("core.herd_signal_loader.log.warning"),
         ):
             bot.handle_message(update("/herd", chat_id=181))
@@ -360,11 +363,14 @@ class TelegramTests(OfflineTestCase):
                 ratio = rng.uniform(0.8, 2.3)
                 code = f"{rng.randrange(600000, 601000):06}"
                 payload = {
-                    "date": datetime.date.today().isoformat(), "generated_at": "fixture",
+                    "date": trading_day, "generated_at": "fixture",
                     "signal": "ENTRY", "_stale": stale, "_source": "fixture",
                     "holding": [code], "uniqueness": {"status": "PASS", "ratio": ratio},
                     "_source_attempts": [{"source": "fixture", "ok": True}],
-                    "layer2_candidates": [{"code": code, "name": "示例", "score": 91, "turnover_amount": 12.5}],
+                    "layer2_candidates": [{
+                        "code": code, "name": "示例", "score": 91, "turnover_amount": 12.5,
+                        "latest_price": 12.0,
+                    }],
                 }
                 before = json.dumps(payload).encode()
                 path.write_bytes(before)
