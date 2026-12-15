@@ -445,7 +445,10 @@ class HerdFileProperties(unittest.TestCase):
             ({"_stale": False, "stale": True}, "source_stale_flag"),
             ({"_stale": True, "stale": False}, "source_stale_flag"),
             ({"data_quality": {"quality_gate_passed": False}}, "quality_gate_failed"),
+            ({"data_quality": {"quality_gate_passed": "false"}}, "quality_gate_failed"),
+            ({"data_quality": "invalid"}, "quality_gate_failed"),
             ({"freshness_status": "STALE"}, "stale_quote_time"),
+            ({"freshness_status": "stale"}, "stale_quote_time"),
             ({"holding": "600001"}, "missing_valid_holding"),
             ({"holding": ["junk", "", "６００００１", "1234567"]}, "missing_valid_holding"),
             ({"layer2_candidates": ""}, "missing_or_invalid_target_candidate"),
@@ -467,7 +470,7 @@ class HerdFileProperties(unittest.TestCase):
                 dump(daily.SIGNAL_PATH, normalized)
                 reread = loader.load_herd_signal(path=daily.SIGNAL_PATH)
                 self.assertEqual((reread["active"], reread["signal"]), (False, "WAIT"))
-        for price in (0, -1, None, math.nan, math.inf, "-inf"):
+        for price in (0, -1, None, True, math.nan, math.inf, "-inf"):
             with self.subTest(price=price):
                 self.write_signal(layer2_candidates=[{"code": "600001", "latest_price": price}])
                 self.assertEqual(loader.load_herd_signal(path=daily.SIGNAL_PATH)["signal"], "WAIT")

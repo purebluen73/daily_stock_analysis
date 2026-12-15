@@ -54,6 +54,8 @@ def _safe_text(value: Any, default: str = "") -> str:
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -72,6 +74,10 @@ def _code_list(value: Any) -> list[str]:
 
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _quality_passed(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("quality_gate_passed", True) is True
 
 
 def _source_attempts(value: Any) -> list[dict[str, Any]]:
@@ -135,7 +141,7 @@ def _normalize_signal(
     signal_raw = str(raw.get("signal", "WAIT")).strip().upper()
     snapshot_type = _safe_text(raw.get("snapshot_type"), "final").lower()
     schema_version = raw.get("schema_version", 1)
-    data_quality = _dict(raw.get("data_quality"))
+    data_quality = raw.get("data_quality", {})
     holding = _code_list(raw.get("holding"))
     raw_candidates = raw.get("layer2_candidates")
     candidates, conflicts, invalid_scores = _layer2(raw_candidates)
@@ -153,9 +159,9 @@ def _normalize_signal(
         reasons.append("unsupported_schema_version")
     if signal_raw not in _SIGNAL_VALUES:
         reasons.append("invalid_signal")
-    if data_quality.get("quality_gate_passed") is False:
+    if not _quality_passed(data_quality):
         reasons.append("quality_gate_failed")
-    if raw.get("freshness_status") == "STALE":
+    if _safe_text(raw.get("freshness_status")).upper() == "STALE":
         reasons.append("stale_quote_time")
     if target in conflicts:
         reasons.append("conflicting_duplicate_candidate")
@@ -208,7 +214,7 @@ def _normalize_signal(
         "prev_holding": _code_list(raw.get("prev_holding")),
         "layer2_candidates": list(candidates.values()),
         "uniqueness": _dict(raw.get("uniqueness")),
-        "data_quality": data_quality,
+        "data_quality": _dict(data_quality),
         "prev_signal": _safe_text(raw.get("prev_signal"), "WAIT"),
         "strategy_version": _safe_text(raw.get("strategy_version"), "V3"),
         "_source": _safe_text(raw.get("_source"), "unknown"),
@@ -292,8 +298,9 @@ def is_herd_active(herd_signal: Any) -> bool:
         signal in _SIGNAL_VALUES
         and signal != "WAIT"
         and not (herd_signal.get("_stale") or herd_signal.get("stale"))
-        and herd_signal.get("active") is not False
+        and herd_signal.get("active", True) is True
         and _safe_text(herd_signal.get("snapshot_type")).lower() != "preview"
         and _supported_schema(herd_signal.get("schema_version", 1))
-        and _dict(herd_signal.get("data_quality")).get("quality_gate_passed") is not False
+        and _quality_passed(herd_signal.get("data_quality", {}))
+        and _safe_text(herd_signal.get("freshness_status")).upper() != "STALE"
     )
