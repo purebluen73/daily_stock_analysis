@@ -118,6 +118,7 @@ class GemAnchorWeightsProviderTest(unittest.TestCase):
                 ttl_days=30,
                 top_n=30,
                 ak_module=FakeAk(),
+                today=TODAY,
             )
             self.assertTrue(res.ok, res.error_message)
             self.assertEqual(res.provider, "cni.index_detail_cni")

@@ -99,6 +99,11 @@ def main() -> None:
         f"stale={HEARTBEAT_STALE_SEC}s interval={CHECK_INTERVAL_SEC}s"
     )
     last_restart_ts = 0.0
+    # Startup grace: the heartbeat file lives in the persistent workspace,
+    # so after a VM replacement its mtime predates the fresh tg_bot start.
+    # Without a grace period the watcher kills the just-started bot and
+    # sends a false alert on every VM replacement (~every 30 min).
+    started_ts = time.time()
 
     while True:
         try:
@@ -109,7 +114,11 @@ def main() -> None:
 
             age = heartbeat_age_sec()
             now = time.time()
-            if age > HEARTBEAT_STALE_SEC and (now - last_restart_ts) > RESTART_COOLDOWN_SEC:
+            if (
+                age > HEARTBEAT_STALE_SEC
+                and (now - started_ts) > HEARTBEAT_STALE_SEC
+                and (now - last_restart_ts) > RESTART_COOLDOWN_SEC
+            ):
                 mark_force_restart("heartbeat_stale")
                 msg = f"🚨 [Watcher] 检测到 tg_bot 心跳超时({int(age)}s)，开始强制重启。"
                 print(msg)

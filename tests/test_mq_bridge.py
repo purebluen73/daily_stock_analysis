@@ -27,6 +27,9 @@ class TestMyQuantCodeConversion(unittest.TestCase):
 class _PollingBridge(MyQuantBridge):
     def __init__(self):
         super().__init__({"MQ_DRY_RUN": "false"})
+        # Startup health check fail-closes to dry_run when the gmtrade
+        # worker is absent (e.g. CI); polling logic is under test here.
+        self.dry_run = False
 
     def connect(self) -> bool:
         self._connected = True

@@ -10,10 +10,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
+      - name: install-deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pandas numpy requests httpx openai akshare pytest fastapi pydantic python-dotenv PyYAML beautifulsoup4 lxml openpyxl tabulate tqdm
       - name: compile
         run: python -m py_compile data_fetcher.py llm_strategy.py main_fusion.py tg_bot.py stock_analyzer.py evolution_daemon.py self_reflection.py emergency_watcher.py core/config_loader.py core/data_provider.py core/memory_guard.py core/metrics.py core/risk_control.py
       - name: unit-tests
         run: python -m unittest discover -s tests -p 'test_*.py' -v
       - name: smoke
-        run: bash scripts/smoke_test.sh
+        run: PYTHON=python bash scripts/smoke_test.sh

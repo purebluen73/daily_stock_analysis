@@ -1142,6 +1142,7 @@ class DataProviderManager:
         top_n: int = 30,
         logger: Optional[logging.Logger] = None,
         ak_module: Any = None,
+        today: Any = None,
     ) -> ProviderResult:
         """Load GEM anchor weights through the shared provider path.
 
@@ -1161,6 +1162,7 @@ class DataProviderManager:
                 top_n=top_n,
                 logger=logger,
                 ak_module=ak_module,
+                today=today,
             )
             elapsed = (time.monotonic() - t0) * 1000
             if result.ok:
