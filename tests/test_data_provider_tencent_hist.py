@@ -1,3 +1,4 @@
+import math
 import signal
 import time
 import unittest
@@ -148,6 +149,29 @@ class DataProviderTencentHistTests(unittest.TestCase):
             self.assertRaisesRegex(TimeoutError, "HQNode snapshot timed out"),
         ):
             manager._fetch_sina_hqnode()
+
+    def test_index_parser_preserves_input_order_duplicates_and_numeric_defaults(self) -> None:
+        manager = DataProviderManager()
+        table = pd.DataFrame({
+            "代码": [" sz399006 ", "sh000688", "sh000001", "sz399006", None],
+            "最新价": ["2.5", 8, "invalid", 3, 1],
+        })
+        self.assertEqual(manager._parse_index_spot(table), [
+            {"name": "创业板指", "close": 2.5, "change_pct": 0.0},
+            {"name": "上证指数", "close": 0.0, "change_pct": 0.0},
+            {"name": "创业板指", "close": 3.0, "change_pct": 0.0},
+        ])
+        self.assertEqual(manager._parse_index_spot(table.drop(columns="代码")), [])
+
+    def test_index_parser_preserves_nullable_string_and_mixed_numeric_rows(self) -> None:
+        table = pd.DataFrame({
+            "代码": ["sh000001", "sz399001"],
+            "最新价": pd.Series([None, None], dtype=object),
+            "涨跌幅": pd.Series(["1.2", 2.5], dtype=object),
+        })
+        string_row, numeric_row = DataProviderManager()._parse_index_spot(table)
+        self.assertTrue(math.isnan(string_row["close"]))
+        self.assertEqual(numeric_row["close"], 0.0)
 
     def test_fetch_hist_prefers_tencent_qfq_daily(self) -> None:
         payload = {

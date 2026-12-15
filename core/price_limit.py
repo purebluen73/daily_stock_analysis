@@ -3,11 +3,14 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime
 from typing import Any
+from unicodedata import normalize
+from zoneinfo import ZoneInfo
 
 DEFAULT_LIMIT_TOLERANCE_PCT = 0.5
 MAIN_BOARD_ST_10_PCT_EFFECTIVE_DATE = date(2026, 7, 6)
 
 _LOG = logging.getLogger(__name__)
+_MARKET_TZ = ZoneInfo("Asia/Shanghai")
 _WARNED_KINDS: set[str] = set()
 
 
@@ -18,19 +21,22 @@ def _warn_once(kind: str, value: Any) -> None:
 
 
 def normalize_stock_code(code: Any = "") -> str:
-    digits = "".join(ch for ch in str(code or "").strip() if ch.isdigit())
+    text = str(code).strip()
+    if text.isdigit():
+        return text[:6].zfill(6)
+    digits = "".join(ch for ch in text if ch.isdigit())
     if digits and len(digits) < 6:
         _warn_once("stock_code", code)
     return digits[:6]
 
 
 def is_st_stock_name(name: Any = "") -> bool:
-    return "ST" in str(name or "").upper().replace(" ", "")
+    return "ST" in normalize("NFKC", str(name or "")).upper().replace(" ", "")
 
 
 def _parse_trade_date(trade_date: Any = None) -> date | None:
     if trade_date is None:
-        return None
+        return datetime.now(_MARKET_TZ).date()
     if isinstance(trade_date, datetime):
         return trade_date.date()
     if isinstance(trade_date, date):
@@ -43,11 +49,11 @@ def _parse_trade_date(trade_date: Any = None) -> date | None:
 
 
 def _is_beijing_board(code_s: str) -> bool:
-    return code_s.startswith(("8", "4", "920"))
+    return code_s.startswith(("8", "4", "92"))
 
 
 def _is_chinext_or_star(code_s: str) -> bool:
-    return code_s.startswith(("300", "301", "302", "688", "689"))
+    return code_s.startswith(("30", "68"))
 
 
 def get_price_limit_pct(code: Any = "", name: Any = "", trade_date: Any = None) -> float:

@@ -1,32 +1,19 @@
-"""Shared technical signal collector for stock-analysis reports.
-
-The signals in this module are evidence, not gates. Missing data must not
-downgrade a stock; only explicit failed structures should be risk evidence.
-"""
+"""Missing 1H evidence is neutral."""
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from core.data_provider import get_provider
+from utils import float_or
 
 MAX_1H_BARS = 900
 RECENT_TRIGGER_BARS = 12
 RECENT_SCAN_BARS = 80
-
-
-def _pick_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
-    if df is None or df.empty:
-        return None
-    lower_map = {str(col).strip().lower(): col for col in df.columns}
-    for candidate in candidates:
-        col = lower_map.get(candidate.lower())
-        if col is not None:
-            return col
-    return None
 
 
 def normalize_1h_bars(df: pd.DataFrame) -> pd.DataFrame:
@@ -34,52 +21,55 @@ def normalize_1h_bars(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
 
-    date_col = _pick_column(df, ["datetime", "date", "day", "日期", "时间"])
-    open_col = _pick_column(df, ["open", "开盘"])
-    high_col = _pick_column(df, ["high", "最高"])
-    low_col = _pick_column(df, ["low", "最低"])
-    close_col = _pick_column(df, ["close", "收盘"])
-    if not all([date_col, open_col, high_col, low_col, close_col]):
+    aliases = {
+        "datetime": ("datetime", "date", "day", "日期", "时间"),
+        "open": ("open", "开盘"),
+        "high": ("high", "最高"),
+        "low": ("low", "最低"),
+        "close": ("close", "收盘"),
+    }
+    lower_map = {str(col).strip().lower(): col for col in df.columns}
+    columns = {
+        field: next((lower_map[name] for name in names if name in lower_map), None)
+        for field, names in aliases.items()
+    }
+    if not all(columns.values()):
         return pd.DataFrame()
 
-    out = pd.DataFrame(
-        {
-            "datetime": pd.to_datetime(df[date_col], errors="coerce"),
-            "open": pd.to_numeric(df[open_col], errors="coerce"),
-            "high": pd.to_numeric(df[high_col], errors="coerce"),
-            "low": pd.to_numeric(df[low_col], errors="coerce"),
-            "close": pd.to_numeric(df[close_col], errors="coerce"),
-        }
-    )
-    out = out.dropna(subset=["datetime", "open", "high", "low", "close"])
-    out = out.sort_values("datetime")
-    out = out[(out["open"] > 0) & (out["high"] > 0) & (out["low"] > 0) & (out["close"] > 0)]
+    out = pd.DataFrame({
+        field: (pd.to_datetime if field == "datetime" else pd.to_numeric)(df[col], errors="coerce")
+        for field, col in columns.items()
+    }).dropna()
+    if not out["datetime"].is_monotonic_increasing or not out["datetime"].is_unique:
+        out = out.sort_values("datetime")
+    valid = np.ones(len(out), dtype=bool)
+    for field in ("open", "high", "low", "close"):
+        valid &= out[field].gt(0).to_numpy(dtype=bool, na_value=False)
+    out = out.loc[valid]
     return out.tail(MAX_1H_BARS).reset_index(drop=True)
 
 
 def _round_float(value: Any, ndigits: int = 3) -> float | None:
-    try:
-        val = float(value)
-        if np.isfinite(val):
-            return round(val, ndigits)
-    except (TypeError, ValueError):
-        pass
-    return None
-
-
-def _is_inside(row: pd.Series, mother: pd.Series) -> bool:
-    return float(row["high"]) <= float(mother["high"]) and float(row["low"]) >= float(mother["low"])
+    val = float_or(value, None)
+    return round(val, ndigits) if val is not None and isfinite(val) else None
 
 
 def _add_ma_fields(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    out["ma30"] = out["close"].rolling(30, min_periods=30).mean()
-    out["ma120"] = out["close"].rolling(120, min_periods=120).mean()
-    out["ema144"] = out["close"].ewm(span=144, adjust=False, min_periods=144).mean()
-    out["ema169"] = out["close"].ewm(span=169, adjust=False, min_periods=169).mean()
-    for col in ["ma30", "ma120", "ema144", "ema169"]:
-        out[f"{col}_slope5_pct"] = (out[col] - out[col].shift(5)) / out[col].shift(5) * 100
-    return out
+    close = df["close"]
+    # Preserve the rolling and EMA kernels at exact comparison boundaries.
+    values = {
+        "ma30": close.rolling(30).mean().to_numpy(),
+        "ma120": close.rolling(120).mean().to_numpy(),
+        "ema144": close.ewm(span=144, adjust=False, min_periods=144).mean().to_numpy(),
+        "ema169": close.ewm(span=169, adjust=False, min_periods=169).mean().to_numpy(),
+    }
+    slopes = {}
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for name, series in values.items():
+            slope = np.full(len(series), np.nan)
+            slope[5:] = (series[5:] - series[:-5]) / series[:-5] * 100
+            slopes[f"{name}_slope5_pct"] = slope
+    return df.assign(**values, **slopes)
 
 
 def _detect_double_inside(df: pd.DataFrame) -> dict[str, Any]:
@@ -88,85 +78,50 @@ def _detect_double_inside(df: pd.DataFrame) -> dict[str, Any]:
 
     last_index = len(df) - 1
     start = max(2, last_index - RECENT_SCAN_BARS)
-    latest_candidate: dict[str, Any] | None = None
-    latest_triggered: dict[str, Any] | None = None
-    latest_failed: dict[str, Any] | None = None
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    times = df["datetime"]
+    mother_highs = highs[start - 2:-2]
+    mother_lows = lows[start - 2:-2]
+    setups = np.flatnonzero(
+        (highs[start - 1:-1] <= mother_highs) & (highs[start:] <= mother_highs)
+        & (lows[start - 1:-1] >= mother_lows) & (lows[start:] >= mother_lows)
+    )
 
-    for i in range(start, last_index + 1):
-        mother = df.iloc[i - 2]
-        first = df.iloc[i - 1]
-        second = df.iloc[i]
-        if not (_is_inside(first, mother) and _is_inside(second, mother)):
-            continue
-
-        mother_high = float(mother["high"])
-        mother_low = float(mother["low"])
-        end = min(last_index, i + 3)
-        trigger_index = None
-        fail_index = None
-        for j in range(i + 1, end + 1):
-            row = df.iloc[j]
-            if trigger_index is None and float(row["high"]) > mother_high:
-                trigger_index = j
-            if fail_index is None and float(row["low"]) < mother_low:
-                fail_index = j
-
-        if trigger_index is not None and (fail_index is None or trigger_index <= fail_index):
-            bars_since = last_index - trigger_index
-            state = "triggered" if bars_since <= RECENT_TRIGGER_BARS else "expired"
-            latest_candidate = {
-                "state": state,
-                "mother_high": _round_float(mother_high),
-                "mother_low": _round_float(mother_low),
-                "inside_end_time": str(second["datetime"]),
-                "trigger_time": str(df.iloc[trigger_index]["datetime"]),
-                "bars_since_trigger": int(bars_since),
-                "_event_index": int(trigger_index),
-            }
-            if state == "triggered":
-                latest_triggered = latest_candidate
-        elif fail_index is not None:
-            bars_since = last_index - fail_index
-            state = "failed" if bars_since <= RECENT_TRIGGER_BARS else "expired"
-            latest_candidate = {
-                "state": state,
-                "mother_high": _round_float(mother_high),
-                "mother_low": _round_float(mother_low),
-                "inside_end_time": str(second["datetime"]),
-                "failed_time": str(df.iloc[fail_index]["datetime"]),
-                "bars_since_failure": int(bars_since),
-                "_event_index": int(fail_index),
-            }
-            if state == "failed":
-                latest_failed = latest_candidate
-        elif last_index - i <= 3:
-            latest_candidate = {
-                "state": "active_setup",
-                "mother_high": _round_float(mother_high),
-                "mother_low": _round_float(mother_low),
-                "inside_end_time": str(second["datetime"]),
-                "bars_since_setup": int(last_index - i),
-                "_event_index": int(i),
-            }
+    latest_candidate = {"state": "none"}
+    latest_triggered = None
+    trigger_index = failure_index = -1
+    for i in setups.tolist():
+        i += start
+        mother_high, mother_low = highs[i - 2], lows[i - 2]
+        latest_candidate = {
+            "state": "expired",
+            "mother_high": _round_float(mother_high),
+            "mother_low": _round_float(mother_low),
+            "inside_end_time": str(times.iat[i]),
+        }
+        for j in range(i + 1, min(last_index, i + 3) + 1):
+            bars_since = last_index - j
+            recent = bars_since <= RECENT_TRIGGER_BARS
+            # The first break wins. A bar breaking both levels counts as an up break.
+            if highs[j] > mother_high:
+                latest_candidate.update(trigger_time=str(times.iat[j]), bars_since_trigger=bars_since)
+                if recent:
+                    latest_candidate["state"] = "triggered"
+                    latest_triggered, trigger_index = latest_candidate, j
+                break
+            if lows[j] < mother_low:
+                latest_candidate.update(failed_time=str(times.iat[j]), bars_since_failure=bars_since)
+                if recent:
+                    latest_candidate["state"] = "failed"
+                    failure_index = j
+                break
         else:
-            latest_candidate = {
-                "state": "expired",
-                "mother_high": _round_float(mother_high),
-                "mother_low": _round_float(mother_low),
-                "inside_end_time": str(second["datetime"]),
-                "_event_index": int(i),
-            }
+            if last_index - i <= 3:
+                latest_candidate.update(state="active_setup", bars_since_setup=last_index - i)
 
-    if latest_triggered and (
-        not latest_failed
-        or int(latest_triggered.get("_event_index", -1)) >= int(latest_failed.get("_event_index", -1))
-    ):
-        latest_triggered.pop("_event_index", None)
+    if latest_triggered is not None and trigger_index >= failure_index:
         return latest_triggered
-
-    if latest_candidate is None:
-        return {"state": "none"}
-    latest_candidate.pop("_event_index", None)
     return latest_candidate
 
 
@@ -189,25 +144,12 @@ def build_technical_signals_from_1h_df(code: str, df: pd.DataFrame) -> dict[str,
 
     bars = _add_ma_fields(bars)
     latest = bars.iloc[-1]
-    ma = {
-        "close": _round_float(latest["close"]),
-        "ma30": _round_float(latest["ma30"]),
-        "ma120": _round_float(latest["ma120"]),
-        "ema144": _round_float(latest["ema144"]),
-        "ema169": _round_float(latest["ema169"]),
-        "close_above_ma30": bool(latest["close"] > latest["ma30"]) if pd.notna(latest["ma30"]) else False,
-        "close_above_ma120": bool(latest["close"] > latest["ma120"]) if pd.notna(latest["ma120"]) else False,
-        "close_above_ema144": bool(latest["close"] > latest["ema144"]) if pd.notna(latest["ema144"]) else False,
-        "close_above_ema169": bool(latest["close"] > latest["ema169"]) if pd.notna(latest["ema169"]) else False,
-        "ma30_slope5_pct": _round_float(latest["ma30_slope5_pct"]),
-        "ema144_slope5_pct": _round_float(latest["ema144_slope5_pct"]),
-        "ema169_slope5_pct": _round_float(latest["ema169_slope5_pct"]),
-    }
-    ma["ma30_slope"] = (
-        "up"
-        if (ma["ma30_slope5_pct"] is not None and ma["ma30_slope5_pct"] > 0)
-        else ("down" if ma["ma30_slope5_pct"] is not None and ma["ma30_slope5_pct"] < 0 else "flat")
-    )
+    fields = ("ma30", "ma120", "ema144", "ema169")
+    ma = {field: _round_float(latest[field]) for field in ("close", *fields)}
+    ma.update({f"close_above_{field}": bool(latest["close"] > latest[field]) for field in fields})
+    ma.update({field: _round_float(latest[field]) for field in ("ma30_slope5_pct", "ema144_slope5_pct", "ema169_slope5_pct")})
+    slope = ma["ma30_slope5_pct"] or 0.0
+    ma["ma30_slope"] = "up" if slope > 0 else "down" if slope < 0 else "flat"
 
     double_inside = _detect_double_inside(bars)
     attack: list[str] = []

@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -123,6 +124,17 @@ class GemAnchorWeightsProviderTest(unittest.TestCase):
             self.assertTrue(res.ok, res.error_message)
             self.assertEqual(res.provider, "cni.index_detail_cni")
             self.assertEqual(len(res.data["weights"]), 30)
+
+    def test_default_provider_path_reads_the_checkout_cache(self):
+        repo = Path(__file__).resolve().parents[1]
+        path = repo / "data" / "gem_anchor_weights.json"
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        today = dt.date.fromisoformat(cached["updated_date"])
+        with patch.dict("os.environ", {"STOCK_BASE_DIR": str(repo)}):
+            with patch("core.gem_anchor_weights._refresh_live", side_effect=AssertionError("expected local cache")):
+                result = DataProviderManager().get_gem_anchor_weights(today=today)
+        self.assertTrue(result.ok, result.error_message)
+        self.assertEqual(result.as_of, cached["source_proof"]["sample_date"])
 
     def test_csindex_failure_does_not_block_cni_success(self):
         with tempfile.TemporaryDirectory() as tmp:

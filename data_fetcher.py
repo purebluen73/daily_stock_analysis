@@ -1,18 +1,20 @@
-import datetime
-import logging
 import random
 import time
+from datetime import datetime, timedelta
 from functools import lru_cache
+from itertools import repeat
 
 import akshare as ak
 import pandas as pd
 import requests
 
 from core.config_loader import load_runtime_config
-from core.data_provider import DataProviderManager, get_provider
+from core.data_provider import DataProviderManager, _exchange_prefixed_symbol, get_provider
 from core.metrics import inc, observe_ms
+from core.trading_calendar import MARKET_TZ
+from utils import float_or
+from utils.anti_spider import quote_user_agent as get_random_ua
 
-logging.getLogger().setLevel(logging.ERROR)
 CFG = load_runtime_config()
 _PROVIDER = DataProviderManager(
     primary=CFG.get("DATA_PRIMARY_PROVIDER", "eastmoney"),
@@ -20,19 +22,6 @@ _PROVIDER = DataProviderManager(
     failure_threshold=int(CFG.get("DATA_FAILURE_THRESHOLD", "3")),
     recovery_seconds=int(CFG.get("DATA_RECOVERY_SECONDS", "60")),
 )
-
-
-def get_random_ua():
-    # 50+ UA pool placeholder kept compact for maintainability
-    user_agents = [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0 Safari/537.36",
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile Safari/604.1",
-    ]
-    return random.choice(user_agents)
 
 
 _original_request = requests.Session.request
@@ -64,12 +53,10 @@ def with_retry(func, max_retries=5, base_delay=1):
     for i in range(max_retries):
         try:
             return func()
-        except Exception as e:
-            delay = base_delay * (2 ** i) + random.uniform(0, 1)
-            if i < max_retries - 1:
-                time.sleep(delay)
-            else:
-                raise e
+        except Exception:
+            if i == max_retries - 1:
+                raise
+            time.sleep(base_delay * (2 ** i) + random.uniform(0, 1))
 
 
 def _is_missing_stock_name(symbol, name):
@@ -84,10 +71,9 @@ def _is_missing_stock_name(symbol, name):
 
 
 def _get_stock_name_from_sina(symbol):
-    code = str(symbol).strip()
-    prefix = "sh" if code.startswith("6") else ("bj" if code.startswith(("4", "8", "9")) else "sz")
+    quote_symbol = _exchange_prefixed_symbol(str(symbol).strip())
     resp = requests.get(
-        f"https://hq.sinajs.cn/list={prefix}{code}",
+        f"https://hq.sinajs.cn/list={quote_symbol}",
         headers={
             "User-Agent": get_random_ua(),
             "Referer": "https://finance.sina.com.cn/",
@@ -136,10 +122,8 @@ def get_stock_news(symbol):
         if df.empty:
             inc("news.empty")
             return "无实时新闻"
-        news = []
-        for _, row in df.head(3).iterrows():
-            date = str(row["发布时间"])[5:16]
-            news.append(f"- [{date}] {row["新闻标题"]}")
+        top = df.head(3)
+        news = [f"- [{str(date)[5:16]}] {title}" for date, title in zip(top["发布时间"], top["新闻标题"])]
         inc("news.ok")
         return "\n".join(news)
     except Exception:
@@ -151,8 +135,9 @@ def get_stock_news(symbol):
 
 @lru_cache(maxsize=32)
 def _get_csv_cache(symbol, time_bucket):
-    end = datetime.datetime.now().strftime("%Y%m%d")
-    start = (datetime.datetime.now() - datetime.timedelta(days=800)).strftime("%Y%m%d")
+    now = datetime.now(MARKET_TZ)
+    end = now.strftime("%Y%m%d")
+    start = (now - timedelta(days=800)).strftime("%Y%m%d")
 
     t0 = time.time()
     provider_res = _PROVIDER.fetch_hist(symbol=symbol, start=start, end=end)
@@ -166,7 +151,6 @@ def _get_csv_cache(symbol, time_bucket):
     inc(f"data.fetch_hist.ok.{provider_res.provider}")
     df = provider_res.data
 
-    # column normalize (eastmoney/sina)
     if "日期" in df.columns:
         df = df.rename(
             columns={
@@ -181,19 +165,18 @@ def _get_csv_cache(symbol, time_bucket):
         )
 
     if "pct_chg" not in df.columns and "close" in df.columns:
-        df["pct_chg"] = df["close"].pct_change() * 100
+        df = df.assign(pct_chg=df["close"].pct_change() * 100)
 
-    df = df.sort_values("date")
-    df_500 = df.tail(600).copy()
+    df_500 = df.sort_values("date").tail(500).copy()
 
     required_cols = ["date", "open", "high", "low", "close", "volume"]
     if not all(col in df_500.columns for col in required_cols):
         inc("data.fetch_hist.fail.DATA_DECODE_ERROR")
         return None, None, None
 
-    csv_str = df_500.tail(500)[required_cols].to_csv(index=False)
+    csv_str = df_500[required_cols].to_csv(index=False)
     name = get_stock_name(symbol)
-    return df_500.tail(500), csv_str, name
+    return df_500, csv_str, name
 
 
 def get_500day_csv(symbol):
@@ -208,11 +191,12 @@ def get_hot_concepts_analysis(total_market_amount, fallback_concepts=None):
         observe_ms("data.hot_concepts.ms", (time.time() - t0) * 1000)
         top = df.sort_values(by="涨跌幅", ascending=False).head(4)
         lines = ["\n**🔥 今日四大风口 (API实时)**", "| 概念 | 涨幅 | 热度 | 资金 | 占比 |", "|---|---|---|---|---|"]
-        for _, row in top.iterrows():
-            name = row["板块名称"]
-            chg = row["涨跌幅"]
-            turnover = row["成交额"] if "成交额" in row else 0
-            net = row["主力净流入"] if "主力净流入" in row else 0
+        for name, chg, turnover, net in zip(
+            () if top.empty else top["板块名称"],
+            top["涨跌幅"],
+            top.get("成交额", repeat(0)),
+            top.get("主力净流入", repeat(0)),
+        ):
             score = min(100, int(60 + chg * 10))
             share = (turnover / total_market_amount * 100) if total_market_amount > 0 else 0
             flow = f"{net/1e8:.1f}亿"
@@ -222,7 +206,7 @@ def get_hot_concepts_analysis(total_market_amount, fallback_concepts=None):
         return "\n".join(lines)
     except Exception:
         inc("data.hot_concepts.fail")
-        if fallback_concepts and len(fallback_concepts) > 0:
+        if fallback_concepts:
             lines = ["\n**🌙 今日四大风口 (晚间解盘源)**", "| 概念 | 来源 | 说明 |", "|---|---|---|"]
             for concept in fallback_concepts[:4]:
                 lines.append(f"| **{concept}** | 晚间解盘 | 重点关注 |")
@@ -250,8 +234,6 @@ def _market_float(value):
         return None if number != number else number
 
     text = str(value).strip()
-    if not text:
-        return None
     text = (
         text.replace(",", "")
         .replace("%", "")
@@ -265,15 +247,10 @@ def _market_float(value):
 
     for unit, multiplier in (("万亿", 1e12), ("亿", 1e8), ("万", 1e4)):
         if text.endswith(unit):
-            try:
-                return float(text[: -len(unit)].strip()) * multiplier
-            except ValueError:
-                return None
+            number = float_or(text[: -len(unit)], None)
+            return number * multiplier if number is not None else None
 
-    try:
-        return float(text)
-    except ValueError:
-        return None
+    return float_or(text, None)
 
 
 def _get_spot_market_summary():
@@ -285,27 +262,20 @@ def _get_spot_market_summary():
     amount_col = _pick_column(df, ["成交额", "成交金额", "amount"])
 
     turnover_total = 0.0
-    turnover_count = 0
-
-    for row in df.to_dict("records"):
-        if amount_col:
-            amount = _market_float(row.get(amount_col))
+    if amount_col is not None:
+        for amount in map(_market_float, df[amount_col].tolist()):
             if amount is not None and amount > 0:
                 turnover_total += amount
-                turnover_count += 1
 
-    # Provider unit mismatch - the eastmoney spot path
-    # returns amounts in yuan (market total ~1e12), while the sina fallback
-    # returns them already aggregated in 1e8-yuan units (~2e4), which made
-    # get_market_summary print "0亿". Normalize to yuan by magnitude.
-    if turnover_count and turnover_total:
+    # Spot sources have supplied yuan, ten-thousand yuan and hundred-million yuan.
+    if turnover_total:
         if turnover_total < 1e6:
             turnover_total *= 1e8
         elif turnover_total < 1e10:
             turnover_total *= 1e4
 
     return {
-        "turnover_total": turnover_total if turnover_count else None,
+        "turnover_total": turnover_total or None,
         "source": result.provider,
     }
 
@@ -315,18 +285,10 @@ def get_market_summary(fallback_concepts=None):
     total_vol = 0
     try:
         t0 = time.time()
-        _dp = _PROVIDER
-        _idx_r = _dp.get_index_data()
-        if not _idx_r.ok:
-            raise RuntimeError("data_provider index failed: %s" % _idx_r.error_message)
-        # Rebuild DataFrame-like access for compatibility
-        import pandas as _pd
-        df = _pd.DataFrame(_idx_r.data)
-        # Map column names to match ak.stock_zh_index_spot_sina format
-        _code_map = {"上证指数": "sh000001", "深证成指": "sz399001", "创业板指": "sz399006"}
-        df["代码"] = df["name"].map(_code_map)
-        df["最新价"] = df["close"]
-        df["涨跌幅"] = df["change_pct"]
+        index_result = _PROVIDER.get_index_data()
+        if not index_result.ok:
+            raise RuntimeError(f"data_provider index failed: {index_result.error_message}")
+        df = pd.DataFrame(index_result.data)
         spot_summary = {}
         try:
             spot_summary = _get_spot_market_summary()
@@ -335,13 +297,13 @@ def get_market_summary(fallback_concepts=None):
             inc("data.market_summary.spot.fail")
 
         observe_ms("data.market_summary.ms", (time.time() - t0) * 1000)
-        sh = df[df["代码"] == "sh000001"].iloc[0]
-        sz = df[df["代码"] == "sz399001"].iloc[0]
+        sh = df[df["name"] == "上证指数"].iloc[0]
+        sz = df[df["name"] == "深证成指"].iloc[0]
         turnover_total = spot_summary.get("turnover_total")
         total_vol = turnover_total if isinstance(turnover_total, (int, float)) and turnover_total > 0 else 0
         turnover_text = f"{total_vol/1e8:.0f}亿" if total_vol > 0 else "成交额暂缺"
         summary.append("### 📊 市场复盘")
-        summary.append(f"**上证**: {sh['最新价']} ({sh['涨跌幅']}%) | **深证**: {sz['最新价']} ({sz['涨跌幅']}%)")
+        summary.append(f"**上证**: {sh['close']} ({sh['change_pct']}%) | **深证**: {sz['close']} ({sz['change_pct']}%)")
         summary.append(f"**两市成交**: {turnover_text}")
         inc("data.market_summary.ok")
     except Exception as e:

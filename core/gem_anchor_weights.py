@@ -1,8 +1,4 @@
-"""GEM anchor weight source chain and schema-2 cache handling.
-
-This module keeps authoritative GEM constituent weight access out of business
-modules. Call through DataProviderManager.get_gem_anchor_weights().
-"""
+"""GEM constituent validation and schema-2 cache."""
 from __future__ import annotations
 
 import contextlib
@@ -11,7 +7,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 import signal
 import threading
@@ -22,6 +17,8 @@ from typing import Any, Callable
 
 import akshare as ak
 import pandas as pd
+
+from utils import write_json_atomic
 
 GEM_ANCHOR_CACHE_SCHEMA_VERSION = 2
 GEM_ANCHOR_MIN_ROWS = 90
@@ -77,10 +74,6 @@ class GemAnchorSourceError(GemAnchorValidationError):
     def __init__(self, message: str, attempt: dict[str, Any]):
         super().__init__(message)
         self.attempt = attempt
-
-
-def _today(value: dt.date | None = None) -> dt.date:
-    return value or dt.date.today()
 
 
 def _sanitize_error(exc: BaseException) -> str:
@@ -187,6 +180,13 @@ def _call_source(source: str, provider: str, fn: Callable[[], Any]) -> tuple[Any
         raise GemAnchorSourceError(attempt["error_message"], attempt) from exc
 
 
+def _record_source_error(attempts: list[dict], attempt: dict | None, exc: Exception) -> None:
+    if isinstance(exc, GemAnchorSourceError):
+        attempts.append(exc.attempt)
+    elif attempt is not None:
+        attempt.update(ok=False, error_code=_error_code(exc), error_message=_sanitize_error(exc))
+
+
 def _column_by_candidates(df: pd.DataFrame, candidates: list[str], contains: list[str]) -> str | None:
     columns = list(df.columns)
     for cand in candidates:
@@ -228,14 +228,15 @@ def _extract_weight_rows(
         raise GemAnchorValidationError(f"{source} missing required columns: {','.join(missing)}")
 
     rows: list[dict[str, Any]] = []
-    sample_dates: set[str] = set()
+    sample_dates: set[dt.date] = set()
     seen: set[str] = set()
-    for idx, row in df.iterrows():
-        code = _normalize_code(row.get(code_col))
-        name = str(row.get(name_col) or "").strip()
+    columns = (df[col].to_numpy() for col in (code_col, name_col, weight_col, date_col))
+    for idx, raw_code, raw_name, raw_weight, raw_date in zip(df.index, *columns):
+        code = _normalize_code(raw_code)
+        name = str(raw_name or "").strip()
         try:
-            weight = _parse_float(row.get(weight_col))
-            row_date = _parse_date_value(row.get(date_col))
+            weight = _parse_float(raw_weight)
+            row_date = _parse_date_value(raw_date)
         except Exception as exc:
             raise GemAnchorValidationError(f"{source} invalid row {idx}: {_sanitize_error(exc)}") from exc
         if not code:
@@ -246,20 +247,20 @@ def _extract_weight_rows(
             raise GemAnchorValidationError(f"{source} duplicate code: {code}")
         if weight <= 0 or weight > 100:
             raise GemAnchorValidationError(f"{source} invalid row {idx}: invalid weight")
-        sample_dates.add(row_date.isoformat())
+        sample_dates.add(row_date)
         seen.add(code)
-        rows.append({"code": code, "name": name, "weight": float(weight)})
+        rows.append({"code": code, "name": name, "weight": weight})
 
     if len(sample_dates) != 1:
         raise GemAnchorValidationError(f"{source} mixed or missing sample dates")
     sample_date = next(iter(sample_dates))
-    sample_age = (today - dt.date.fromisoformat(sample_date)).days
+    sample_age = (today - sample_date).days
     if sample_age < 0:
         raise GemAnchorValidationError(f"{source} sample date is in the future: {sample_date}")
     if sample_age > GEM_ANCHOR_SAMPLE_MAX_AGE_DAYS:
         raise GemAnchorValidationError(f"{source} sample date too old: {sample_date}")
 
-    return _sort_constituents(rows), sample_date
+    return _sort_constituents(rows), sample_date.isoformat()
 
 
 def _sort_constituents(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -318,24 +319,7 @@ def _crosscheck_constituents(
                     f"{source} overlap too low: {ratio:.3f}"
                 )
         except Exception as exc:
-            if isinstance(exc, GemAnchorSourceError):
-                attempt = exc.attempt
-                attempts.append(attempt)
-            elif attempt is None:
-                attempt = {
-                    "source": source,
-                    "provider": provider,
-                    "ok": False,
-                    "elapsed_ms": 0,
-                    "timeout": isinstance(exc, GemAnchorSourceTimeout),
-                    "error_code": _error_code(exc),
-                    "error_message": _sanitize_error(exc),
-                }
-                attempts.append(attempt)
-            else:
-                attempt["ok"] = False
-                attempt["error_code"] = _error_code(exc)
-                attempt["error_message"] = _sanitize_error(exc)
+            _record_source_error(attempts, attempt, exc)
             if "overlap too low" in str(exc):
                 raise
     if ratios:
@@ -350,6 +334,7 @@ def _validate_universe(
     sample_date: str,
     top_n: int,
     index_code: str,
+    today: dt.date,
     ak_module: Any,
     attempts: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -362,9 +347,7 @@ def _validate_universe(
         raise GemAnchorValidationError(f"{source} weight_sum out of range: {full_weight_sum:.4f}")
 
     cross_ok, overlap = _crosscheck_constituents(index_code, set(codes), ak_module, attempts)
-    top_rows = constituents[:top_n]
-    weights = {item["code"]: float(item["weight"]) for item in top_rows}
-    names = {item["code"]: str(item["name"]) for item in top_rows}
+    weights, names = _weight_maps(constituents, top_n)
     top_weight_sum = sum(weights.values())
     validation = {
         "required_columns": True,
@@ -376,7 +359,7 @@ def _validate_universe(
     }
     return {
         "schema_version": GEM_ANCHOR_CACHE_SCHEMA_VERSION,
-        "updated_date": dt.date.today().isoformat(),
+        "updated_date": today.isoformat(),
         "index_code": index_code,
         "index_name": INDEX_NAME,
         "constituents": constituents,
@@ -400,15 +383,9 @@ def _validate_universe(
     }
 
 
-def _set_payload_update_date(payload: dict[str, Any], today: dt.date) -> None:
-    payload["updated_date"] = today.isoformat()
-    proof = payload.get("source_proof") or {}
-    proof["fetched_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-    payload["source_proof"] = proof
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _weight_maps(rows: list[dict[str, Any]], top_n: int) -> tuple[dict[str, float], dict[str, str]]:
+    selected = rows[:top_n]
+    return {item["code"]: item["weight"] for item in selected}, {item["code"]: item["name"] for item in selected}
 
 
 def _derive_payload_from_constituents(
@@ -433,8 +410,8 @@ def _derive_payload_from_constituents(
         selected_source = str(proof.get("selected_source") or "")
         if selected_source not in {SELECTED_CNI_SOURCE, SELECTED_CSINDEX_SOURCE}:
             raise GemAnchorValidationError("cache selected_source invalid")
-        sample_date = _parse_date_value(proof.get("sample_date")).isoformat()
-        sample_age = (today - dt.date.fromisoformat(sample_date)).days
+        sample_date = _parse_date_value(proof.get("sample_date"))
+        sample_age = (today - sample_date).days
         if sample_age < 0:
             raise GemAnchorValidationError("cache sample_date is in the future")
         if sample_age > GEM_ANCHOR_SAMPLE_MAX_AGE_DAYS:
@@ -467,9 +444,7 @@ def _derive_payload_from_constituents(
         if full_weight_sum < GEM_ANCHOR_WEIGHT_SUM_MIN or full_weight_sum > GEM_ANCHOR_WEIGHT_SUM_MAX:
             raise GemAnchorValidationError("cache weight_sum out of range")
         selected_top_n = int(proof.get("selected_top_n") or top_n)
-        top_rows = constituents[:selected_top_n]
-        weights = {item["code"]: float(item["weight"]) for item in top_rows}
-        names = {item["code"]: str(item["name"]) for item in top_rows}
+        weights, names = _weight_maps(constituents, selected_top_n)
         top_weight_sum = sum(weights.values())
         codes = [item["code"] for item in constituents]
         expected_hash = _sha256_codes(codes)
@@ -498,7 +473,7 @@ def _derive_payload_from_constituents(
             ok=True,
             payload=normalized,
             updated_age_days=updated_age_days,
-            sample_date=sample_date,
+            sample_date=sample_date.isoformat(),
             selected_source=selected_source,
         )
     except Exception as exc:
@@ -515,17 +490,10 @@ def _validate_cache_payload(
     if not cache_path.exists():
         return _CacheState(ok=False, error="cache missing")
     try:
-        payload = _read_json(cache_path)
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return _CacheState(ok=False, error=f"cache read failed: {_sanitize_error(exc)}")
     return _derive_payload_from_constituents(payload, index_code=index_code, top_n=top_n, today=today)
-
-
-def _write_cache_atomic(cache_path: Path, payload: dict[str, Any]) -> None:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, cache_path)
 
 
 def _refresh_live(
@@ -566,11 +534,11 @@ def _refresh_live(
                 sample_date=sample_date,
                 top_n=top_n,
                 index_code=index_code,
+                today=today,
                 ak_module=ak_module,
                 attempts=attempts,
             )
-            _set_payload_update_date(payload, today)
-            _write_cache_atomic(cache_path, payload)
+            write_json_atomic(cache_path, payload, sort_keys=True)
             if logger:
                 logger.info(
                     "gem_anchor_weights refreshed source=%s rows=%d top_n=%d full_weight_sum=%.4f",
@@ -587,24 +555,7 @@ def _refresh_live(
                 stale=False,
             )
         except Exception as exc:
-            if isinstance(exc, GemAnchorSourceError):
-                source_attempt = exc.attempt
-                attempts.append(source_attempt)
-            elif source_attempt is None:
-                source_attempt = {
-                    "source": source,
-                    "provider": provider,
-                    "ok": False,
-                    "elapsed_ms": 0,
-                    "timeout": isinstance(exc, GemAnchorSourceTimeout),
-                    "error_code": _error_code(exc),
-                    "error_message": _sanitize_error(exc),
-                }
-                attempts.append(source_attempt)
-            else:
-                source_attempt["ok"] = False
-                source_attempt["error_code"] = _error_code(exc)
-                source_attempt["error_message"] = _sanitize_error(exc)
+            _record_source_error(attempts, source_attempt, exc)
             all_attempts = attempts
             last_error = _sanitize_error(exc)
             last_code = _error_code(exc)
@@ -637,7 +588,7 @@ def load_gem_anchor_weights(
 ) -> GemAnchorLoadResult:
     """Load validated GEM anchor weights with source-chain refresh and cache fallback."""
     ak_mod = ak_module or ak
-    now = _today(today)
+    now = today or dt.date.today()
     path = Path(cache_path)
 
     cache_state = _validate_cache_payload(path, index_code=index_code, top_n=top_n, today=now)

@@ -3,25 +3,30 @@ from __future__ import annotations
 
 import json
 import logging
+import pickle
 import re
 import shutil
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-REGISTRY_PATH = Path("/opt/daily_stock_analysis/data/theme_registry.json")
+from utils import float_or as _to_float
+from utils import local_data_path, write_json_atomic
 
-# ── 状态机阈值 ────────────────────────────────────────────
-THEME_TOP_RANK = 15              # 只跟踪概念日排名 ≤ 15 的板块
-THEME_GROWING_MIN_DAYS = 3       # emerging → growing 所需连续天数  # UNCALIBRATED
-THEME_GROWING_MIN_PCT = 2.0      # growing 要求日均涨幅 > 2%  # UNCALIBRATED
-THEME_PEAK_GROWING_MIN_DAYS = 5  # growing → peak 所需连续 growing 天数  # UNCALIBRATED
-THEME_PEAK_TOP_N = 3             # peak 要求当日位列概念前 N  # UNCALIBRATED
-THEME_DECLINING_ABSENT = 2       # absent_days ≥ 2 → declining  # user-confirmed
-THEME_DORMANT_ABSENT = 4         # absent_days ≥ 4 → dormant  # user-confirmed
-THEME_MIN_CHANGE_PCT = 0.5       # 涨幅 < 0.5% 视为"未出现"
-THEME_INJECT_MAX = 10            # prompt 注入最多 N 条（非 dormant）
-THEME_CANDIDATE_POOL_SIZE = THEME_TOP_RANK  # 不扩池，只在原始 Top15 内做持续热度加权
-THEME_HISTORY_MAX_DAYS = 120     # Top15 出现/缺席历史上限
+REGISTRY_PATH = local_data_path("theme_registry.json")
+
+THEME_TOP_RANK = 15
+# Growth and peak thresholds are uncalibrated. Absence thresholds are user-confirmed.
+THEME_GROWING_MIN_DAYS = 3
+THEME_GROWING_MIN_PCT = 2.0
+THEME_PEAK_GROWING_MIN_DAYS = 5
+THEME_PEAK_TOP_N = 3
+THEME_DECLINING_ABSENT = 2
+THEME_DORMANT_ABSENT = 4
+THEME_MIN_CHANGE_PCT = 0.5
+THEME_INJECT_MAX = 10
+THEME_CANDIDATE_POOL_SIZE = THEME_TOP_RANK
+THEME_HISTORY_MAX_DAYS = 120
 THEME_CONTINUITY_MAX_BONUS = 0.35
 THEME_CONTINUITY_WINDOWS = (
     (5, 0.35),
@@ -42,13 +47,10 @@ _SAFE_TEXT_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9\-_/（）\(\)]")
 
 
 def _sanitize(s: str, maxlen: int = 60) -> str:
-    """Remove non-safe chars, collapse spaces, truncate to prevent prompt injection."""
-    cleaned = _SAFE_TEXT_RE.sub(" ", str(s))
-    collapsed = " ".join(cleaned.split())
-    return collapsed[:maxlen].strip()
+    return " ".join(_SAFE_TEXT_RE.sub(" ", str(s)).split())[:maxlen].strip()
 
 
-def _empty_theme(name: str, today: str) -> dict[str, Any]:
+def _empty_theme(today: str) -> dict[str, Any]:
     return {
         "state": "emerging",
         "day_count": 0,
@@ -65,23 +67,30 @@ def _empty_theme(name: str, today: str) -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=4)
+def _registry_snapshot(resolved_path: Path, mtime_ns: int, size: int) -> bytes:
+    # Only JSON read here is serialized in memory for independent, fast copies.
+    return pickle.dumps(json.loads(resolved_path.read_text(encoding="utf-8")), protocol=pickle.HIGHEST_PROTOCOL)
+
+
 def load(path: Path = REGISTRY_PATH, logger: logging.Logger | None = None) -> dict[str, Any]:
-    if path.exists():
+    try:
+        resolved = path.resolve()
+        info = resolved.stat()
+        return pickle.loads(_registry_snapshot(resolved, info.st_mtime_ns, info.st_size))
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        if logger:
+            logger.warning("theme_registry corrupt, resetting: %s", exc)
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            if logger:
-                logger.warning("theme_registry corrupt, resetting: %s", exc)
-            backup = path.with_suffix(".corrupt.json")
-            try:
-                shutil.copy2(path, backup)
-            except Exception:
-                pass
+            shutil.copy2(path, path.with_suffix(".corrupt.json"))
+        except OSError:
+            pass
     return {"updated_date": "", "themes": {}}
 
 
-def _transition(theme: dict, rank: int, change_pct: float) -> dict:
-    """单条主线状态跃迁（确定性规则）。"""
+def _transition(theme: dict, rank: int, change_pct: float) -> None:
     state = theme["state"]
     dc = theme["day_count"]
     rec = theme.get("recent_change_pcts", [])[-4:]
@@ -96,8 +105,6 @@ def _transition(theme: dict, rank: int, change_pct: float) -> dict:
         if rank <= THEME_PEAK_TOP_N and dc >= THEME_PEAK_GROWING_MIN_DAYS:
             theme["state"] = "peak"
             theme["day_count"] = 1
-    elif state == "peak":
-        pass
     elif state == "declining":
         if theme["absent_days"] == 0 and avg_pct >= THEME_GROWING_MIN_PCT:
             theme["state"] = "emerging"
@@ -105,14 +112,6 @@ def _transition(theme: dict, rank: int, change_pct: float) -> dict:
     elif state == "dormant":
         theme["state"] = "emerging"
         theme["day_count"] = 1
-    return theme
-
-
-def _to_float(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def _to_int(value: Any, default: int = 999) -> int:
@@ -125,7 +124,7 @@ def _to_int(value: Any, default: int = 999) -> int:
 def _rank_strength(rank: int) -> float:
     if rank <= 0 or rank > THEME_TOP_RANK:
         return 0.0
-    return max(0.0, (THEME_TOP_RANK - rank + 1) / THEME_TOP_RANK)
+    return (THEME_TOP_RANK - rank + 1) / THEME_TOP_RANK
 
 
 def _append_top15_history(theme: dict[str, Any], today: str, present: bool, rank: int | None, change_pct: float | None) -> None:
@@ -236,28 +235,28 @@ def rank_concepts_by_theme_heat(
     limit: int = THEME_TOP_RANK,
     candidate_pool_size: int = THEME_CANDIDATE_POOL_SIZE,
 ) -> list[dict[str, Any]]:
-    """Rank today's concept pool by board change plus bounded continuity bonus.
-
-    The candidate pool is still today's board-change leaderboard. Historical heat
-    can reorder close candidates, but it cannot revive a theme outside the pool.
-    """
+    """Reorder the raw Top15 by a bounded continuity bonus."""
     if not isinstance(concepts, list) or not concepts:
         return []
 
     themes = (registry or {}).get("themes", {}) if isinstance(registry, dict) else {}
     raw_sorted = sorted(
-        [
-            {**item, "source_rank": _to_int(item.get("source_rank"), idx)}
-            for idx, item in enumerate(concepts, start=1)
-            if isinstance(item, dict)
-        ],
+        (item for item in concepts if isinstance(item, dict)),
         key=lambda item: _to_float(item.get("change_pct"), default=-999.0),
         reverse=True,
     )
 
+    pool_size = max(0, min(candidate_pool_size, THEME_TOP_RANK))
     scored: list[dict[str, Any]] = []
-    for raw_rank, item in enumerate(raw_sorted[:candidate_pool_size], start=1):
-        name = _sanitize((item.get("name") or "").strip())
+    seen: set[str] = set()
+    for item in raw_sorted:
+        if len(scored) == pool_size:
+            break
+        name = _sanitize(item.get("name") or "")
+        if name in seen:
+            continue
+        seen.add(name)
+        raw_rank = len(seen)
         change_pct = _to_float(item.get("change_pct"), default=0.0)
         theme = themes.get(name, {}) if isinstance(themes, dict) else {}
         bonus, detail = _continuity_bonus(theme if isinstance(theme, dict) else {}, raw_rank, change_pct, today_str)
@@ -291,10 +290,6 @@ def update(
     concepts: list[dict],
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    """
-    concepts: list of {name, change_pct, top_gainers:[{name,code,change_pct}]}
-    只处理 rank ≤ THEME_TOP_RANK 且涨幅 ≥ THEME_MIN_CHANGE_PCT 的概念。
-    """
     themes = registry.setdefault("themes", {})
 
     today_map: dict[str, tuple[int, float, list]] = {}
@@ -303,14 +298,11 @@ def update(
         if source_rank > THEME_TOP_RANK:
             continue
         name = _sanitize((c.get("name") or "").strip())
-        try:
-            pct = float(c.get("change_pct") or 0)
-        except (ValueError, TypeError):
-            pct = 0.0
+        pct = _to_float(c.get("change_pct"))
         if name and pct >= THEME_MIN_CHANGE_PCT:
             today_map[name] = (source_rank, pct, c.get("top_gainers") or [])
 
-    for name, th in list(themes.items()):
+    for name, th in themes.items():
         if name not in today_map:
             already_recorded_today = _has_history_for_today(th, today_str, present=False)
             _append_top15_history(th, today_str, present=False, rank=None, change_pct=None)
@@ -324,18 +316,19 @@ def update(
     for name, (rank, pct, gainers) in today_map.items():
         is_new_theme = name not in themes
         if is_new_theme:
-            themes[name] = _empty_theme(name, today_str)
+            themes[name] = _empty_theme(today_str)
         th = themes[name]
-        already_recorded_today = (
-            False if is_new_theme else _has_history_for_today(th, today_str, present=True) or th.get("last_seen_date") == today_str
+        already_recorded_today = not is_new_theme and (
+            _has_history_for_today(th, today_str, present=True) or th.get("last_seen_date") == today_str
         )
         th["absent_days"] = 0
-        if not already_recorded_today:
-            th["day_count"] = th.get("day_count", 0) + 1
-            th["total_day_count"] = th.get("total_day_count", 0) + 1
         th["last_seen_date"] = today_str
         _append_top15_history(th, today_str, present=True, rank=rank, change_pct=pct)
+        if already_recorded_today:
+            continue
 
+        th["day_count"] = th.get("day_count", 0) + 1
+        th["total_day_count"] = th.get("total_day_count", 0) + 1
         rec = th.get("recent_change_pcts", [])
         rec.append(pct)
         th["recent_change_pcts"] = rec[-7:]
@@ -348,22 +341,18 @@ def update(
         th["anchor_count"] = counts
         th["anchor_stocks"] = sorted(counts, key=counts.get, reverse=True)[:2]
 
-        th = _transition(th, rank, pct)
-        themes[name] = th
+        _transition(th, rank, pct)
 
     registry["updated_date"] = today_str
     return registry
 
 
 def save(registry: dict[str, Any], path: Path = REGISTRY_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.json")
-    tmp.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.rename(path)
+    write_json_atomic(path, registry)
+    _registry_snapshot.cache_clear()
 
 
 def to_prompt_block(registry: dict[str, Any]) -> str:
-    """生成 prompt 注入块，仅含非 dormant 条目，按 state 优先级排序。"""
     themes = registry.get("themes", {})
     ORDER = {"peak": 0, "growing": 1, "declining": 2, "emerging": 3, "dormant": 99}
     active = [

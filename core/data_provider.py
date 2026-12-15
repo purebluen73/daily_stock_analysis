@@ -1,17 +1,4 @@
-"""
-[V10.0] Unified Data Provider — Single entry point for all stock data access.
-
-All modules MUST use this module for data access. Never call akshare or
-external APIs directly from business modules.
-
-Methods:
-  - get_spot_snapshot()       → full A-share realtime snapshot (Sina)
-  - fetch_hist(symbol,s,e)    → K-line history (Sina primary → EM MCP fallback)
-  - fetch_intraday_minute(symbol,period) → intraday minute bars (Sina)
-  - get_index_data()          → major index quotes (Sina spot → Sina daily fallback)
-  - get_stock_t1(codes,date)  → T+1 individual stock data (EM MCP)
-  - get_market_snapshot()     → full A-share quantitative snapshot (Sina HQNode)
-"""
+"""A-share provider selection, normalization and circuit breakers."""
 import logging
 import os
 import random
@@ -21,22 +8,25 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 from concurrent.futures import as_completed as _as_completed
-from concurrent.futures import TimeoutError as _FutureTimeoutError
-from dataclasses import dataclass, field
+from concurrent.futures import wait as _wait_futures
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
+from uuid import uuid4
 
 import akshare as ak
 import httpx
 import pandas as pd
 
+from core.price_limit import _is_beijing_board
+from utils import float_or as _to_float
+from utils import local_data_path
+
 logger = logging.getLogger(__name__)
 
-# ── Constants ──────────────────────────────────────────────────────────────
 SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
 EM_MCP_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
 TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 
-# Validation
 _CODE_RE = re.compile(r"^[034689]\d{5}$")
 _DATE_COL_NAMES = {"date", "日期"}
 _SENSITIVE_RE = re.compile(
@@ -44,7 +34,6 @@ _SENSITIVE_RE = re.compile(
     re.I,
 )
 
-# Limits
 GLOBAL_TIMEOUT_SEC = 300
 FETCH_HIST_PROVIDER_TIMEOUT_SEC = {
     "tencent": 8.0,
@@ -55,7 +44,6 @@ MAX_CODES_PER_REQUEST = 100
 MIN_COVERAGE = 0.5
 SPOT_CACHE_MAX_AGE_SEC = 300
 SPOT_SINA_TOTAL_TIMEOUT_SEC = 165.0
-INDEX_DAILY_MAX_AGE_SEC = 259200  # 3 days
 A_SHARE_SHARES_PER_LOT = 100.0
 
 # Major indices
@@ -66,7 +54,6 @@ MAJOR_INDICES = [
 ]
 
 
-# ── Error Codes ────────────────────────────────────────────────────────────
 class DataErrorCode:
     DATA_TIMEOUT = "DATA_TIMEOUT"
     DATA_DECODE_ERROR = "DATA_DECODE_ERROR"
@@ -78,7 +65,6 @@ class DataErrorCode:
     STALE_EXPIRED = "STALE_EXPIRED"
 
 
-# ── Result Container ──────────────────────────────────────────────────────
 @dataclass
 class ProviderResult:
     """Unified return type for all data provider methods.
@@ -102,17 +88,14 @@ class ProviderResult:
     granularity: str = ""  # "realtime" | "daily"
 
 
-# ── Helpers ────────────────────────────────────────────────────────────────
 def _validate_code(code: str) -> bool:
     return bool(_CODE_RE.match(code))
 
 
-def _validate_date(date_str: str) -> bool:
-    try:
-        pd.Timestamp(date_str)
-        return True
-    except (ValueError, TypeError):
-        return False
+def _exchange_prefixed_symbol(symbol: str) -> str:
+    if _is_beijing_board(symbol):
+        return f"bj{symbol}"
+    return ("sh" if symbol.startswith(("6", "9")) else "sz") + symbol
 
 
 def _sanitize_error(e: Exception) -> str:
@@ -126,7 +109,7 @@ def _sanitize_error(e: Exception) -> str:
 
 def _normalize_error_code(exc: Exception) -> str:
     txt = str(exc).lower()
-    if "timeout" in txt:
+    if isinstance(exc, TimeoutError) or "timeout" in txt:
         return DataErrorCode.DATA_TIMEOUT
     if "decode" in txt or "json" in txt or "character" in txt:
         return DataErrorCode.DATA_DECODE_ERROR
@@ -142,11 +125,10 @@ def _find_date_col(df: pd.DataFrame) -> Optional[str]:
     return None
 
 
-def _to_float(val: Any) -> float:
-    try:
-        return float(val) if val is not None else 0.0
-    except (ValueError, TypeError):
-        return 0.0
+def _filter_hist_dates(df: pd.DataFrame, date_col: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    dates = pd.to_datetime(df[date_col])
+    df[date_col] = dates
+    return df.loc[(dates >= start) & (dates <= end)].reset_index(drop=True)
 
 
 def _normalize_sina_hqnode_item(
@@ -159,24 +141,19 @@ def _normalize_sina_hqnode_item(
         return None
 
     code = str(item.get("code") or "").strip()
-    symbol_raw = str(item.get("symbol") or "").strip().lower()
+    source_prefix = str(item.get("symbol") or "").strip().lower()[:2]
     name = str(item.get("name") or "").strip()
     if not code or len(code) != 6:
         return None
 
-    if symbol_raw.startswith("sh"):
-        symbol = f"SH{code}"
-    elif symbol_raw.startswith("sz"):
-        symbol = f"SZ{code}"
-    elif symbol_raw.startswith("bj"):
-        symbol = f"BJ{code}"
-    else:
-        symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
+    symbol = _exchange_prefixed_symbol(code)
+    if not symbol.startswith("bj") and source_prefix in {"sh", "sz", "bj"}:
+        symbol = f"{source_prefix}{code}"
 
     normalized: Dict[str, Any] = {
         "code": code,
         "name": name,
-        "symbol": symbol,
+        "symbol": symbol[:2].upper() + code,
         "latest_price": _to_float(item.get("trade")),
         "change_pct": _to_float(item.get("changepercent")),
         "turnover_rate": _to_float(item.get("turnoverratio")),
@@ -211,14 +188,10 @@ def _call_with_retry(fn: Callable[[], Any], retries: int = 3) -> Any:
             time.sleep(random.uniform(0.3, 1.0))
             return fn()
         except TimeoutError:
-            # A TimeoutError can be raised by the caller's total source budget
-            # (SIGALRM). Retrying here would swallow that one-shot deadline and
-            # leave the next blocking request unbounded.
+            # A caller's SIGALRM budget must survive both direct and wrapped timeouts.
             raise
         except Exception as e:
             last = e
-            # requests/urllib can wrap a SIGALRM TimeoutError as a generic
-            # connection exception. The absolute deadline remains authoritative.
             if outer_deadline and time.monotonic() >= outer_deadline:
                 raise TimeoutError("provider call exceeded caller deadline") from e
             sleep_seconds = (2 ** i) + random.uniform(0, 0.5)
@@ -232,16 +205,15 @@ def _call_with_retry(fn: Callable[[], Any], retries: int = 3) -> Any:
 def _call_with_timeout(label: str, timeout_seconds: float, fn: Callable[[], Any]) -> Any:
     """Bound blocking provider calls while preserving any existing alarm."""
     timeout_seconds = float(timeout_seconds or 0)
-    if timeout_seconds <= 0 or not hasattr(signal, "SIGALRM"):
+    if timeout_seconds <= 0:
         return fn()
-    if threading.current_thread() is not threading.main_thread():
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGALRM"):
         executor = _ThreadPoolExecutor(max_workers=1, thread_name_prefix="provider-timeout")
-        future = executor.submit(fn)
         try:
-            return future.result(timeout=timeout_seconds)
-        except _FutureTimeoutError as exc:
-            future.cancel()
-            raise TimeoutError(f"{label} timed out after {timeout_seconds:.1f}s") from exc
+            future = executor.submit(fn)
+            if _wait_futures((future,), timeout=timeout_seconds).not_done:
+                raise TimeoutError(f"{label} timed out after {timeout_seconds:.1f}s")
+            return future.result()
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
@@ -270,7 +242,6 @@ def _call_with_timeout(label: str, timeout_seconds: float, fn: Callable[[], Any]
             signal.setitimer(signal.ITIMER_REAL, remaining, previous_interval)
 
 
-# ── Circuit Breaker ────────────────────────────────────────────────────────
 class CircuitBreaker:
     def __init__(self, failure_threshold: int = 3, recovery_seconds: int = 60):
         self.failure_threshold = max(1, failure_threshold)
@@ -291,7 +262,6 @@ class CircuitBreaker:
             self.open_until = time.time() + self.recovery_seconds
 
 
-# ── Main Provider ──────────────────────────────────────────────────────────
 class DataProviderManager:
     """Unified data provider with circuit breakers keyed by (method, provider)."""
 
@@ -306,9 +276,7 @@ class DataProviderManager:
         self.fallback = fallback
         self._ft = failure_threshold
         self._rs = recovery_seconds
-        # Breakers keyed by (method, provider)
         self._breakers: Dict[tuple, CircuitBreaker] = {}
-        # Spot snapshot cache
         self._spot_cache: Optional[pd.DataFrame] = None
         self._spot_cache_time: float = 0.0
 
@@ -318,21 +286,12 @@ class DataProviderManager:
             self._breakers[key] = CircuitBreaker(self._ft, self._rs)
         return self._breakers[key]
 
-    # ── fetch_hist ─────────────────────────────────────────────────────
     def _fetch_hist_sina(self, symbol: str) -> pd.DataFrame:
-        if symbol.startswith(("4", "8", "9")):
-            pref = "bj"
-        else:
-            pref = "sh" if symbol.startswith("6") else "sz"
         df = _call_with_retry(
-            lambda: ak.stock_zh_a_daily(symbol=f"{pref}{symbol}", adjust="qfq"),
+            lambda: ak.stock_zh_a_daily(symbol=_exchange_prefixed_symbol(symbol), adjust="qfq"),
             retries=3,
         )
-        # Canonical hist volume unit is lots （手）, matching Tencent/EM
-        # kline and the spot snapshot's volume_lots. AkShare's Sina daily
-        # volume is in shares （股）; without this, intraday vol_ratio
-        # (spot lots / hist MA) collapses by 100x whenever Tencent
-        # kline fails and history falls back to Sina (2026-12-14).
+        # Sina daily reports shares. Tencent, Eastmoney and spot use lots.
         if df is not None and "volume" in df.columns:
             df = df.copy()
             df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / A_SHARE_SHARES_PER_LOT
@@ -347,14 +306,10 @@ class DataProviderManager:
         )
 
     def _fetch_hist_tencent(self, symbol: str, start: str, end: str) -> pd.DataFrame:
-        prefix = "sh" if symbol.startswith("6") else "sz"
-        if symbol.startswith(("4", "8", "9")):
-            prefix = "bj"
-
         ts_start = pd.Timestamp(start)
         ts_end = pd.Timestamp(end)
         kline_count = max(80, min(260, int((ts_end - ts_start).days) + 30))
-        qt_symbol = f"{prefix}{symbol}"
+        qt_symbol = _exchange_prefixed_symbol(symbol)
         params = {"param": f"{qt_symbol},day,,,{kline_count},qfq"}
         response = httpx.get(
             TENCENT_KLINE_URL,
@@ -374,32 +329,29 @@ class DataProviderManager:
         df = pd.DataFrame(normalized_rows, columns=["date", "open", "close", "high", "low", "volume"])
         if df.empty:
             raise ValueError("empty Tencent qfq dataframe")
-        df["date"] = pd.to_datetime(df["date"])
         for col in ("open", "close", "high", "low", "volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        df = df.loc[(df["date"] >= ts_start) & (df["date"] <= ts_end)].reset_index(drop=True)
-        return df
+        return _filter_hist_dates(df, "date", ts_start, ts_end)
 
     def fetch_hist(self, symbol: str, start: str, end: str) -> ProviderResult:
         """Fetch K-line history. Primary: Tencent qfq daily. Fallback: Sina/EM.
 
         Returns ProviderResult with data=pd.DataFrame.
         """
-        # Input validation
         if not _validate_code(symbol):
             return ProviderResult(
                 ok=False, data=None, provider="none",
                 error_code=DataErrorCode.INVALID_INPUT,
                 error_message=f"invalid symbol: {symbol}",
             )
-        if not _validate_date(start) or not _validate_date(end):
+        try:
+            ts_start, ts_end = pd.Timestamp(start), pd.Timestamp(end)
+        except (ValueError, TypeError):
             return ProviderResult(
                 ok=False, data=None, provider="none",
                 error_code=DataErrorCode.INVALID_INPUT,
                 error_message=f"invalid date: {start}/{end}",
             )
-        ts_start = pd.Timestamp(start)
-        ts_end = pd.Timestamp(end)
         if ts_start > ts_end:
             return ProviderResult(
                 ok=False, data=None, provider="none",
@@ -412,55 +364,36 @@ class DataProviderManager:
             error_code=DataErrorCode.ALL_BREAKERS_OPEN,
             error_message="all providers circuit-broken",
         )
-        preferred_providers = ("tencent", self.primary, self.fallback)
-        chain: List[str] = []
-        for provider_name in preferred_providers:
-            if provider_name and provider_name not in chain:
-                chain.append(provider_name)
+        chain = tuple(dict.fromkeys(filter(None, ("tencent", self.primary, self.fallback))))
+        fetchers = {
+            "tencent": lambda: self._fetch_hist_tencent(symbol, start, end),
+            "sina": lambda: self._fetch_hist_sina(symbol),
+            "eastmoney": lambda: self._fetch_hist_eastmoney(symbol, start, end),
+        }
         for provider in chain:
             br = self._breaker("fetch_hist", provider)
             if not br.allow():
                 continue
             t0 = time.monotonic()
             try:
-                timeout_sec = FETCH_HIST_PROVIDER_TIMEOUT_SEC.get(provider, 12.0)
-                if provider == "tencent":
-                    df = _call_with_timeout(
-                        f"fetch_hist.tencent.{symbol}",
-                        timeout_sec,
-                        lambda: self._fetch_hist_tencent(symbol, start, end),
-                    )
-                elif provider == "sina":
-                    df = _call_with_timeout(
-                        f"fetch_hist.sina.{symbol}",
-                        timeout_sec,
-                        lambda: self._fetch_hist_sina(symbol),
-                    )
-                    # Truncate Sina full history to [start, end]
-                    if df is not None and not df.empty:
-                        date_col = _find_date_col(df)
-                        if date_col is None:
-                            raise ValueError(f"no date column in {list(df.columns)}")
-                        df[date_col] = pd.to_datetime(df[date_col])
-                        df = df.loc[
-                            (df[date_col] >= ts_start) & (df[date_col] <= ts_end)
-                        ].reset_index(drop=True)
-                elif provider == "eastmoney":
-                    df = _call_with_timeout(
-                        f"fetch_hist.eastmoney.{symbol}",
-                        timeout_sec,
-                        lambda: self._fetch_hist_eastmoney(symbol, start, end),
-                    )
-                else:
+                if provider not in fetchers:
                     raise ValueError(f"unsupported fetch_hist provider: {provider}")
-
+                df = _call_with_timeout(
+                    f"fetch_hist.{provider}.{symbol}",
+                    FETCH_HIST_PROVIDER_TIMEOUT_SEC.get(provider, 12.0),
+                    fetchers[provider],
+                )
+                if provider == "sina" and df is not None and not df.empty:
+                    date_col = _find_date_col(df)
+                    if date_col is None:
+                        raise ValueError(f"no date column in {list(df.columns)}")
+                    df = _filter_hist_dates(df, date_col, ts_start, ts_end)
                 if df is None or df.empty:
                     raise ValueError("empty dataframe after filtering")
 
                 br.on_success()
-                # as_of = actual max date in returned data
                 date_col = _find_date_col(df)
-                if date_col and not df.empty:
+                if date_col:
                     actual_as_of = str(pd.to_datetime(df[date_col]).max().date())
                 else:
                     actual_as_of = end
@@ -488,17 +421,15 @@ class DataProviderManager:
                 )
         return err
 
-    # ── fetch_intraday_minute ──────────────────────────────────────────
     def _fetch_intraday_minute_sina(
         self,
         symbol: str,
         period: str = "60",
         adjust: str = "qfq",
     ) -> pd.DataFrame:
-        pref = "sh" if symbol.startswith("6") else "sz"
         return _call_with_retry(
             lambda: ak.stock_zh_a_minute(
-                symbol=f"{pref}{symbol}",
+                symbol=_exchange_prefixed_symbol(symbol),
                 period=str(period),
                 adjust=adjust,
             ),
@@ -511,11 +442,7 @@ class DataProviderManager:
         period: str = "60",
         adjust: str = "qfq",
     ) -> ProviderResult:
-        """Fetch A-share intraday minute bars from the unified data provider.
-
-        This is a non-blocking evidence source for report quality. Callers
-        should treat failures as indicator-unavailable, not as stock rejection.
-        """
+        """Fetch minute bars for optional report evidence."""
         period = str(period)
         if not _validate_code(symbol):
             return ProviderResult(
@@ -569,7 +496,6 @@ class DataProviderManager:
                 granularity=f"{period}m",
             )
 
-    # ── get_spot_snapshot ──────────────────────────────────────────────
     def get_spot_snapshot(self) -> ProviderResult:
         """Full A-share realtime snapshot. Primary: Sina. Fallback: stale cache.
 
@@ -607,8 +533,7 @@ class DataProviderManager:
                         ok=True, data=df, provider="sina",
                         granularity="realtime",
                     )
-                else:
-                    raise ValueError("empty spot snapshot")
+                raise ValueError("empty spot snapshot")
             except Exception as e:
                 br.on_failure()
                 logger.warning(
@@ -646,7 +571,6 @@ class DataProviderManager:
             error_message="no spot data and no cache",
         )
 
-    # ── get_index_data ─────────────────────────────────────────────────
     def get_index_data(self) -> ProviderResult:
         """Major index quotes. Primary: Sina spot. Fallback: Sina index daily latest.
 
@@ -729,22 +653,31 @@ class DataProviderManager:
         )
 
     def _parse_index_spot(self, df: pd.DataFrame) -> List[dict]:
-        """Extract major indices from ak.stock_zh_index_spot_sina() DataFrame."""
-        result = []
-        target_codes = {code for code, _ in MAJOR_INDICES}
-        name_map = {code: name for code, name in MAJOR_INDICES}
+        codes = df.get("代码")
+        if not isinstance(codes, pd.Series):
+            return []
+        names = dict(MAJOR_INDICES)
+        prices, changes = df.get("最新价"), df.get("涨跌幅")
+        prices = prices.array if isinstance(prices, pd.Series) else None
+        changes = changes.array if isinstance(changes, pd.Series) else None
+        indices = []
+        for i, code in enumerate(codes.to_numpy()):
+            name = names.get(str(code).strip())
+            if name is None:
+                continue
+            price = prices[i] if prices is not None else 0
+            change = changes[i] if changes is not None else 0
+            if price is None or change is None or price is pd.NA or change is pd.NA:
+                # pandas can infer a string row and convert its missing values to NaN.
+                row = pd.Series(df.iloc[i:i + 1].to_numpy()[0], index=df.columns)
+                price, change = row.get("最新价", 0), row.get("涨跌幅", 0)
+            indices.append({
+                "name": name,
+                "close": _to_float(price),
+                "change_pct": _to_float(change),
+            })
+        return indices
 
-        for _, row in df.iterrows():
-            code = str(row.get("代码", "")).strip()
-            if code in target_codes:
-                result.append({
-                    "name": name_map[code],
-                    "close": _to_float(row.get("最新价", 0)),
-                    "change_pct": _to_float(row.get("涨跌幅", 0)),
-                })
-        return result
-
-    # ── get_stock_t1 ───────────────────────────────────────────────────
     def get_stock_t1(
         self,
         codes: List[str],
@@ -762,8 +695,9 @@ class DataProviderManager:
 
         Returns ProviderResult with data=dict[str, dict] ({code: {close, change_pct, volume}}).
         """
-        # Input validation
-        if not _validate_date(date):
+        try:
+            trade_date = pd.Timestamp(date)
+        except (ValueError, TypeError):
             return ProviderResult(
                 ok=False, data=None, provider="none",
                 error_code=DataErrorCode.INVALID_INPUT,
@@ -791,7 +725,6 @@ class DataProviderManager:
                 error_message="EM_API_KEY not set",
             )
 
-        # Effective deadline
         now = time.monotonic()
         effective_deadline = (
             min(deadline, now + GLOBAL_TIMEOUT_SEC) if deadline > 0
@@ -801,7 +734,7 @@ class DataProviderManager:
         t0 = now
         results: Dict[str, dict] = {}
         batch_size = 5
-        date_cn = pd.Timestamp(date).strftime("%Y年%m月%d日")
+        date_cn = trade_date.strftime("%Y年%m月%d日")
 
         for i in range(0, len(valid_codes), batch_size):
             if time.monotonic() > effective_deadline - 30:
@@ -813,12 +746,11 @@ class DataProviderManager:
             query = f"{date_cn} {codes_str} 的收盘价和涨跌幅"
 
             try:
-                import uuid as _uuid
                 payload = {
                     "query": query,
                     "selectType": "个股",
                     "toolContext": {
-                        "callId": str(_uuid.uuid4()),
+                        "callId": str(uuid4()),
                         "userInfo": {"userId": api_key},
                     },
                 }
@@ -895,7 +827,6 @@ class DataProviderManager:
             if not isinstance(row, dict):
                 continue
 
-            # Extract code
             code = str(row.get("SECURITY_CODE", "")).strip()
             if not code or not _CODE_RE.match(code) or code not in expected_codes:
                 continue
@@ -904,25 +835,17 @@ class DataProviderManager:
             close_val = None
             for k, v in row.items():
                 if k.startswith("NEWEST_PRICE<") and v is not None:
-                    try:
-                        close_val = float(str(v).replace(",", ""))
+                    close_val = _to_float(str(v).replace(",", ""), None)
+                    if close_val is not None:
                         break
-                    except (ValueError, TypeError):
-                        pass
             if close_val is None:
-                try:
-                    close_val = float(str(row.get("NEWEST_PRICE", "")).replace(",", ""))
-                except (ValueError, TypeError):
-                    pass
+                close_val = _to_float(str(row.get("NEWEST_PRICE", "")).replace(",", ""), None)
 
             # Extract change pct
             pct_val = None
             chg = row.get("CHG")
             if chg is not None:
-                try:
-                    pct_val = float(str(chg).replace(",", "").replace("%", ""))
-                except (ValueError, TypeError):
-                    pass
+                pct_val = _to_float(str(chg).replace(",", "").replace("%", ""), None)
 
             if close_val is not None and pct_val is not None:
                 results[code] = {
@@ -950,21 +873,17 @@ class DataProviderManager:
         # Parse header
         header_cells = [c.strip() for c in lines[0].split("|") if c.strip()]
 
-        # Find column indices
         code_col = None
         close_col = None
         pct_col = None
+        date_dot = expected_date.replace("-", ".")
         for i, h in enumerate(header_cells):
-            hl = h.lower()
             if "代码" in h and code_col is None:
                 code_col = i
             elif "收盘价" in h:
                 close_col = i  # prefer date-specific if multiple
-            elif "涨跌幅" in h and pct_col is None:
-                # Prefer date-specific column (contains the date)
-                date_dot = expected_date.replace("-", ".")
-                if date_dot in h:
-                    pct_col = i
+            elif "涨跌幅" in h and pct_col is None and date_dot in h:
+                pct_col = i
 
         # Second pass for pct if no date-specific found
         if pct_col is None:
@@ -988,17 +907,11 @@ class DataProviderManager:
 
             close_val = None
             if close_col is not None and close_col < len(cells):
-                try:
-                    close_val = float(cells[close_col].replace(",", "").replace("元", ""))
-                except (ValueError, TypeError):
-                    pass
+                close_val = _to_float(cells[close_col].replace(",", "").replace("元", ""), None)
 
             pct_val = None
             if pct_col is not None and pct_col < len(cells):
-                try:
-                    pct_val = float(cells[pct_col].replace(",", "").replace("%", ""))
-                except (ValueError, TypeError):
-                    pass
+                pct_val = _to_float(cells[pct_col].replace(",", "").replace("%", ""), None)
 
             if close_val is not None and pct_val is not None:
                 results[code] = {
@@ -1009,7 +922,6 @@ class DataProviderManager:
 
         return results
 
-    # ── get_market_snapshot ────────────────────────────────────────────
     def get_market_snapshot(self) -> ProviderResult:
         """Full A-share quantitative snapshot from Sina HQNode. For quant_herd.
 
@@ -1056,14 +968,7 @@ class DataProviderManager:
         *,
         include_spot_fields: bool = False,
     ) -> List[dict]:
-        """Fetch Sina HQNode pages in parallel with per-page retries.
-
-        2026-12-13 stability fix: sequential paging meant one slow page
-        could time out the whole snapshot. Pages 1..64 are fetched with
-        8 workers, each page retried up to 3 times; failed pages are
-        logged and skipped, and the caller's quality checks judge the
-        resulting universe size.
-        """
+        """Fetch Sina HQNode pages in parallel and tolerate isolated page failures."""
         deadline = time.monotonic() + SPOT_SINA_TOTAL_TIMEOUT_SEC
         if time.monotonic() >= deadline:
             raise TimeoutError(
@@ -1133,7 +1038,6 @@ class DataProviderManager:
             raise ValueError(f"Sina HQNode universe too small: {len(out)} rows")
         return out
 
-    # ── get_gem_anchor_weights ─────────────────────────────────────────
     def get_gem_anchor_weights(
         self,
         index_code: str = "399006",
@@ -1144,17 +1048,14 @@ class DataProviderManager:
         ak_module: Any = None,
         today: Any = None,
     ) -> ProviderResult:
-        """Load GEM anchor weights through the shared provider path.
-
-        Returns ProviderResult with data=schema-2 payload containing full
-        constituents, derived top-N weights/names, and source_proof.
-        """
+        """Load the validated schema-2 GEM anchor payload."""
         t0 = time.monotonic()
+        log = logger or globals()["logger"]
         try:
             from core.gem_anchor_weights import load_gem_anchor_weights
 
             if cache_path is None:
-                cache_path = "/opt/daily_stock_analysis/data/gem_anchor_weights.json"
+                cache_path = local_data_path("gem_anchor_weights.json")
             result = load_gem_anchor_weights(
                 index_code=index_code,
                 cache_path=cache_path,
@@ -1166,35 +1067,24 @@ class DataProviderManager:
             )
             elapsed = (time.monotonic() - t0) * 1000
             if result.ok:
-                logger_fn = logger.info if logger else globals()["logger"].info
-                logger_fn(
+                log.info(
                     "DP|get_gem_anchor_weights|provider=%s|stale=%s|as_of=%s|elapsed=%.0fms",
                     result.provider,
                     result.stale,
                     result.as_of,
                     elapsed,
                 )
-                return ProviderResult(
-                    ok=True,
-                    data=result.data,
-                    provider=result.provider,
-                    as_of=result.as_of,
-                    stale=result.stale,
-                    granularity="daily",
+            else:
+                log.warning(
+                    "DP|get_gem_anchor_weights|provider=%s|error=%s|elapsed=%.0fms",
+                    result.provider, result.error_message, elapsed,
                 )
-            logger_fn = logger.warning if logger else globals()["logger"].warning
-            logger_fn(
-                "DP|get_gem_anchor_weights|provider=%s|error=%s|elapsed=%.0fms",
-                result.provider,
-                result.error_message,
-                elapsed,
-            )
             return ProviderResult(
-                ok=False,
+                ok=result.ok,
                 data=result.data,
                 provider=result.provider,
-                error_code=result.error_code,
-                error_message=result.error_message,
+                error_code="" if result.ok else result.error_code,
+                error_message="" if result.ok else result.error_message,
                 as_of=result.as_of,
                 stale=result.stale,
                 granularity="daily",
@@ -1202,8 +1092,7 @@ class DataProviderManager:
         except Exception as e:
             elapsed = (time.monotonic() - t0) * 1000
             err = _sanitize_error(e)
-            logger_fn = logger.warning if logger else globals()["logger"].warning
-            logger_fn(
+            log.warning(
                 "DP|get_gem_anchor_weights|provider=gem_anchor_weights|error=%s|elapsed=%.0fms",
                 err,
                 elapsed,
@@ -1218,7 +1107,6 @@ class DataProviderManager:
             )
 
 
-# ── Module-level singleton ─────────────────────────────────────────────────
 _provider: Optional[DataProviderManager] = None
 
 

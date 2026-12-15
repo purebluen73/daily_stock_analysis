@@ -1,16 +1,9 @@
-"""
-Shared rotation pool strategy for Pool A (production) and Pool B (research).
-
-Both pools call evaluate_stock_for_pool() as the single entry point.
-Pool A data may come from historical concept memory.
-Pool B data comes from evening_review JSON output.
-"""
+"""Rotation pool scoring and lifecycle rules."""
 from __future__ import annotations
 
 import math
 from typing import Any
 
-# ── Sub-pool configuration ──
 POOL_CONFIG: dict[str, dict[str, Any]] = {
     "low_buy": {
         "max_days": 7,
@@ -30,17 +23,13 @@ POOL_CONFIG: dict[str, dict[str, Any]] = {
 
 
 def _should_exit(entry: dict[str, Any], pool_type: str) -> bool:
-    """Exit rule: days_in_pool > max_days AND has_signal_today == False."""
     max_days = POOL_CONFIG.get(pool_type, {}).get("max_days", 7)
     days_in_pool = int(entry.get("days_in_pool", 0))
     has_signal_today = bool(entry.get("has_signal_today", False))
-    if days_in_pool > max_days and not has_signal_today:
-        return True
-    return False
+    return days_in_pool > max_days and not has_signal_today
 
 
 def _score_low_buy(stock_data: dict[str, Any], config: dict[str, Any]) -> float:
-    """score = decay_base^days_ago * appear_count_weight * memory_boost?"""
     decay_base = config.get("decay_base", 0.85)
     memory_boost = config.get("memory_boost", 1.3)
     days_ago = int(stock_data.get("days_ago", 0))
@@ -69,7 +58,6 @@ def _score_concept_momentum(stock_data: dict[str, Any], config: dict[str, Any]) 
 
 
 def _update_concept_status(entry: dict[str, Any], config: dict[str, Any]) -> str:
-    """Compute concept lifecycle status: ENTER / ACTIVE / FADING / EXIT."""
     days_in_pool = int(entry.get("days_in_pool", 0))
     max_days = config.get("max_days", 10)
     has_signal_today = bool(entry.get("has_signal_today", False))
@@ -90,29 +78,17 @@ def evaluate_stock_for_pool(
     pool_type: str,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """
-    Unified entry point for both Pool A and Pool B.
-
-    Returns evaluation result:
-    {
-        pool_type, score, should_exit, concept_status (for concept_momentum),
-        valid_for_pool, reject_reason
-    }
-    """
     if config is None:
         config = POOL_CONFIG.get(pool_type, {})
 
     result: dict[str, Any] = {
         "pool_type": pool_type,
         "score": 0.0,
-        "should_exit": False,
+        "should_exit": _should_exit(stock_data, pool_type),
         "valid_for_pool": True,
         "reject_reason": None,
         "concept_status": None,
     }
-
-    # Exit check
-    result["should_exit"] = _should_exit(stock_data, pool_type)
 
     if pool_type == "low_buy":
         wyckoff_phase = str(stock_data.get("wyckoff_phase", "")).upper()
@@ -142,7 +118,6 @@ def evaluate_stock_for_pool(
             result["score"] = _score_demon(stock_data)
 
     elif pool_type == "concept_momentum":
-        concept_rank = int(stock_data.get("concept_rank_today", 99))
         status = _update_concept_status(stock_data, config)
         result["concept_status"] = status
         if status == "EXIT":

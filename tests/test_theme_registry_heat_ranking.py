@@ -1,6 +1,12 @@
+import json
+import tempfile
 import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
 
 from core import theme_registry
+from utils import local_data_path
 
 
 class ThemeRegistryHeatRankingTests(unittest.TestCase):
@@ -90,13 +96,40 @@ class ThemeRegistryHeatRankingTests(unittest.TestCase):
 
     def test_update_is_idempotent_for_same_day_rerun(self):
         registry = {"themes": {}}
-        concepts = [{"name": "主线", "change_pct": 2.0, "source_rank": 3, "top_gainers": []}]
+        concepts = [{"name": "主线", "change_pct": 2.0, "source_rank": 3, "top_gainers": [{"name": "锚定股"}]}]
 
-        once = theme_registry.update(registry, "2026-07-01", concepts)
-        twice = theme_registry.update(once, "2026-07-01", concepts)
+        once = deepcopy(theme_registry.update(registry, "2026-07-01", concepts))
+        twice = theme_registry.update(registry, "2026-07-01", concepts)
 
-        self.assertEqual(twice["themes"]["主线"]["total_day_count"], 1)
-        self.assertEqual(len(twice["themes"]["主线"]["top15_history"]), 1)
+        self.assertEqual(twice, once)
+        self.assertEqual(twice["themes"]["主线"]["anchor_count"], {"锚定股": 1})
+
+    def test_cached_loads_are_isolated_and_follow_disk_changes(self):
+        initial = {"updated_date": "", "themes": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "registry.json"
+            theme_registry.save(initial, path)
+            first = theme_registry.load(path)
+            theme_registry.update(first, "2026-07-01", [{"name": "主线", "change_pct": 2.0}])
+            self.assertEqual(theme_registry.load(path), initial)
+
+            replacement = {"updated_date": "2026-07-02", "themes": {}, "legacy_field": ["保留"]}
+            path.write_text(json.dumps(replacement), encoding="utf-8")
+            self.assertEqual(theme_registry.load(path), replacement)
+            theme_registry.save(first, path)
+            self.assertEqual(theme_registry.load(path), first)
+
+    def test_data_paths_prefer_existing_checkout_or_environment_files(self):
+        repo_data = Path(theme_registry.__file__).resolve().parents[1] / "data"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"STOCK_BASE_DIR": tmp}):
+            name = "theme_registry.json"
+            self.assertEqual(local_data_path(name), repo_data / name)
+            override = Path(tmp) / "data" / name
+            override.parent.mkdir()
+            override.touch()
+            self.assertEqual(local_data_path(name), override.resolve())
+            missing = "missing_sector1_fixture.json"
+            self.assertEqual(local_data_path(missing), Path("/opt/daily_stock_analysis/data") / missing)
 
 
 if __name__ == "__main__":

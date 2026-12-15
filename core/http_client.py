@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Tuple
+from typing import Any, Callable, Iterable, Mapping, Optional, Tuple
 
 import requests
 
@@ -98,6 +99,60 @@ def _safe_json(response: requests.Response) -> Any:
         return None
 
 
+def _send_with_retry(
+    send: Callable[[], requests.Response],
+    *,
+    max_retries: int,
+    backoff_base_sec: float,
+    backoff_factor: float,
+    retryable_status_codes: Optional[Iterable[int]],
+    respect_retry_after: bool,
+) -> HttpPostResult:
+    retry_codes = set(retryable_status_codes or RETRYABLE_STATUS_CODES)
+    retry_budget = max(0, int(max_retries))
+    started_at = time.perf_counter()
+
+    for attempt_no in count(1):
+        can_retry = attempt_no <= retry_budget
+        try:
+            response = send()
+            code = int(response.status_code)
+            body = _safe_json(response)
+            text = (response.text or "")[:500]
+
+            if can_retry and code in retry_codes:
+                if respect_retry_after:
+                    retry_after = _extract_retry_after(response.headers, body)
+                    if retry_after is not None:
+                        time.sleep(retry_after)
+                        continue
+                _sleep_backoff(attempt_no, backoff_base_sec, backoff_factor)
+                continue
+
+            ok = 200 <= code < 300
+            return _build_result(
+                ok, code, attempt_no, started_at,
+                error_type="" if ok else "http_error",
+                error="" if ok else f"http_status={code}",
+                response_json=body,
+                response_text=text,
+            )
+
+        except Exception as exc:
+            err_type = _classify_exception(exc)
+            if can_retry and err_type in RETRYABLE_ERROR_TYPES:
+                _sleep_backoff(attempt_no, backoff_base_sec, backoff_factor)
+                continue
+            return _build_result(
+                False,
+                None,
+                attempt_no,
+                started_at,
+                error_type=err_type,
+                error=str(exc),
+            )
+
+
 def request_with_retry(
     method: str,
     url: str,
@@ -114,71 +169,18 @@ def request_with_retry(
     retryable_status_codes: Optional[Iterable[int]] = None,
     respect_retry_after: bool = True,
 ) -> HttpPostResult:
-    retry_codes = set(retryable_status_codes or RETRYABLE_STATUS_CODES)
-    total_attempts = max(0, int(max_retries)) + 1
-    started_at = time.perf_counter()
+    request_fn = session.request if session is not None else requests.request
 
-    request_fn = (session.request if session is not None else requests.request)
+    def send():
+        return request_fn(method.upper(), url, params=params, data=data, json=json_body, headers=headers, timeout=timeout)
 
-    for attempt_no in range(1, total_attempts + 1):
-        try:
-            response = request_fn(
-                method.upper(),
-                url,
-                params=params,
-                data=data,
-                json=json_body,
-                headers=headers,
-                timeout=timeout,
-            )
-            code = int(response.status_code)
-            body = _safe_json(response)
-            text = (response.text or "")[:500]
-
-            if code in retry_codes and attempt_no <= int(max_retries):
-                if respect_retry_after:
-                    retry_after = _extract_retry_after(response.headers, body)
-                    if retry_after is not None:
-                        time.sleep(retry_after)
-                        continue
-                _sleep_backoff(attempt_no, backoff_base_sec, backoff_factor)
-                continue
-
-            ok = 200 <= code < 300
-            if ok:
-                return _build_result(True, code, attempt_no, started_at, response_json=body, response_text=text)
-            return _build_result(
-                False,
-                code,
-                attempt_no,
-                started_at,
-                error_type="http_error",
-                error=f"http_status={code}",
-                response_json=body,
-                response_text=text,
-            )
-
-        except Exception as exc:
-            err_type = _classify_exception(exc)
-            if err_type in RETRYABLE_ERROR_TYPES and attempt_no <= int(max_retries):
-                _sleep_backoff(attempt_no, backoff_base_sec, backoff_factor)
-                continue
-            return _build_result(
-                False,
-                None,
-                attempt_no,
-                started_at,
-                error_type=err_type,
-                error=str(exc),
-            )
-
-    return _build_result(
-        False,
-        None,
-        total_attempts,
-        started_at,
-        error_type="exhausted",
-        error="retry_exhausted",
+    return _send_with_retry(
+        send,
+        max_retries=max_retries,
+        backoff_base_sec=backoff_base_sec,
+        backoff_factor=backoff_factor,
+        retryable_status_codes=retryable_status_codes,
+        respect_retry_after=respect_retry_after,
     )
 
 
@@ -278,70 +280,18 @@ def post_file_with_retry(
     retryable_status_codes: Optional[Iterable[int]] = None,
     respect_retry_after: bool = True,
 ) -> HttpPostResult:
-    retry_codes = set(retryable_status_codes or RETRYABLE_STATUS_CODES)
-    total_attempts = max(0, int(max_retries)) + 1
-    started_at = time.perf_counter()
     path = Path(file_path)
+    request_fn = session.request if session is not None else requests.request
 
-    request_fn = (session.request if session is not None else requests.request)
+    def send():
+        with path.open("rb") as stream:
+            return request_fn("POST", url, data=data, files={file_field: stream}, timeout=timeout)
 
-    for attempt_no in range(1, total_attempts + 1):
-        try:
-            with path.open("rb") as f:
-                response = request_fn(
-                    "POST",
-                    url,
-                    data=data,
-                    files={file_field: f},
-                    timeout=timeout,
-                )
-
-            code = int(response.status_code)
-            body = _safe_json(response)
-            text = (response.text or "")[:500]
-
-            if code in retry_codes and attempt_no <= int(max_retries):
-                if respect_retry_after:
-                    retry_after = _extract_retry_after(response.headers, body)
-                    if retry_after is not None:
-                        time.sleep(retry_after)
-                        continue
-                _sleep_backoff(attempt_no, backoff_base_sec, backoff_factor)
-                continue
-
-            ok = 200 <= code < 300
-            if ok:
-                return _build_result(True, code, attempt_no, started_at, response_json=body, response_text=text)
-            return _build_result(
-                False,
-                code,
-                attempt_no,
-                started_at,
-                error_type="http_error",
-                error=f"http_status={code}",
-                response_json=body,
-                response_text=text,
-            )
-
-        except Exception as exc:
-            err_type = _classify_exception(exc)
-            if err_type in RETRYABLE_ERROR_TYPES and attempt_no <= int(max_retries):
-                _sleep_backoff(attempt_no, backoff_base_sec, backoff_factor)
-                continue
-            return _build_result(
-                False,
-                None,
-                attempt_no,
-                started_at,
-                error_type=err_type,
-                error=str(exc),
-            )
-
-    return _build_result(
-        False,
-        None,
-        total_attempts,
-        started_at,
-        error_type="exhausted",
-        error="retry_exhausted",
+    return _send_with_retry(
+        send,
+        max_retries=max_retries,
+        backoff_base_sec=backoff_base_sec,
+        backoff_factor=backoff_factor,
+        retryable_status_codes=retryable_status_codes,
+        respect_retry_after=respect_retry_after,
     )
