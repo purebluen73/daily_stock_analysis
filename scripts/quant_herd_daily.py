@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -12,16 +13,18 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from functools import lru_cache
+from heapq import nlargest
 from pathlib import Path
 from typing import Any
 
 import httpx
-from core.data_provider import get_provider
-from core.price_limit import get_price_limit_pct, price_pattern
 
 from core.config_loader import load_runtime_config
+from core.price_limit import DEFAULT_LIMIT_TOLERANCE_PCT, price_pattern
+from core.trading_calendar import MARKET_TZ
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -67,6 +70,17 @@ CORE_MEMORY_WINDOW_DAYS = 15
 CORE_WATCH_MIN_AMOUNT_RATIO = 0.85
 CORE_WATCH_MIN_SCORE = 40
 SCHEMA_VERSION = 3
+_TENCENT_FIELD_TURNOVER_WAN = 37
+_TENCENT_FIELD_FLOAT_CAP_YI = 44
+_QUOTE_FIELDS = ("code", "name", "symbol", "latest_price", "change_pct", "turnover_rate",
+                 "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market")
+_TENCENT_FIELD_SOURCES = dict.fromkeys(_QUOTE_FIELDS, "tencent_qt") | {"price_pattern": "derived"}
+_COMPACT_TIME_FORMATS = {14: "%Y%m%d%H%M%S", 12: "%Y%m%d%H%M", 8: "%Y%m%d"}
+_QUOTE_TIME_FIELDS = ("quote_time_raw", "f124", "quote_time", "ticktime", "time", "trade_time", "update_time", "datetime")
+_CLOSE_QUOTE_START = dt.time(14, 55)
+_CLOSE_QUOTE_END = dt.time(15, 5)
+_MARKET_CLOSE = dt.time(15)
+_MIN_LIMIT_TRIGGER = 5.0 - DEFAULT_LIMIT_TOLERANCE_PCT
 
 log = logging.getLogger("quant_herd_daily")
 
@@ -78,108 +92,110 @@ def _safe_error_text(exc: Exception, limit: int = 200) -> str:
 
 
 def to_float(v: Any) -> float:
-    if v is None:
-        return 0.0
-    if isinstance(v, (int, float)):
-        return float(v)
-    s = str(v).strip().replace(",", "").replace("%", "")
-    if s in {"", "-", "--", "None", "null"}:
-        return 0.0
     try:
-        return float(s)
-    except Exception:
-        return 0.0
+        number = float(v)
+    except (TypeError, ValueError, OverflowError):
+        if not isinstance(v, str):
+            return 0.0
+        try:
+            number = float(v.replace(",", "").replace("%", ""))
+        except ValueError:
+            return 0.0
+    return number if math.isfinite(number) else 0.0
 
 
+def _market_datetime(value: dt.datetime) -> dt.datetime:
+    return value.replace(tzinfo=MARKET_TZ) if value.tzinfo is None else value.astimezone(MARKET_TZ)
 
 
-def _parse_quote_datetime(value: Any, snapshot_dt: datetime) -> tuple[datetime | None, str]:
-    if value is None:
-        return None, "missing"
+def _parse_quote_datetime(value: Any, snapshot_dt: dt.datetime) -> tuple[dt.datetime | None, str]:
     raw = str(value).strip()
     if raw in {"", "-", "--", "None", "null", "0"}:
         return None, "missing"
 
-    compact_digit_formats = {
-        14: "%Y%m%d%H%M%S",
-        12: "%Y%m%d%H%M",
-        8: "%Y%m%d",
-    }
-    if raw.isdigit() and len(raw) in compact_digit_formats:
+    if raw.isdigit() and len(raw) in _COMPACT_TIME_FORMATS:
         try:
-            return datetime.strptime(raw, compact_digit_formats[len(raw)]), "parsed_compact"
-        except Exception:
+            parsed = dt.datetime.strptime(raw, _COMPACT_TIME_FORMATS[len(raw)])
+            if parsed.strftime(_COMPACT_TIME_FORMATS[len(raw)]) == raw:
+                return parsed.replace(tzinfo=MARKET_TZ), "parsed_compact"
+        except ValueError:
             pass
+        return None, "unparseable"
+
+    if isinstance(value, (int, float)) or raw.isdigit():
+        try:
+            number = float(raw)
+            if math.isfinite(number) and number > 0:
+                seconds = number / 1000 if number > 10_000_000_000 else number
+                return dt.datetime.fromtimestamp(seconds, MARKET_TZ), "epoch"
+        except (OSError, OverflowError, ValueError):
+            pass
+        return None, "unparseable"
 
     try:
-        if isinstance(value, (int, float)) or raw.isdigit():
-            number = float(raw)
-            if number > 0:
-                if number > 10_000_000_000:
-                    number = number / 1000.0
-                return datetime.fromtimestamp(number), "epoch"
-    except Exception:
-        pass
-
-    normalized = raw.replace("T", " ").replace("/", "-")
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1]
-    normalized = normalized.split(".", 1)[0]
-    formats = [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y%m%d %H:%M:%S",
-        "%Y%m%d%H%M%S",
-        "%H:%M:%S",
-        "%H:%M",
-    ]
-    for fmt in formats:
+        return _market_datetime(dt.datetime.fromisoformat(raw.replace("/", "-"))), "parsed"
+    except ValueError:
         try:
-            parsed = datetime.strptime(normalized, fmt)
-            if fmt in {"%H:%M:%S", "%H:%M"}:
-                parsed = snapshot_dt.replace(hour=parsed.hour, minute=parsed.minute, second=parsed.second, microsecond=0)
-            return parsed, "parsed"
-        except Exception:
-            continue
-    return None, "unparseable"
+            tick = dt.time.fromisoformat(raw)
+            local = _market_datetime(snapshot_dt)
+            return _market_datetime(dt.datetime.combine(local.date(), tick, tick.tzinfo or MARKET_TZ)), "parsed"
+        except ValueError:
+            return None, "unparseable"
 
 
-def extract_quote_time(rows: list[dict[str, Any]], snapshot_dt: datetime) -> tuple[datetime | None, str | None, str]:
-    fields = ["f124", "quote_time", "quote_time_raw", "ticktime", "time", "trade_time", "update_time", "datetime"]
-    best_dt: datetime | None = None
-    best_field: str | None = None
-    invalid_reasons: list[str] = []
+def _row_quote_time(
+    row: dict[str, Any], parse: Callable[[Any], tuple[dt.datetime | None, str]],
+) -> tuple[dt.datetime | None, str | None]:
+    for field in _QUOTE_TIME_FIELDS:
+        value = row.get(field)
+        if isinstance(value, (str, int, float)) and value:
+            quote_dt, _ = parse(value)
+            if quote_dt is not None:
+                return quote_dt, field
+    return None, None
+
+
+def _quote_time_summary(
+    rows: list[dict[str, Any]], snapshot_dt: dt.datetime,
+) -> tuple[dt.datetime | None, str | None, str, int, int]:
+    @lru_cache(maxsize=64)
+    def parse(value):
+        return _parse_quote_datetime(value, snapshot_dt)
+
+    best_dt = best_field = None
+    valid_rows = same_day_rows = 0
+    market_day = snapshot_dt.date()
+    oldest_anchor = snapshot_dt - dt.timedelta(days=1)
+    invalid_note = ""
     for row in rows or []:
         if not isinstance(row, dict):
             continue
-        for field in fields:
-            if field not in row:
-                continue
-            parsed, reason = _parse_quote_datetime(row.get(field), snapshot_dt)
-            if parsed is None:
-                if reason not in {"missing", "unparseable"}:
-                    invalid_reasons.append(f"{field}:{reason}")
-                continue
-            lag = int((snapshot_dt - parsed).total_seconds())
-            if lag < 0:
-                invalid_reasons.append(f"{field}:future_quote_time")
-                continue
-            if lag > 86400:
-                invalid_reasons.append(f"{field}:lag_over_one_trading_day")
-                continue
-            if best_dt is None or parsed > best_dt:
-                best_dt = parsed
-                best_field = field
-    if best_dt is None:
-        note = "quote_time_unavailable"
-        if invalid_reasons:
-            note = "quote_time_invalid:" + ",".join(invalid_reasons[:5])
-        return None, None, note
-    return best_dt, best_field, "quote_time_ok"
+        quote_dt, field = _row_quote_time(row, parse)
+        if quote_dt is None:
+            continue
+        if quote_dt > snapshot_dt:
+            invalid_note = invalid_note or f"{field}:future_quote_time"
+            continue
+        valid_rows += 1
+        same_day_rows += quote_dt.date() == market_day
+        if quote_dt < oldest_anchor:
+            invalid_note = invalid_note or f"{field}:lag_over_one_trading_day"
+        elif best_dt is None or quote_dt > best_dt:
+            best_dt, best_field = quote_dt, field
+    if best_dt is not None:
+        note = "quote_time_ok"
+    else:
+        note = f"quote_time_invalid:{invalid_note}" if invalid_note else "quote_time_unavailable"
+    return best_dt, best_field, note, same_day_rows, valid_rows
+
+
+def extract_quote_time(rows: list[dict[str, Any]], snapshot_dt: dt.datetime) -> tuple[dt.datetime | None, str | None, str]:
+    quote_dt, field, note, _, _ = _quote_time_summary(rows, _market_datetime(snapshot_dt))
+    return quote_dt, field, note
 
 
 def classify_lag(lag: int | None) -> str:
-    if lag is None:
+    if lag is None or lag < 0:
         return "UNKNOWN"
     if lag <= 120:
         return "OK"
@@ -188,17 +204,32 @@ def classify_lag(lag: int | None) -> str:
     return "STALE"
 
 
-def build_freshness_metadata(source_name: str, rows: list[dict[str, Any]], snapshot_dt: datetime) -> dict[str, Any]:
-    quote_dt, field, note = extract_quote_time(rows, snapshot_dt)
-    lag = int((snapshot_dt - quote_dt).total_seconds()) if quote_dt else None
+def _quote_freshness(quote_dt: dt.datetime | None, snapshot_dt: dt.datetime) -> str:
+    if quote_dt is None:
+        return "UNKNOWN"
+    if quote_dt > snapshot_dt or quote_dt.date() != snapshot_dt.date():
+        return "STALE"
+    if snapshot_dt.time() >= _MARKET_CLOSE and _CLOSE_QUOTE_START <= quote_dt.time() <= _CLOSE_QUOTE_END:
+        return "OK"
+    return classify_lag(int((snapshot_dt - quote_dt).total_seconds()))
+
+
+def build_freshness_metadata(source_name: str, rows: list[dict[str, Any]], snapshot_dt: dt.datetime) -> dict[str, Any]:
+    snapshot_dt = _market_datetime(snapshot_dt)
+    quote_dt, field, note, same_day_rows, valid_rows = _quote_time_summary(rows, snapshot_dt)
+    freshness = _quote_freshness(quote_dt, snapshot_dt)
+    if same_day_rows * 5 < valid_rows * 4:
+        freshness, note = "STALE", "low_same_day_quote_coverage"
     return {
         "snapshot_time": snapshot_dt.strftime("%Y-%m-%d %H:%M:%S"),
         "source": source_name or "snapshot_fallback",
         "quote_time": quote_dt.strftime("%Y-%m-%d %H:%M:%S") if quote_dt else None,
-        "quote_lag_sec": lag,
-        "freshness_status": classify_lag(lag),
+        "quote_lag_sec": int((snapshot_dt - quote_dt).total_seconds()) if quote_dt else None,
+        "freshness_status": freshness,
         "freshness_note": note,
         "quote_time_field": field,
+        "quote_time_same_day_rows": same_day_rows,
+        "quote_time_valid_rows": valid_rows,
     }
 
 
@@ -219,24 +250,9 @@ def _attach_freshness_to_attempts(attempts: list[dict[str, Any]], source_name: s
 def _snapshot_label(snapshot_type: str) -> str:
     return "尾盘快照，不是收盘确认" if snapshot_type == "preview" else "收盘确认"
 
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, str(path))
-        dir_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _safe_read_json(path: Path, default: Any) -> Any:
@@ -255,15 +271,19 @@ def _atomic_write_text(path: Path, content: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, str(path))
-        dir_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        _sync_parent(path)
     except Exception:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
         raise
+
+
+def _sync_parent(path: Path) -> None:
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _next_available_path(path: Path) -> Path:
@@ -279,67 +299,59 @@ def _next_available_path(path: Path) -> Path:
 
 
 def _exclusive_write_json(path: Path, data: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    final_path = _next_available_path(path)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    fd = os.open(str(final_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(payload)
-        f.flush()
-        os.fsync(f.fileno())
-    dir_fd = os.open(str(final_path.parent), os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
-    return final_path
+    return _exclusive_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _exclusive_write_text(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     final_path = _next_available_path(path)
     fd = os.open(str(final_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(content)
-        f.flush()
-        os.fsync(f.fileno())
-    dir_fd = os.open(str(final_path.parent), os.O_RDONLY)
     try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        _sync_parent(final_path)
+    except Exception:
+        final_path.unlink(missing_ok=True)
+        raise
     return final_path
 
 
-def load_state_from_snapshot() -> dict[str, Any]:
-    raw = _safe_read_json(SIGNAL_PATH, {})
+def _snapshot_state(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         state = raw.get("_state")
         if isinstance(state, dict):
+            snapshot_day = raw.get("trading_day")
+            updated = state.get("last_updated")
+            if (
+                raw.get("_stale_reason") == "dual_source_failed"
+                and not isinstance(state.get("_pre_day_state"), dict)
+                and isinstance(snapshot_day, str) and isinstance(updated, str)
+                and snapshot_day and snapshot_day < updated
+            ):
+                return dict(state, last_updated=snapshot_day)
             return state
     state = _safe_read_json(STATE_PATH, {})
     return state if isinstance(state, dict) else {}
 
 
-def load_hs300_codes() -> set[str]:
-    raw = _safe_read_json(HS300_CACHE_PATH, [])
-    if isinstance(raw, list):
-        return {str(x).strip() for x in raw if str(x).strip()}
-    return set()
+def load_state_from_snapshot() -> dict[str, Any]:
+    return _snapshot_state(_safe_read_json(SIGNAL_PATH, {}))
 
 
-def _safe_float_vr(v: Any) -> float:
+@lru_cache(maxsize=8)
+def _read_hs300_codes(path: Path, mtime_ns: int, size: int) -> frozenset[str]:
+    raw = _safe_read_json(path, [])
+    return frozenset(code for x in raw if (code := str(x).strip())) if isinstance(raw, list) else frozenset()
+
+
+def load_hs300_codes() -> frozenset[str]:
     try:
-        f = float(v)
-        if f != f:
-            return 0.0
-        return max(0.0, f)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _stock_price_limit_pct(code: Any = "", name: Any = "") -> float:
-    return get_price_limit_pct(code, name)
+        stat = HS300_CACHE_PATH.stat()
+    except OSError:
+        return frozenset()
+    return _read_hs300_codes(HS300_CACHE_PATH, stat.st_mtime_ns, stat.st_size)
 
 
 def _price_pattern(change_pct: float, code: Any = "", name: Any = "") -> str:
@@ -357,22 +369,36 @@ def _safe_market_from_f13(raw_f13: Any) -> str:
     return ""
 
 
+def _quotes_by_code(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    by_code = {}
+    conflicts = set()
+    for row in rows:
+        code = row.get("code", "")
+        previous = by_code.setdefault(code, row)
+        if previous is not row and previous != row:
+            conflicts.add(code)
+    for code in conflicts:
+        del by_code[code]
+    return by_code
+
+
 def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str, Any]] | None, gate_type: str, elapsed_ms: float | None = None) -> dict[str, Any]:
-    row_count = len(rows or [])
+    unique = _quotes_by_code(rows or [])
+    row_count = len(unique)
     missing_code_or_name = 0
     positive_turnover_count = 0
     positive_volume_ratio_count = 0
     total_turnover_yi = 0.0
     shenzhen_rows = 0
-    for s in rows or []:
-        code = str(s.get("code") or "").strip()
+    for key, s in unique.items():
+        code = str(key or "").strip()
         name = str(s.get("name") or "").strip()
-        if not code or not name:
+        if len(code) != 6 or not code.isascii() or not code.isdigit() or not name:
             missing_code_or_name += 1
-        ta = float(s.get("turnover_amount", 0.0) or 0.0)
+        ta = to_float(s.get("turnover_amount"))
         if ta > 0:
             positive_turnover_count += 1
-        if float(s.get("volume_ratio", 0.0) or 0.0) > 0:
+        if to_float(s.get("volume_ratio")) > 0:
             positive_volume_ratio_count += 1
         total_turnover_yi += max(0.0, ta)
         symbol = str(s.get("symbol") or "")
@@ -415,7 +441,7 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
         "positive_turnover_coverage": round(coverage, 6),
         "positive_volume_ratio_coverage": round(volume_ratio_coverage, 6),
         "shenzhen_rows": shenzhen_rows,
-        "quality_gate_passed": bool(gate_pass),
+        "quality_gate_passed": bool(ok and gate_pass),
         "gate_profile": gate_type,
     }
     if elapsed_ms is not None:
@@ -426,8 +452,6 @@ def _build_source_attempt(source: str, ok: bool, error: str, rows: list[dict[str
 def _fetch_eastmoney_from_url(client: httpx.Client, url: str, source_name: str, follow_redirects: bool) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
     out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    partial_map: dict[str, dict[str, Any]] = {}
     page = 1
     while True:
         params = {
@@ -478,14 +502,10 @@ def _fetch_eastmoney_from_url(client: httpx.Client, url: str, source_name: str, 
                 "f124": item.get("f124"),
                 "quote_time_raw": item.get("f124"),
             }
-            partial_map[code] = base
-
-            if code in seen:
-                continue
-            seen.add(code)
             out.append(base)
         page += 1
-    return out, {"source": source_name, "map": partial_map}
+    partial_map = _quotes_by_code(out)
+    return list(partial_map.values()), {"source": source_name, "map": partial_map}
 
 
 def _get_with_retry(client: httpx.Client, url: str, *, params: dict[str, Any] | None = None, attempts: int = 3) -> httpx.Response:
@@ -504,9 +524,6 @@ def _get_with_retry(client: httpx.Client, url: str, *, params: dict[str, Any] | 
 
 
 def fetch_today_universe_sina() -> list[dict[str, Any]]:
-    """Sina HQNode full universe. Pages are fetched in parallel with
-    per-page retries; a single slow/failed page no longer kills the
-    whole snapshot (2026-12-13 stability fix)."""
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
 
     def fetch_page(page: int) -> list[dict[str, Any]]:
@@ -518,8 +535,6 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
             body = _get_with_retry(client, SINA_HQNODE_URL, params=params).json()
         return body if isinstance(body, list) else []
 
-    # A-share universe is ~5.6k rows = ~56 pages of 100. Fetch 1..64 in
-    # parallel; empty pages beyond the end are ignored.
     pages: dict[int, list[dict[str, Any]]] = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = {pool.submit(fetch_page, pg): pg for pg in range(1, 65)}
@@ -532,7 +547,6 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
                 pages[pg] = []
 
     out: list[dict[str, Any]] = []
-    seen: set[str] = set()
     for page in sorted(pages):
         for item in pages[page]:
             if not isinstance(item, dict):
@@ -540,7 +554,7 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
             code = str(item.get("code") or "").strip()
             symbol_raw = str(item.get("symbol") or "").strip().lower()
             name = str(item.get("name") or "").strip()
-            if not code or len(code) != 6 or code in seen:
+            if len(code) != 6 or not code.isascii() or not code.isdigit():
                 continue
             if symbol_raw.startswith("sh"):
                 symbol = f"SH{code}"
@@ -550,7 +564,6 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
                 symbol = f"BJ{code}"
             else:
                 symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
-            seen.add(code)
             latest_price = to_float(item.get("trade"))
             change_pct = to_float(item.get("changepercent"))
             turnover_rate = to_float(item.get("turnoverratio"))
@@ -572,9 +585,10 @@ def fetch_today_universe_sina() -> list[dict[str, Any]]:
                     "ticktime": item.get("ticktime"),
                 }
             )
-    if len(out) < 2500:
-        raise RuntimeError(f"sina universe too small: {len(out)} rows")
-    return out
+    unique = _quotes_by_code(out)
+    if len(unique) < 2500:
+        raise RuntimeError(f"sina universe too small: {len(unique)} rows")
+    return list(unique.values())
 
 
 def _tencent_symbol_from_stock(row: dict[str, Any]) -> str:
@@ -594,62 +608,62 @@ def _tencent_symbol_from_stock(row: dict[str, Any]) -> str:
 
 
 def _parse_tencent_quote_line(line: str) -> dict[str, Any] | None:
-    text = str(line or "").strip().rstrip(";")
-    if not text.startswith("v_") or "=\"" not in text:
+    text = str(line or "").lstrip()
+    if not text.startswith("v_"):
         return None
-    symbol_key = text.split("=", 1)[0][2:].strip().lower()
-    raw = text.split("=\"", 1)[1].rsplit("\"", 1)[0]
-    fields = raw.split("~")
+    start = text.find('"')
+    end = text.rfind('"')
+    if start <= 2 or end <= start or text[start - 1] != "=":
+        return None
+    fields = text[start + 1:end].split("~", 50)
     if len(fields) < 50:
         return None
-    code = str(fields[2] or "").strip()
-    name = str(fields[1] or "").strip()
-    if not code or len(code) != 6 or not name:
+    code, name = fields[2].strip(), fields[1].strip()
+    if len(code) != 6 or not code.isascii() or not code.isdigit() or not name:
         return None
-    if symbol_key.startswith("sh"):
-        symbol = f"SH{code}"
-        market = "SH"
-    elif symbol_key.startswith("sz"):
-        symbol = f"SZ{code}"
-        market = "SZ"
-    else:
+    market = text[2:4].upper()
+    if market not in ("SH", "SZ") or text[4:start - 1].strip() != code:
         return None
 
-    latest_price = to_float(fields[3])
-    change_pct = to_float(fields[32])
-    turnover_rate = to_float(fields[38])
-    turnover_amount = to_float(fields[37]) / 10000.0  # Tencent field 37 is turnover amount in 10k CNY.
-    # Tencent field 44 is circulating market cap in 100-million CNY; field 45 is total market cap.
-    float_cap = to_float(fields[44])
-    volume_ratio = to_float(fields[49])
+    price_text, change_text, amount_text = fields[3], fields[32], fields[_TENCENT_FIELD_TURNOVER_WAN]
+    rate_text, cap_text, ratio_text = fields[38], fields[_TENCENT_FIELD_FLOAT_CAP_YI], fields[49]
+    try:
+        price, change, amount = float(price_text), float(change_text), float(amount_text)
+        rate, cap, ratio = float(rate_text), float(cap_text), float(ratio_text)
+    except ValueError:
+        price, change, amount = to_float(price_text), to_float(change_text), to_float(amount_text)
+        rate, cap, ratio = to_float(rate_text), to_float(cap_text), to_float(ratio_text)
+    else:
+        if not math.isfinite(price + change + amount + rate + cap + ratio):
+            price, change, amount, rate, cap, ratio = (
+                number if math.isfinite(number) else 0.0
+                for number in (price, change, amount, rate, cap, ratio)
+            )
+
+    if abs(change) >= _MIN_LIMIT_TRIGGER:
+        pattern = price_pattern(change, ratio, code, name)
+    elif change >= 1.0 and ratio >= 2.0:
+        pattern = "放量上攻"
+    elif abs(change) < 1.0 and ratio < 0.8:
+        pattern = "缩量震荡"
+    else:
+        pattern = "震荡"
 
     return {
         "code": code,
         "name": name,
-        "symbol": symbol,
+        "symbol": market + code,
         "market": market,
-        "latest_price": latest_price,
-        "change_pct": change_pct,
-        "turnover_rate": max(turnover_rate, 0.0),
-        "float_cap": max(float_cap, 0.0),
-        "turnover_amount": max(turnover_amount, 0.0),
-        "volume_ratio": max(volume_ratio, 0.0),
-        "price_pattern": _price_pattern_v2(change_pct, volume_ratio, code, name),
+        "latest_price": price,
+        "change_pct": change,
+        "turnover_rate": rate if rate > 0 else 0.0,
+        "float_cap": cap if cap > 0 else 0.0,
+        "turnover_amount": amount / 10000.0 if amount > 0 else 0.0,
+        "volume_ratio": ratio if ratio > 0 else 0.0,
+        "price_pattern": pattern,
         "quote_time_raw": fields[30],
         "tencent_timestamp": fields[30],
-        "_field_sources": {
-            "code": "tencent_qt",
-            "name": "tencent_qt",
-            "symbol": "tencent_qt",
-            "market": "tencent_qt",
-            "latest_price": "tencent_qt",
-            "change_pct": "tencent_qt",
-            "turnover_rate": "tencent_qt",
-            "float_cap": "tencent_qt",
-            "turnover_amount": "tencent_qt",
-            "volume_ratio": "tencent_qt",
-            "price_pattern": "derived",
-        },
+        "_field_sources": _TENCENT_FIELD_SOURCES.copy(),
     }
 
 
@@ -662,33 +676,15 @@ def _generate_tencent_symbol_universe() -> list[str]:
 
 
 def fetch_tencent_snapshot_from_universe(universe_rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Tencent qt snapshot. Batches run in parallel with per-batch
-    retries and partial salvage: one timed-out batch no longer discards
-    the whole snapshot (2026-12-11 final-run failure mode). When a
-    universe is given, symbols are ordered by turnover descending so
-    the candidates that matter are repaired first."""
-    seen: set[str] = set()
-    symbols: list[str] = []
     if universe_rows is None:
-        raw_symbols = _generate_tencent_symbol_universe()
-        for symbol in raw_symbols:
-            if symbol not in seen:
-                seen.add(symbol)
-                symbols.append(symbol)
+        symbols = _generate_tencent_symbol_universe()
     else:
         ordered = sorted(
-            universe_rows,
-            key=lambda r: float(r.get("turnover_amount", 0.0) or 0.0),
+            (row for row in universe_rows if isinstance(row, dict)),
+            key=lambda row: to_float(row.get("turnover_amount")),
             reverse=True,
         )
-        for row in ordered:
-            if not isinstance(row, dict):
-                continue
-            symbol = _tencent_symbol_from_stock(row)
-            if not symbol or symbol in seen:
-                continue
-            seen.add(symbol)
-            symbols.append(symbol)
+        symbols = list(dict.fromkeys(symbol for row in ordered if (symbol := _tencent_symbol_from_stock(row))))
 
     batches = [symbols[i:i + TENCENT_BATCH_SIZE] for i in range(0, len(symbols), TENCENT_BATCH_SIZE)]
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://stockapp.finance.qq.com/"}
@@ -697,10 +693,11 @@ def fetch_tencent_snapshot_from_universe(universe_rows: list[dict[str, Any]] | N
         with httpx.Client(timeout=TENCENT_HTTP_TIMEOUT, headers=headers) as client:
             r = _get_with_retry(client, TENCENT_QT_URL + ",".join(batch))
         text = r.content.decode("gbk", errors="replace")
+        requested = set(batch)
         rows = []
         for part in text.split(";\n"):
             item = _parse_tencent_quote_line(part)
-            if item:
+            if item and item["symbol"].lower() in requested:
                 rows.append(item)
         return rows
 
@@ -714,20 +711,19 @@ def fetch_tencent_snapshot_from_universe(universe_rows: list[dict[str, Any]] | N
             except Exception as exc:  # noqa: BLE001
                 failed_batches += 1
                 log.warning("tencent_batch_failed error=%s", _safe_error_text(exc))
+    unique = _quotes_by_code(out)
     if failed_batches:
-        log.warning("tencent_partial: failed_batches=%d/%d rows=%d", failed_batches, len(batches), len(out))
-    if not out:
+        log.warning("tencent_partial: failed_batches=%d/%d rows=%d", failed_batches, len(batches), len(unique))
+    if not unique:
         raise RuntimeError("tencent snapshot empty (all batches failed)")
-    return out
+    return list(unique.values())
 
 
 def _merge_sina_with_tencent_repair(
     sina_rows: list[dict[str, Any]],
     tencent_rows: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, int], float]:
-    """Sina base (complete universe, no volume_ratio) repaired with
-    Tencent fields. Returns (rows, repair_counts, top300_vr_coverage)."""
-    tmap = {str(r.get("code") or ""): r for r in tencent_rows}
+    tmap = _quotes_by_code(tencent_rows)
     counts = {"volume_ratio": 0, "price_pattern": 0, "quote_time_raw": 0}
     out: list[dict[str, Any]] = []
     for row in sina_rows:
@@ -735,11 +731,11 @@ def _merge_sina_with_tencent_repair(
         code = str(item.get("code") or "")
         symbol = str(item.get("symbol") or "")
         item["market"] = "SH" if symbol.startswith("SH") else ("SZ" if symbol.startswith("SZ") else "")
-        field_sources = {k: "sina_hqnode" for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"]}
+        field_sources = dict.fromkeys(_QUOTE_FIELDS, "sina_hqnode")
         t = tmap.get(code)
         if t:
             vr = float(t.get("volume_ratio", 0.0) or 0.0)
-            if vr > 0:
+            if vr > 0 and to_float(item.get("volume_ratio")) <= 0:
                 item["volume_ratio"] = vr
                 field_sources["volume_ratio"] = "tencent_repair"
                 counts["volume_ratio"] += 1
@@ -747,8 +743,9 @@ def _merge_sina_with_tencent_repair(
                 item["price_pattern"] = t["price_pattern"]
                 field_sources["price_pattern"] = "tencent_repair"
                 counts["price_pattern"] += 1
-            if t.get("quote_time_raw"):
+            if t.get("quote_time_raw") and not item.get("quote_time_raw"):
                 item["quote_time_raw"] = t["quote_time_raw"]
+                field_sources["quote_time_raw"] = "tencent_repair"
                 counts["quote_time_raw"] += 1
         item["_field_sources"] = field_sources
         out.append(item)
@@ -760,11 +757,11 @@ def _merge_sina_with_tencent_repair(
 def _is_valid_field_value(field: str, value: Any) -> bool:
     if field in {"name", "market"}:
         return isinstance(value, str) and bool(value.strip())
-    if field == "volume_ratio":
-        return float(value or 0.0) > 0.0
-    if field in {"turnover_amount", "turnover_rate", "float_cap", "latest_price", "change_pct"}:
-        return float(value or 0.0) != 0.0
-    return value is not None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return math.isfinite(number) and (field == "change_pct" or number > 0)
 
 
 def _repair_fallback_with_partial(
@@ -790,11 +787,7 @@ def _repair_fallback_with_partial(
         item = dict(row)
         code = str(item.get("code") or "").strip()
         partial = eastmoney_partial_map.get(code) if code else None
-        field_sources = dict(item.get("_field_sources", {}))
-        if not field_sources:
-            for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"]:
-                if k in item:
-                    field_sources[k] = "fallback"
+        field_sources = dict(item.get("_field_sources") or {key: "fallback" for key in _QUOTE_FIELDS if key in item})
 
         if partial:
             partial_market = "SH" if str(partial.get("symbol", "")).startswith("SH") else ("SZ" if str(partial.get("symbol", "")).startswith("SZ") else "")
@@ -821,29 +814,10 @@ def _repair_fallback_with_partial(
 
 
 def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], dict[str, Any] | None, dict[str, int]]:
-    """Stable multi-source snapshot (2026-12-13 rework).
-
-    Order, designed so no single source failure degrades scoring:
-    1. Sina HQNode universe (parallel pages + retries) as the base.
-    2. Tencent qt targeted at that universe (parallel batches +
-       retries + partial salvage, turnover-priority order).
-       - Tencent coverage >=95% of universe and volume-ratio
-         coverage >=80%  -> pure Tencent snapshot (NORMAL).
-       - Otherwise merge: Sina base + Tencent repair of
-         volume_ratio/price_pattern/quote_time. If the top-300 by
-         turnover have >=90% volume-ratio coverage, candidate
-         scoring is complete -> merged snapshot (NORMAL).
-    3. Eastmoney push2/push2delay (currently 502 via local egress;
-       kept as an extra repair source if it recovers).
-    4. Sina alone (DEGRADED: no volume_ratio).
-    5. Tencent generated-universe sweep (last resort, no Sina base).
-    6. Empty -> caller emits stale WAIT fallback (no trading signal).
-    """
     attempts: list[dict[str, Any]] = []
     eastmoney_partial: dict[str, Any] | None = None
     sina_rows: list[dict[str, Any]] = []
 
-    # 1) Sina base universe
     started = time.monotonic()
     try:
         sina_rows = fetch_today_universe_sina()
@@ -858,15 +832,18 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
         attempts.append(_build_source_attempt("sina_hqnode", False, _safe_error_text(exc), [], "degraded", elapsed_ms=elapsed_ms))
         log.warning("herd_sina_universe_failed error=%s", _safe_error_text(exc))
 
-    # 2) Tencent targeted at the Sina universe
     if sina_rows:
         started = time.monotonic()
         try:
-            tencent_rows = fetch_tencent_snapshot_from_universe(sina_rows)
+            sina_codes = {row["code"] for row in sina_rows}
+            tencent_rows = [
+                row for code, row in _quotes_by_code(fetch_tencent_snapshot_from_universe(sina_rows)).items()
+                if code in sina_codes
+            ]
             elapsed_ms = (time.monotonic() - started) * 1000.0
             attempt = _build_source_attempt("tencent_qt_sina_universe", True, "", tencent_rows, "tencent", elapsed_ms=elapsed_ms)
             attempts.append(attempt)
-            coverage = len(tencent_rows) / len(sina_rows) if sina_rows else 0.0
+            coverage = len(tencent_rows) / len(sina_codes)
             if attempt["quality_gate_passed"] and coverage >= 0.95:
                 log.info("herd_source=tencent_qt_sina_universe count=%d coverage=%.3f", len(tencent_rows), coverage)
                 return tencent_rows, "tencent_qt_sina_universe", attempts, eastmoney_partial, {}
@@ -887,7 +864,6 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
             attempts.append(_build_source_attempt("tencent_qt_sina_universe", False, _safe_error_text(exc), [], "tencent", elapsed_ms=elapsed_ms))
             log.warning("herd_tencent_targeted_failed error=%s", _safe_error_text(exc))
 
-    # 3) Eastmoney (extra source / repair)
     with httpx.Client(timeout=EASTMONEY_HTTP_TIMEOUT, headers=EASTMONEY_HEADERS) as client:
         ordered = [
             ("eastmoney_push2delay", EASTMONEY_URL_PUSH2_DELAY, False),
@@ -905,7 +881,7 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
                 if attempt["quality_gate_passed"]:
                     for s in stocks:
                         s["market"] = "SH" if str(s.get("symbol", "")).startswith("SH") else "SZ"
-                        s["_field_sources"] = {k: source_name for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"]}
+                        s["_field_sources"] = dict.fromkeys(_QUOTE_FIELDS, source_name)
                     log.info("herd_source=%s count=%d", source_name, len(stocks))
                     return stocks, source_name, attempts, eastmoney_partial, {}
                 log.warning("herd_source_gate_failed: source=%s row_count=%s", source_name, attempt.get("row_count"))
@@ -915,7 +891,6 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
                 attempts.append(_build_source_attempt(source_name, False, err, [], "eastmoney", elapsed_ms=elapsed_ms))
                 log.warning("herd_source_exception: source=%s elapsed_ms=%.0f error=%s", source_name, elapsed_ms, err)
 
-    # 4) Sina base alone (possibly with partial Tencent repairs)
     if sina_rows:
         repaired, repair_counts = _repair_fallback_with_partial(
             sina_rows, (eastmoney_partial or {}).get("map") if eastmoney_partial else None
@@ -924,14 +899,14 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
             symbol = str(s.get("symbol") or "")
             if not s.get("market"):
                 s["market"] = "SH" if symbol.startswith("SH") else ("SZ" if symbol.startswith("SZ") else "")
-            s.setdefault("_field_sources", {k: "fallback" for k in ["code", "name", "symbol", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market"] if k in s})
+            if "_field_sources" not in s:
+                s["_field_sources"] = {key: "fallback" for key in _QUOTE_FIELDS if key in s}
         attempt = _build_source_attempt("sina_hqnode", True, "", repaired, "degraded")
         attempts.append(attempt)
         if attempt["quality_gate_passed"]:
             log.warning("herd_source=sina_hqnode degraded_fallback count=%d", len(repaired))
             return repaired, "sina_hqnode", attempts, eastmoney_partial, repair_counts
 
-    # 5) Tencent generated-universe sweep (no Sina base available)
     started = time.monotonic()
     try:
         tencent_rows = fetch_tencent_snapshot_from_universe()
@@ -950,33 +925,30 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
     return [], "", attempts, eastmoney_partial, {}
 
 
-def _percentile(values: list[float], q: float) -> float:
-    if not values:
+def _percentile(ordered: list[float], q: float) -> float:
+    if not ordered:
         return 0.0
-    x = sorted(float(v) for v in values if math.isfinite(float(v)))
-    if not x:
-        return 0.0
-    q = min(100.0, max(0.0, q))
-    if len(x) == 1:
-        return x[0]
-    pos = (len(x) - 1) * (q / 100.0)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
-    if lo == hi:
-        return x[lo]
-    return x[lo] * (hi - pos) + x[hi] * (pos - lo)
+    pos = (len(ordered) - 1) * (q / 100.0)
+    lo = int(pos)
+    fraction = pos - lo
+    if not fraction:
+        return ordered[lo]
+    return ordered[lo] * (1 - fraction) + ordered[lo + 1] * fraction
 
 
-def compute_market_context(all_stocks: list[dict[str, Any]], hs300_codes: set[str]) -> dict[str, Any]:
-    turnover_all = [float(s.get("turnover_amount", 0.0) or 0.0) for s in all_stocks]
-    total_turnover_yi = sum(max(0.0, x) for x in turnover_all)
-
-    non_hs = [float(s.get("turnover_amount", 0.0) or 0.0) for s in all_stocks if str(s.get("code") or "") not in hs300_codes]
-    base = non_hs if non_hs else turnover_all
-
-    p99 = _percentile(base, 99.0)
-    p995 = _percentile(base, 99.5)
-    p998 = _percentile(base, 99.8)
+def compute_market_context(all_stocks: list[dict[str, Any]], hs300_codes: set[str] | frozenset[str]) -> dict[str, Any]:
+    turnover_all = []
+    non_hs = []
+    for stock in all_stocks:
+        amount = to_float(stock.get("turnover_amount"))
+        if amount > 0:
+            turnover_all.append(amount)
+            if stock.get("code") not in hs300_codes:
+                non_hs.append(amount)
+    total_turnover_yi = sum(turnover_all)
+    base = non_hs or turnover_all
+    base.sort()
+    p99, p995, p998 = (_percentile(base, q) for q in (99.0, 99.5, 99.8))
 
     layer1_threshold = max(60.0, min(180.0, max(total_turnover_yi * 0.003, p995)))
 
@@ -996,70 +968,48 @@ def build_dual_failure_fallback(
     source_attempts: list[dict[str, Any]],
     data_quality: dict[str, Any],
 ) -> dict[str, Any]:
-    stale_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    stale_at = dt.datetime.now(MARKET_TZ).strftime("%Y-%m-%d %H:%M:%S")
     prev = _safe_read_json(SIGNAL_PATH, {})
 
+    market_context = {
+        "total_turnover_yi": 0.0,
+        "p99_turnover_yi": 0.0,
+        "p995_turnover_yi": 0.0,
+        "p998_turnover_yi": 0.0,
+        "layer1_threshold_yi": 60.0,
+        "distribution_base": "all_stock_fallback",
+    }
     if isinstance(prev, dict) and prev:
         fallback = dict(prev)
-        fallback["_stale"] = True
-        fallback["_stale_reason"] = "dual_source_failed"
-        fallback["_stale_at"] = stale_at
-        fallback["_source"] = "snapshot_fallback"
-        fallback["_source_attempts"] = source_attempts
-        fallback["generated_at"] = stale_at
+        fallback.setdefault("prev_signal_before_stale", fallback.get("signal", "WAIT"))
         fallback["date"] = str(fallback.get("date", today) or today)
         fallback["trading_day"] = str(fallback.get("trading_day", today) or today)
-        fallback["_state"] = state_out
-        fallback["data_quality"] = data_quality
-        fallback.setdefault("market_context", {
-            "total_turnover_yi": 0.0,
-            "p99_turnover_yi": 0.0,
-            "p995_turnover_yi": 0.0,
-            "p998_turnover_yi": 0.0,
-            "layer1_threshold_yi": 60.0,
-            "distribution_base": "all_stock_fallback",
-        })
-        return fallback
-
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "date": today,
-        "trading_day": today,
-        "signal_id": str(uuid.uuid4())[:8],
-        "generated_at": stale_at,
-        "signal": "WAIT",
-        "holding": [],
-        "prev_holding": [],
-        "layer2_candidates": [],
-        "uniqueness": {
-            "status": "no_candidates",
-            "ratio": None,
-            "top1": None,
-            "top1_name": "",
-            "top1_amount": 0.0,
-            "top2": None,
-            "top2_name": "",
-            "top2_amount": 0.0,
-            "passed_count": 0,
-        },
-        "prev_signal": "WAIT",
-        "strategy_version": "V3",
-        "_stale": True,
-        "_stale_reason": "dual_source_failed_no_snapshot",
-        "_stale_at": stale_at,
-        "_source": "snapshot_fallback",
-        "_source_attempts": source_attempts,
-        "_state": state_out,
-        "market_context": {
-            "total_turnover_yi": 0.0,
-            "p99_turnover_yi": 0.0,
-            "p995_turnover_yi": 0.0,
-            "p998_turnover_yi": 0.0,
-            "layer1_threshold_yi": 60.0,
-            "distribution_base": "all_stock_fallback",
-        },
-        "data_quality": data_quality,
-    }
+    else:
+        fallback = {
+            "date": today,
+            "trading_day": today,
+            "signal_id": str(uuid.uuid4())[:8],
+            "holding": [],
+            "prev_holding": [],
+            "layer2_candidates": [],
+            "uniqueness": apply_uniqueness([]),
+            "prev_signal": "WAIT",
+            "strategy_version": "V3",
+        }
+    fallback.setdefault("market_context", market_context)
+    fallback.update(
+        schema_version=SCHEMA_VERSION,
+        generated_at=stale_at,
+        signal="WAIT",
+        _stale=True,
+        _stale_reason="dual_source_failed" if prev and isinstance(prev, dict) else "dual_source_failed_no_snapshot",
+        _stale_at=stale_at,
+        _source="snapshot_fallback",
+        _source_attempts=source_attempts,
+        _state=state_out,
+        data_quality=data_quality,
+    )
+    return fallback
 
 
 def _core_memory_age_band(age: int) -> str:
@@ -1090,9 +1040,9 @@ def _normalize_core_memory(raw: Any, current_day_index: int) -> dict[str, dict[s
             continue
         try:
             last_seen_day = int(item.get("last_seen_day_index"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        if current_day_index > 0 and current_day_index - last_seen_day > CORE_MEMORY_WINDOW_DAYS:
+        if not 0 <= current_day_index - last_seen_day <= CORE_MEMORY_WINDOW_DAYS:
             continue
         out[code_s] = dict(item, code=code_s, last_seen_day_index=last_seen_day)
     return out
@@ -1127,8 +1077,8 @@ def _remember_core_event(
     ):
         return
 
-    latest_price = float(stock.get("latest_price", 0.0) or 0.0)
-    turnover_amount = float(stock.get("turnover_amount", 0.0) or 0.0)
+    latest_price = to_float(stock.get("latest_price"))
+    turnover_amount = to_float(stock.get("turnover_amount"))
     amount_ratio = turnover_amount / layer1_threshold if layer1_threshold > 0 else 0.0
     memory[code] = {
         "code": code,
@@ -1140,7 +1090,7 @@ def _remember_core_event(
         "last_score": int(stock.get("score", 0) or 0),
         "last_turnover_amount": round(turnover_amount, 2),
         "last_amount_ratio": round(amount_ratio, 4),
-        "last_change_pct": round(float(stock.get("change_pct", 0.0) or 0.0), 2),
+        "last_change_pct": round(to_float(stock.get("change_pct")), 2),
     }
 
 
@@ -1152,16 +1102,16 @@ def _bootstrap_core_memory_from_signals(current_day_index: int) -> dict[str, dic
 
     for path in sorted(signal_dir.glob("*/latest.json"), key=lambda p: p.parent.name):
         raw = _safe_read_json(path, {})
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or raw.get("_stale") or raw.get("stale") or raw.get("snapshot_type") == "preview":
             continue
         state = raw.get("_state") if isinstance(raw.get("_state"), dict) else {}
         try:
             signal_day_index = int(state.get("day_index"))
         except (TypeError, ValueError):
             continue
-        if current_day_index > 0 and signal_day_index > current_day_index:
+        if signal_day_index > current_day_index:
             continue
-        if current_day_index > 0 and current_day_index - signal_day_index > CORE_MEMORY_WINDOW_DAYS:
+        if current_day_index - signal_day_index > CORE_MEMORY_WINDOW_DAYS:
             continue
         today = str(raw.get("date") or raw.get("trading_day") or path.parent.name)
         market_context = raw.get("market_context") if isinstance(raw.get("market_context"), dict) else {}
@@ -1211,14 +1161,14 @@ def _core_memory_adjustment(
     if age <= 0 or age > CORE_MEMORY_WINDOW_DAYS:
         return {"adjustment": 0, "reason": "memory_out_of_window", "memory": None}
 
-    latest_price = float(stock.get("latest_price", 0.0) or 0.0)
-    last_close = float(memory_item.get("last_seen_close", 0.0) or 0.0)
+    latest_price = to_float(stock.get("latest_price"))
+    last_close = to_float(memory_item.get("last_seen_close"))
     since_memory_ret = None
     if latest_price > 0 and last_close > 0:
         since_memory_ret = (latest_price / last_close - 1.0) * 100.0
 
-    change_pct = float(stock.get("change_pct", 0.0) or 0.0)
-    turnover_amount = float(stock.get("turnover_amount", 0.0) or 0.0)
+    change_pct = to_float(stock.get("change_pct"))
+    turnover_amount = to_float(stock.get("turnover_amount"))
     amount_ratio = turnover_amount / layer1_threshold if layer1_threshold > 0 else 0.0
     band = _core_memory_age_band(age)
 
@@ -1270,13 +1220,13 @@ def score_stock(
     layer1_threshold: float = 60.0,
 ) -> dict[str, Any]:
     code = stock.get("code", "")
-    tr = float(stock.get("turnover_rate", 0.0) or 0.0)
-    cap = float(stock.get("float_cap", 0.0) or 0.0)
-    vr = float(stock.get("volume_ratio", 0.0) or 0.0)
+    tr = to_float(stock.get("turnover_rate"))
+    cap = to_float(stock.get("float_cap"))
+    vr = to_float(stock.get("volume_ratio"))
     pattern = stock.get("price_pattern", "震荡")
 
     tr_score = 30 if tr >= 20 else (24 if tr >= 10 else (18 if tr >= 5 else 8))
-    cap_score = 25 if cap <= 500 else (18 if cap <= 1000 else 10)
+    cap_score = 0 if cap <= 0 else (25 if cap <= 500 else (18 if cap <= 1000 else 10))
     vr_score = 30 if vr >= 3 else (24 if vr >= 2 else (18 if vr >= 1.5 else 8))
     pp_score = {
         "涨停": 5,
@@ -1327,12 +1277,12 @@ def _serialize_signal_stock(stock: dict[str, Any]) -> dict[str, Any]:
     return {
         "code": stock.get("code", ""),
         "name": stock.get("name", ""),
-        "latest_price": round(float(stock.get("latest_price", 0.0) or 0.0), 3),
-        "turnover_amount": round(float(stock.get("turnover_amount", 0.0) or 0.0), 2),
-        "turnover_rate": round(float(stock.get("turnover_rate", 0.0) or 0.0), 2),
-        "float_cap": round(float(stock.get("float_cap", 0.0) or 0.0), 2),
-        "volume_ratio": round(float(stock.get("volume_ratio", 0.0) or 0.0), 2),
-        "change_pct": round(float(stock.get("change_pct", 0.0) or 0.0), 2),
+        "latest_price": round(to_float(stock.get("latest_price")), 3),
+        "turnover_amount": round(to_float(stock.get("turnover_amount")), 2),
+        "turnover_rate": round(to_float(stock.get("turnover_rate")), 2),
+        "float_cap": round(to_float(stock.get("float_cap")), 2),
+        "volume_ratio": round(to_float(stock.get("volume_ratio")), 2),
+        "change_pct": round(to_float(stock.get("change_pct")), 2),
         "price_pattern": stock.get("price_pattern", ""),
         "market": stock.get("market", ""),
         "score": int(stock.get("score", 0) or 0),
@@ -1359,7 +1309,7 @@ def apply_uniqueness(scored: list[dict[str, Any]]) -> dict[str, Any]:
             "passed_count": 0,
         }
 
-    ranked = sorted(scored, key=lambda x: x.get("turnover_amount", 0.0), reverse=True)
+    ranked = nlargest(2, scored, key=_candidate_turnover)
     top1 = ranked[0]
     top2 = ranked[1] if len(ranked) > 1 else None
     a1 = float(top1.get("turnover_amount", 0.0) or 0.0)
@@ -1393,19 +1343,12 @@ def apply_uniqueness(scored: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _finite_number(value: Any) -> float:
-    number = to_float(value)
-    if not math.isfinite(number):
-        return 0.0
-    return number
-
-
 def _candidate_score(stock: dict[str, Any]) -> int:
-    return int(_finite_number(stock.get("score", 0)))
+    return int(to_float(stock.get("score")))
 
 
 def _candidate_turnover(stock: dict[str, Any]) -> float:
-    return _finite_number(stock.get("turnover_amount", 0.0))
+    return to_float(stock.get("turnover_amount"))
 
 
 def _is_weak_price_pattern(stock: dict[str, Any]) -> bool:
@@ -1416,27 +1359,20 @@ def select_score_led_candidate(scored: list[dict[str, Any]]) -> dict[str, Any] |
     if not scored:
         return None
 
-    by_score = sorted(scored, key=lambda x: (_candidate_score(x), _candidate_turnover(x)), reverse=True)
-    selected = by_score[0]
-    selected_score = _candidate_score(selected)
-    selected_turnover = _candidate_turnover(selected)
+    ranks = [(stock, _candidate_score(stock), _candidate_turnover(stock)) for stock in scored]
+    selected, selected_score, selected_turnover = max(ranks, key=lambda row: (row[1], row[2]))
 
-    near_score = [s for s in by_score if selected_score - _candidate_score(s) <= SCORE_TIE_GAP]
-    turnover_leader = max(near_score, key=_candidate_turnover)
-    if turnover_leader is not selected:
-        leader_turnover = _candidate_turnover(turnover_leader)
-        if selected_turnover > 0 and leader_turnover >= selected_turnover * TIE_TURNOVER_RATIO:
-            selected = turnover_leader
-            selected_score = _candidate_score(selected)
-            selected_turnover = _candidate_turnover(selected)
+    near_score = (row for row in ranks if selected_score - row[1] <= SCORE_TIE_GAP)
+    turnover_leader, _, leader_turnover = max(near_score, key=lambda row: (row[2], row[1]))
+    if selected_turnover > 0 and leader_turnover / selected_turnover >= TIE_TURNOVER_RATIO:
+        selected, selected_turnover = turnover_leader, leader_turnover
 
-    amount_leader = max(scored, key=_candidate_turnover)
-    amount_turnover = _candidate_turnover(amount_leader)
+    amount_leader, amount_score, amount_turnover = max(ranks, key=lambda row: row[2])
     if (
         amount_leader is not selected
         and selected_turnover > 0
-        and amount_turnover >= selected_turnover * EXTREME_TURNOVER_RATIO
-        and _candidate_score(amount_leader) >= SCORE_THRESHOLD
+        and amount_turnover / selected_turnover >= EXTREME_TURNOVER_RATIO
+        and amount_score >= SCORE_THRESHOLD
         and not _is_weak_price_pattern(amount_leader)
     ):
         selected = amount_leader
@@ -1472,9 +1408,8 @@ def determine_signal(
     if not holding:
         return "ENTRY", [selected_code]
 
-    candidates_by_code = {str(s.get("code") or "").strip(): s for s in scored if str(s.get("code") or "").strip()}
     current = holding[0]
-    current_candidate = candidates_by_code.get(current)
+    current_candidate = next((stock for stock in reversed(scored) if str(stock.get("code") or "").strip() == current), None)
 
     if current_candidate is not None:
         if selected_code == current:
@@ -1487,7 +1422,7 @@ def determine_signal(
         can_switch = (
             selected_score >= current_score + SWITCH_SCORE_ADVANTAGE
             and current_turnover > 0
-            and selected_turnover >= current_turnover * SWITCH_TURNOVER_RATIO
+            and selected_turnover / current_turnover >= SWITCH_TURNOVER_RATIO
         )
         if not can_switch:
             return "HOLD", holding
@@ -1556,6 +1491,14 @@ def _load_memory_cautions(codes: list[str]) -> list[dict[str, Any]]:
     return out[:20]
 
 
+def _display_signal(signal_data: dict[str, Any]) -> str:
+    if signal_data.get("snapshot_type") == "preview" and not signal_data.get("_stale"):
+        state = signal_data.get("_state")
+        if isinstance(state, dict) and state.get("prev_signal"):
+            return str(state["prev_signal"])
+    return str(signal_data.get("signal", "WAIT"))
+
+
 def build_markdown_report(signal_data: dict[str, Any]) -> str:
     def _zh_bool(value: Any) -> str:
         return "是" if bool(value) else "否"
@@ -1564,9 +1507,12 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
         raw = str(value or "WAIT")
         return {
             "BUY": "买入",
+            "ENTRY": "建仓",
             "HOLD": "持有",
             "WAIT": "等待",
             "SELL": "卖出",
+            "SWITCH": "换仓",
+            "EXIT_ALL": "清仓",
             "EXIT_WARNING": "退出预警",
             "ENTER_WARNING": "进入预警",
         }.get(raw, raw)
@@ -1577,7 +1523,9 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
             "chaos": "分散/混沌",
             "single_candidate": "单候选/无可比对象",
             "unique": "单一龙头突出",
+            "strong": "强集中",
             "normal": "正常",
+            "no_candidates": "无候选",
             "none": "无",
         }.get(raw, raw)
 
@@ -1616,7 +1564,7 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     degraded = bool(dq.get("degraded_mode"))
     run_state = "STALE" if stale else ("DEGRADED" if degraded else "NORMAL")
     run_state_cn = {"NORMAL": "正常", "DEGRADED": "降级", "STALE": "过期"}.get(run_state, run_state)
-    signal_raw = str(signal_data.get("signal", "WAIT"))
+    signal_raw = _display_signal(signal_data)
 
     snapshot_type = str(signal_data.get("snapshot_type") or "final")
     snapshot_label = str(signal_data.get("snapshot_label") or _snapshot_label(snapshot_type))
@@ -1635,7 +1583,7 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     lines.append(f"- 当前持仓: {', '.join(signal_data.get('holding', []) or []) or '无'}")
     lines.append(f"- 数据源: {source_display}")
     if snapshot_type == "preview":
-        lines.append("- 注意: 这是尾盘快照，不是收盘确认；人工决策需结合最后10分钟盘口。")
+        lines.append("- 注意: 人工决策需结合最后10分钟盘口。")
     lines.append("")
 
     lines.append("## 数据新鲜度")
@@ -1646,6 +1594,8 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     lines.append(f"- 行情延迟 quote_lag_sec: {signal_data.get('quote_lag_sec') if signal_data.get('quote_lag_sec') is not None else 'UNKNOWN'}")
     lines.append(f"- 新鲜度状态 freshness_status: {signal_data.get('freshness_status', 'UNKNOWN')}")
     lines.append(f"- 新鲜度说明 freshness_note: {signal_data.get('freshness_note', '')}")
+    if "quote_time_valid_rows" in signal_data:
+        lines.append(f"- 当日/有效报价时间: {signal_data.get('quote_time_same_day_rows', 0)}/{signal_data['quote_time_valid_rows']}")
     lines.append("")
 
     lines.append("## 市场环境")
@@ -1737,7 +1687,8 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
     uni = dict(signal_data.get("uniqueness", {}))
     lines.append(f"- 唯一性状态: {_zh_uniqueness(uni.get('status', ''))}")
     lines.append(f"- 第一候选: {uni.get('top1_name', '')}({uni.get('top1', '')}) 成交额={uni.get('top1_amount', 0.0)}亿")
-    lines.append(f"- 集中度比例: {uni.get('ratio', 'N/A')}")
+    ratio = uni.get("ratio")
+    lines.append(f"- 集中度比例: {ratio if ratio is not None else 'N/A'}")
     lines.append("")
 
     lines.append("## 记忆风险提示")
@@ -1764,7 +1715,7 @@ def build_markdown_report(signal_data: dict[str, Any]) -> str:
 
 
 def _build_telegram_caption(signal_data: dict[str, Any]) -> str:
-    sig = str(signal_data.get("signal", "WAIT"))
+    sig = _display_signal(signal_data)
     snapshot_type = str(signal_data.get("snapshot_type") or "final").upper()
     snapshot_label = str(signal_data.get("snapshot_label") or _snapshot_label(str(signal_data.get("snapshot_type") or "final")))
     freshness_status = str(signal_data.get("freshness_status") or "UNKNOWN")
@@ -1988,8 +1939,8 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
     if output_profile not in {"preview", "final"}:
         raise ValueError(f"invalid output_profile={output_profile}")
 
-    now = datetime.now()
-    day = now.strftime("%Y-%m-%d")
+    now = dt.datetime.now(MARKET_TZ)
+    day = str(signal_data.get("snapshot_time") or now.date().isoformat())[:10]
     hhmmss = now.strftime("%H%M%S")
     safe_id = _sanitize_token_for_filename(str(signal_data.get("signal_id") or ""))
 
@@ -2037,32 +1988,69 @@ def _finalize_signal_outputs(signal_data: dict[str, Any], cfg: dict[str, Any], o
     return signal_data
 
 
+def _day_baseline(state: dict[str, Any], cached: dict[str, Any], today: str) -> dict[str, Any]:
+    if state.get("last_updated") != today:
+        return state
+    day_index = int(state.get("day_index", 0) or 0)
+    before = state.get("_pre_day_state")
+    required_types = {
+        "last_updated": str, "holding": list, "prev_signal": str, "last_exit": dict,
+        "recent_l2_history": list, "day_index": int, "core_memory": dict,
+    }
+    if (
+        isinstance(before, dict)
+        and all(isinstance(before.get(key), kind) for key, kind in required_types.items())
+        and before["last_updated"] < today
+        and before["day_index"] == day_index - 1
+    ):
+        return before
+
+    # Legacy same-day snapshots can recover the prior holding and warning, but may have replaced prior memory events.
+    history = state.get("recent_l2_history")
+    last_exit = state.get("last_exit")
+    return {
+        "last_updated": "",
+        "holding": cached.get("prev_holding", state.get("holding")),
+        "prev_signal": cached.get("prev_signal", "HOLD"),
+        "last_exit": {code: index for code, index in last_exit.items() if to_float(index) < day_index}
+        if isinstance(last_exit, dict) else {},
+        "recent_l2_history": history[:-1] if isinstance(history, list) else [],
+        "day_index": max(0, day_index - 1),
+        "core_memory": state.get("core_memory"),
+    }
+
+
 def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, Any]:
     if snapshot_type not in {"preview", "final"}:
         raise ValueError(f"invalid snapshot_type={snapshot_type}")
     cfg = load_runtime_config()
-    today = datetime.now().strftime("%Y-%m-%d")
-
     with open(LOCK_PATH, "w", encoding="utf-8") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
 
-        state = load_state_from_snapshot()
-        if snapshot_type == "final" and not force and state.get("last_updated") == today and SIGNAL_PATH.exists():
-            return _safe_read_json(SIGNAL_PATH, {})
-
-        holding = list(state.get("holding", [])) if isinstance(state.get("holding"), list) else []
-        prev_signal = str(state.get("prev_signal", "WAIT"))
-        last_exit = dict(state.get("last_exit", {})) if isinstance(state.get("last_exit"), dict) else {}
-        recent_l2_history = state.get("recent_l2_history", [])
-        if not isinstance(recent_l2_history, list):
-            recent_l2_history = []
-        day_index_raw = int(state.get("day_index", 0) or 0)
-        day_index = day_index_raw + 1
-        core_memory = _bootstrap_core_memory_from_signals(day_index_raw)
-        core_memory.update(_normalize_core_memory(state.get("core_memory"), day_index_raw))
+        today = dt.datetime.now(MARKET_TZ).date().isoformat()
+        cached = _safe_read_json(SIGNAL_PATH, {})
+        if not isinstance(cached, dict):
+            cached = {}
+        state = _snapshot_state(cached)
+        cached_quality = cached.get("data_quality", {})
+        if (
+            snapshot_type == "final" and not force and state.get("last_updated") == today
+            and cached.get("snapshot_type", "final") == "final"
+            and cached.get("trading_day") == today
+            and not (cached.get("_stale") or cached.get("stale"))
+            and cached.get("freshness_status") != "STALE"
+            and isinstance(cached_quality, dict) and cached_quality.get("quality_gate_passed", True)
+        ):
+            if _safe_read_json(STATE_PATH, None) != state:
+                _atomic_write_json(STATE_PATH, state)
+            return cached
 
         all_stocks, source_name, source_attempts, eastmoney_partial, repair_counts = fetch_market_snapshot_with_fallback()
-        snapshot_dt = datetime.now()
+        snapshot_dt = dt.datetime.now(MARKET_TZ)
+        today = snapshot_dt.date().isoformat()
+        all_stocks_by_code = _quotes_by_code(all_stocks)
+        if len(all_stocks_by_code) != len(all_stocks):
+            all_stocks = list(all_stocks_by_code.values())
         freshness_metadata = build_freshness_metadata(source_name or "snapshot_fallback", all_stocks, snapshot_dt)
         source_attempts = _attach_freshness_to_attempts(source_attempts, source_name, freshness_metadata)
         snapshot_fields = {
@@ -2072,7 +2060,7 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
         }
 
         accepted_attempt = next(
-            (a for a in source_attempts if a.get("source") == source_name and a.get("quality_gate_passed")),
+            (a for a in reversed(source_attempts) if a.get("source") == source_name and a.get("quality_gate_passed")),
             {},
         )
         data_quality = {
@@ -2087,31 +2075,51 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             "eastmoney_partial_available": bool(eastmoney_partial and eastmoney_partial.get("map")),
         }
 
-        stale_state = {
-            "last_updated": today,
+        notify_pending = {"ok": False, "skipped": False, "reason": "not_sent_yet"}
+
+        def finish_fallback(reason: str | None = None) -> dict[str, Any]:
+            stale_state = dict(state, last_updated=str(state.get("last_updated", "")))
+            fallback = build_dual_failure_fallback(today, stale_state, source_attempts, data_quality)
+            fallback.update(snapshot_fields, notify_status=notify_pending)
+            if reason:
+                fallback["_stale_reason"] = reason
+            return _finalize_signal_outputs(fallback, cfg, output_profile=snapshot_type)
+
+        if not all_stocks or not accepted_attempt:
+            return finish_fallback()
+        if snapshot_fields["freshness_status"] == "STALE":
+            return finish_fallback("stale_quote_time")
+
+        baseline = _day_baseline(state, cached, today)
+        holding = list(baseline["holding"]) if isinstance(baseline.get("holding"), list) else []
+        prev_signal = str(baseline.get("prev_signal", "WAIT"))
+        last_exit = baseline.get("last_exit")
+        last_exit = dict(last_exit) if isinstance(last_exit, dict) else {}
+        recent_l2_history = baseline.get("recent_l2_history")
+        if not isinstance(recent_l2_history, list):
+            recent_l2_history = []
+        day_index_raw = int(baseline.get("day_index", 0) or 0)
+        day_index = day_index_raw + 1
+        core_memory = _normalize_core_memory(baseline.get("core_memory"), day_index_raw)
+        if not core_memory and baseline is not state.get("_pre_day_state"):
+            core_memory = _bootstrap_core_memory_from_signals(day_index_raw)
+        pre_day_state = {
+            "last_updated": str(baseline.get("last_updated", "") or ""),
             "holding": holding,
             "prev_signal": prev_signal,
-            "last_exit": last_exit,
+            "last_exit": last_exit.copy(),
             "recent_l2_history": recent_l2_history,
             "day_index": day_index_raw,
-            "core_memory": core_memory,
+            "core_memory": core_memory.copy(),
         }
-
-        if not all_stocks:
-            signal_data = build_dual_failure_fallback(today=today, state_out=stale_state, source_attempts=source_attempts, data_quality=data_quality)
-            signal_data["schema_version"] = SCHEMA_VERSION
-            signal_data.update(snapshot_fields)
-            signal_data["notify_status"] = {"ok": False, "skipped": False, "reason": "not_sent_yet"}
-            return _finalize_signal_outputs(signal_data, cfg, output_profile=snapshot_type)
 
         hs300_codes = load_hs300_codes()
         market_context = compute_market_context(all_stocks, hs300_codes)
         layer1_threshold = float(market_context.get("layer1_threshold_yi", 60.0) or 60.0)
-        all_stocks_by_code = {str(s.get("code") or "").strip(): s for s in all_stocks if str(s.get("code") or "").strip()}
-
         layer1 = [
             s for s in all_stocks
-            if float(s.get("turnover_amount", 0.0) or 0.0) >= layer1_threshold and s.get("code") not in hs300_codes
+            if to_float(s.get("turnover_amount")) >= layer1_threshold
+            and s.get("code") not in hs300_codes and to_float(s.get("latest_price")) > 0
         ]
 
         recent_l2_counts: dict[str, int] = {}
@@ -2136,18 +2144,20 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
                 scored.append(rs)
 
         uni = apply_uniqueness(scored)
-        scored_codes = {str(s.get("code") or "").strip() for s in scored if str(s.get("code") or "").strip()}
+        scored_codes = {s["code"] for s in scored}
         core_watchlist = []
-        for s in all_stocks:
-            code = str(s.get("code") or "").strip()
-            if not code or code in scored_codes or code in hs300_codes or code not in core_memory:
+        for code in core_memory:
+            if code in scored_codes or code in hs300_codes:
                 continue
-            turnover_amount = float(s.get("turnover_amount", 0.0) or 0.0)
+            stock = all_stocks_by_code.get(code)
+            if stock is None or to_float(stock.get("latest_price")) <= 0:
+                continue
+            turnover_amount = to_float(stock.get("turnover_amount"))
             amount_ratio = turnover_amount / layer1_threshold if layer1_threshold > 0 else 0.0
             if amount_ratio < CORE_WATCH_MIN_AMOUNT_RATIO:
                 continue
             watched = score_stock(
-                s,
+                stock,
                 recent_l2_counts,
                 core_memory=core_memory,
                 day_index=day_index,
@@ -2164,9 +2174,14 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
         old_holding = list(holding)
         signal, holding = determine_signal(uni, scored, holding, prev_signal, last_exit, day_index, cooldown_days=3)
 
-        if signal == "SWITCH" and not holding:
-            signal = "EXIT_ALL"
-            holding = []
+        if holding:
+            target = all_stocks_by_code.get(holding[0], {})
+            quote_dt, _ = _row_quote_time(target, lambda raw: _parse_quote_datetime(raw, snapshot_dt))
+            target_freshness = _quote_freshness(quote_dt, snapshot_dt)
+            if target_freshness == "STALE" or (target_freshness == "UNKNOWN" and signal in {"ENTRY", "SWITCH"}):
+                snapshot_fields.update(freshness_status="STALE", freshness_note=f"selected_quote_time_{target_freshness.lower()}")
+                _attach_freshness_to_attempts(source_attempts, source_name, snapshot_fields)
+                return finish_fallback("stale_quote_time")
 
         if signal in {"EXIT_ALL", "SWITCH"} and old_holding:
             for code in old_holding:
@@ -2174,9 +2189,7 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
                     last_exit[code] = day_index
 
         day_l2_codes = [s.get("code", "") for s in scored if s.get("code")]
-        recent_l2_history.append(day_l2_codes)
-        if len(recent_l2_history) > 15:
-            recent_l2_history = recent_l2_history[-15:]
+        recent_l2_history = recent_l2_history[-14:] + [day_l2_codes]
 
         top1_code = str(uni.get("top1") or "")
         top2_code = str(uni.get("top2") or "")
@@ -2202,7 +2215,7 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             if code in scored_codes:
                 continue
             stock = all_stocks_by_code.get(code)
-            if not stock:
+            if not stock or to_float(stock.get("latest_price")) <= 0:
                 continue
             held_score = score_stock(
                 stock,
@@ -2229,6 +2242,7 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             "recent_l2_history": recent_l2_history,
             "core_memory": core_memory,
             "day_index": day_index,
+            "_pre_day_state": pre_day_state,
         }
 
         layer2_for_signal = sorted(scored, key=lambda x: x.get("turnover_amount", 0.0), reverse=True)
@@ -2238,8 +2252,8 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             "date": today,
             "trading_day": today,
             "signal_id": str(uuid.uuid4())[:8],
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "signal": signal,
+            "generated_at": snapshot_fields["snapshot_time"],
+            "signal": "WAIT" if snapshot_type == "preview" else signal,
             "holding": holding,
             "prev_holding": old_holding,
             "layer2_candidates": [_serialize_signal_stock(s) for s in layer2_for_signal],
@@ -2253,20 +2267,16 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             "_state": state_out,
             "market_context": market_context,
             "data_quality": data_quality,
-            "notify_status": {"ok": False, "skipped": False, "reason": "not_sent_yet"},
+            "notify_status": notify_pending,
         }
 
         return _finalize_signal_outputs(signal_data, cfg, output_profile=snapshot_type)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Quant Herd daily signal generation.")
+    parser = argparse.ArgumentParser()
     parser.add_argument("--snapshot-type", choices=["preview", "final"], default="final")
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Recompute today's final snapshot even when the cached signal already exists.",
-    )
+    parser.add_argument("--force", action="store_true")
     return parser.parse_args()
 
 
@@ -2277,7 +2287,7 @@ if __name__ == "__main__":
     args = parse_args()
     try:
         result = run_daily(snapshot_type=args.snapshot_type, force=args.force)
-        print("Snapshot: %s | Signal: %s | Holding: %s | L2: %d" % (result.get("snapshot_type", args.snapshot_type), result.get("signal", "WAIT"), result.get("holding", []), len(result.get("layer2_candidates", []))))
+        print("Snapshot: %s | Signal: %s | Holding: %s | L2: %d" % (result.get("snapshot_type", args.snapshot_type), _display_signal(result), result.get("holding", []), len(result.get("layer2_candidates", []))))
         raise SystemExit(0)
     except Exception as exc:
         log.exception("quant_herd_daily failed: %s", exc)

@@ -3,7 +3,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from core.herd_signal_loader import load_herd_signal
 from scripts.quant_herd_daily import (
+    _build_telegram_caption,
     _parse_tencent_quote_line,
     apply_uniqueness,
     build_markdown_report,
@@ -101,6 +103,54 @@ class QuantHerdSignalTests(unittest.TestCase):
         )
 
         self.assertIn("唯一性状态: 单候选/无可比对象", md)
+        self.assertIn("集中度比例: N/A", md)
+
+    def test_markdown_label_maps_cover_all_state_machine_enums(self):
+        with mock.patch("scripts.quant_herd_daily._load_memory_cautions", return_value=[]):
+            for signal, label in (
+                ("WAIT", "等待"), ("ENTRY", "建仓"), ("HOLD", "持有"), ("SWITCH", "换仓"),
+                ("EXIT_WARNING", "退出预警"), ("EXIT_ALL", "清仓"),
+            ):
+                with self.subTest(signal=signal):
+                    self.assertIn(f"信号: {label} ({signal})", build_markdown_report({"signal": signal}))
+            for status, label in (
+                ("no_candidates", "无候选"), ("single_candidate", "单候选/无可比对象"),
+                ("chaos", "分散/混沌"), ("normal", "正常"), ("strong", "强集中"),
+            ):
+                with self.subTest(status=status):
+                    self.assertIn(f"唯一性状态: {label}", build_markdown_report({"uniqueness": {"status": status}}))
+
+    def test_preview_report_contains_non_final_warning(self):
+        with mock.patch("scripts.quant_herd_daily._load_memory_cautions", return_value=[]):
+            report = build_markdown_report({"snapshot_type": "preview", "date": "2026-12-15"})
+        self.assertTrue(report.startswith("# 抱团信号尾盘快照 - 2026-12-15（不是收盘确认）\n"))
+
+    def test_markdown_report_required_sections_and_caption_flags(self):
+        payload = {
+            "_stale": True, "signal": "WAIT", "data_quality": {"degraded_mode": True},
+            "feishu_notify_status": {"ok": False}, "notify_status": {"ok": True},
+        }
+        with mock.patch("scripts.quant_herd_daily._load_memory_cautions", return_value=[]):
+            report = build_markdown_report(payload)
+        self.assertEqual(
+            [line[3:] for line in report.splitlines() if line.startswith("## ")],
+            ["摘要", "数据新鲜度", "市场环境", "数据源尝试", "Top 20 候选股", "核心记忆观察", "选择说明",
+             "记忆风险提示", "运维元数据"],
+        )
+        self.assertIn("[STALE DEGRADED] WAIT", _build_telegram_caption(payload))
+        self.assertNotIn("Feishu", report)
+
+    def test_loader_missing_schema_keeps_the_consumer_field_contract(self):
+        with TemporaryDirectory() as directory, mock.patch("core.herd_signal_loader.log.warning"):
+            payload = load_herd_signal(path=Path(directory) / "missing.json")
+        expected = {
+            "date", "trading_day", "generated_at", "signal_id", "schema_version", "snapshot_type", "signal",
+            "holding", "prev_holding", "layer2_candidates", "uniqueness", "data_quality", "prev_signal",
+            "strategy_version", "_source", "_source_attempts", "_stale", "_stale_reason", "_stale_at",
+            "stale", "active", "meta",
+        }
+        self.assertEqual(payload.keys(), expected)
+        self.assertEqual((payload["signal"], payload["stale"], payload["active"]), ("WAIT", True, False))
 
     def test_repeated_chaos_exit_warning_clears_sticky_holding(self):
         uni = {
