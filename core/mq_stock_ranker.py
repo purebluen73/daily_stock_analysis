@@ -154,12 +154,13 @@ class MQStockRanker:
     def _llm_rank(self, candidates: list, stock_data: dict, positions: dict, memory: dict,
                   source_context: str, cycle_id: str, *, herd=None) -> dict | None:
         calibration = _load_calibration_stats(DATA_DIR / "llm_calibration.json")
+        available_slots = max(0, self.max_positions - len(positions))
         pos_lines = []
         for code, position in positions.items():
             entry = position.get("execution_price") or position.get("decision_price") or 0
             current = stock_data.get(code, {}).get("current_price", entry)
             pnl = (current - entry) / entry * 100 if entry > 0 else 0
-            pos_lines.append(f"{code} | entry={entry:.2f} | now={current:.2f} | pnl={pnl:+.1f}% | "
+            pos_lines.append(f"  {code} | entry={entry:.2f} | now={current:.2f} | pnl={pnl:+.1f}% | "
                              f"days={position.get('hold_days', 0)} | phase={position.get('phase', '?')}")
 
         cand_lines = []
@@ -168,39 +169,59 @@ class MQStockRanker:
             hit = _percent(_compute_buy_hit_rate(memo.get("last_calls")))
             tags = memo.get("tags")
             tags = ",".join(map(str, tags)) if isinstance(tags, list) else str(tags or "")
-            cand_lines.append(f"{code} | {stock.get('name', '?')} | chg={stock.get('pct_chg', 0):+.1f}% | "
+            cand_lines.append(f"  {code} | {stock.get('name', '?')} | chg={stock.get('pct_chg', 0):+.1f}% | "
                               f"vol_ratio={stock.get('vol_ratio', 0):.1f} | tags={tags} | buy_hit={hit}")
 
         herd = load_herd_signal() if herd is None else herd
-        herd_line = ""
+        herd_snippet = ""
         if _active_herd(herd):
             uniqueness = herd.get("uniqueness") or {}
-            top = uniqueness.get("top1")
+            top = uniqueness.get("top1") or ""
+            top_name = uniqueness.get("top1_name") or ""
             score = next((row.get("score") for row in _safe_list(herd.get("layer2_candidates"))
-                          if isinstance(row, dict) and row.get("code") == top), None)
-            herd_line = f"\n抱团 {herd['signal']} | {top} | score={score} | ratio={uniqueness.get('ratio')}"
+                          if isinstance(row, dict) and row.get("code") == top), 0)
+            ratio = finite_number(uniqueness.get("ratio"), text=True)
+            ratio_text = f"{ratio:.2f}" if ratio is not None else "N/A"
+            herd_snippet = (
+                "\n## 量化抱团信号\n"
+                f"- 信号: {herd['signal']} | top1: {top_name}({top}) "
+                f"score={score} 唯一性比={ratio_text}"
+            )
 
-        positions_text = "\n".join(pos_lines) or "空仓"
+        positions_text = "\n".join(pos_lines) or "  （空仓）"
         candidates_text = "\n".join(cand_lines)
-        prompt = f"""你是 A 股短线组合管理器。按优先级排序买入建议，并评估持仓。
+        prompt = f"""你是一个 A 股短线交易组合管理器。当前模拟账户最多持有 {self.max_positions} 只股票。
 
-持仓（上限 {self.max_positions}）
+## 当前持仓（{len(positions)}只）
 {positions_text}
 
-候选
+## 候选池（预筛后{len(candidates)}只）
 {candidates_text}
-{herd_line}
+{herd_snippet}
 
-晚间解盘
+## 晚间解盘作战方针
 {source_context[:500] if source_context else "无"}
 
-校准 BUY {_percent(calibration['buy_accuracy'])} | SELL {_percent(calibration['sell_accuracy'])} | 近 5 日 BUY {_percent(calibration['recent_buy_accuracy'])}
+## LLM 校准统计（由 self_reflection.py 维护）
+- 全局 BUY 正确率: {_percent(calibration['buy_accuracy'])}
+- 全局 SELL 正确率: {_percent(calibration['sell_accuracy'])}
+- 近 5 日 BUY 正确率: {_percent(calibration['recent_buy_accuracy'])}
 
-输出 JSON
-{{"buy_candidates":[{{"code":"600519","weight_tier":"normal","reason":"..."}}],
-"hold_assessments":[{{"code":"000001","action":"HOLD","conviction":75,"reason":"..."}}],
-"portfolio_comment":"..."}}
-"""
+## 任务
+1. 从候选池中选出最多 {available_slots} 只值得买入的标的，按优先级排序
+2. 对当前每只持仓给出评估: HOLD / REDUCE / EXIT
+3. 给出每只推荐标的的建议权重档位
+
+## 输出 JSON（严格遵循此格式）
+{{
+  "buy_candidates": [
+    {{"code": "600519", "rank": 1, "weight_tier": "heavy", "reason": "..."}}
+  ],
+  "hold_assessments": [
+    {{"code": "000001", "action": "HOLD", "conviction": 75, "reason": "..."}}
+  ],
+  "portfolio_comment": "..."
+}}"""
         try:
             response = self.client.chat.completions.create(
                 model=self.model, messages=[{"role": "user", "content": prompt}], temperature=0.3,
