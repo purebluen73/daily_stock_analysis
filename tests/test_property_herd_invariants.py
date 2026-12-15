@@ -17,6 +17,7 @@ from unittest import mock
 
 import httpx
 
+from core import data_provider
 from core import herd_signal_loader as loader
 from core.mq_signal_handler import MQSignalHandler
 from core.price_limit import price_pattern
@@ -277,6 +278,92 @@ class HerdProperties(unittest.TestCase):
             self.assertFalse(attempts[1]["quality_gate_passed"])
             self.assertEqual(attempts[1]["error"], "offline fixture" if first_error != "empty" else "")
             self.assertTrue(attempts[-1]["quality_gate_passed"])
+
+    def test_quote_float_rejects_booleans_and_preserves_numeric_ones(self):
+        for raw in (True, False):
+            with self.subTest(raw=raw):
+                self.assertEqual(daily.to_float(raw), 0.0)
+                self.assertEqual(data_provider._to_float(raw), 0.0)
+                self.assertEqual(data_provider._to_float(raw, 9.5), 9.5)
+                self.assertIsNone(data_provider._to_float(raw, None))
+        for raw in (1, 1.0, "1", "1.0"):
+            with self.subTest(raw=raw):
+                self.assertEqual(daily.to_float(raw), 1.0)
+                self.assertEqual(data_provider._to_float(raw, None), 1.0)
+
+    def test_sina_snapshots_reject_raw_boolean_prices_and_metrics(self):
+        numeric = {
+            "changepercent": "-2.5", "turnoverratio": 4, "nmc": "4000000",
+            "amount": 12_000_000_000, "volume": 50_000, "open": "2.5",
+        }
+        samples = [
+            dict(numeric, trade=True),
+            dict(numeric, trade=False),
+            dict(dict.fromkeys(numeric, True), trade=1),
+            dict(dict.fromkeys(numeric, False), trade="1.0"),
+        ]
+        # Keep the real HQNode minimum universe size and page shape.
+        payload = [dict(code=f"{i:06d}", name="Fixture") for i in range(1, 2501)]
+        for row, sample in zip(payload, samples):
+            row.update(sample)
+
+        def respond(request):
+            offset = (int(request.url.params["page"]) - 1) * 100
+            return httpx.Response(200, json=payload[offset:offset + 100])
+
+        provider = data_provider.DataProviderManager()
+        with use_transport(respond):
+            herd_rows = daily.fetch_today_universe_sina()
+            market = provider.get_market_snapshot()
+            spot = provider.get_spot_snapshot()
+        self.assertTrue(market.ok, market.error_message)
+        self.assertTrue(spot.ok, spot.error_message)
+
+        expected = [
+            ("000001", 0.0, -2.5, 4.0, 400.0, 120.0, 500.0, 2.5),
+            ("000002", 0.0, -2.5, 4.0, 400.0, 120.0, 500.0, 2.5),
+            ("000003", 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            ("000004", 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ]
+        fields = ("code", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount")
+        for source, rows in (("herd", herd_rows), ("market", market.data)):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    [tuple(row[field] for field in fields) for row in rows[:len(expected)]],
+                    [row[:len(fields)] for row in expected],
+                )
+        spot_columns = ["代码", "最新价", "涨跌幅", "换手率", "流通市值", "成交额", "成交量", "今开"]
+        self.assertEqual(
+            list(spot.data[spot_columns].head(len(expected)).itertuples(index=False, name=None)),
+            expected,
+        )
+
+    def test_eastmoney_snapshot_rejects_raw_boolean_prices_and_metrics(self):
+        numeric = {"f3": "4.5", "f8": 8, "f21": 40_000_000_000, "f6": 12_000_000_000, "f10": 2.5}
+        samples = [
+            dict(numeric, f2=True),
+            dict(numeric, f2=False),
+            dict(dict.fromkeys(numeric, True), f2=10.5),
+            dict(dict.fromkeys(numeric, False), f2=10.5),
+        ]
+        payload = [dict(f12=f"{i:06d}", f14="Fixture", f13=0, **sample) for i, sample in enumerate(samples, 1)]
+
+        def respond(request):
+            diff = payload if request.url.params["pn"] == "1" else []
+            return httpx.Response(200, json={"data": {"diff": diff}})
+
+        with REAL_CLIENT(transport=httpx.MockTransport(respond)) as client:
+            rows, _ = daily._fetch_eastmoney_from_url(client, daily.EASTMONEY_URL_PUSH2, "test", False)
+        fields = ("code", "latest_price", "change_pct", "turnover_rate", "float_cap", "turnover_amount", "volume_ratio")
+        self.assertEqual(
+            [tuple(row[field] for field in fields) for row in rows],
+            [
+                ("000001", 0.0, 4.5, 8.0, 400.0, 120.0, 2.5),
+                ("000002", 0.0, 4.5, 8.0, 400.0, 120.0, 2.5),
+                ("000003", 10.5, 0.0, 0.0, 0.0, 0.0, 0.0),
+                ("000004", 10.5, 0.0, 0.0, 0.0, 0.0, 0.0),
+            ],
+        )
 
     def test_pt12_partial_pages_batches_and_unique_coverage(self):
         def sina_response(request):

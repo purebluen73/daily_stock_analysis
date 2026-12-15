@@ -92,6 +92,8 @@ def _safe_error_text(exc: Exception, limit: int = 200) -> str:
 
 
 def to_float(v: Any) -> float:
+    if isinstance(v, bool):
+        return 0.0
     try:
         number = float(v)
     except (TypeError, ValueError, OverflowError):

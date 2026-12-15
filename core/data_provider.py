@@ -18,8 +18,7 @@ import httpx
 import pandas as pd
 
 from core.price_limit import _is_beijing_board
-from utils import float_or as _to_float
-from utils import local_data_path
+from utils import float_or, local_data_path
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +130,12 @@ def _filter_hist_dates(df: pd.DataFrame, date_col: str, start: pd.Timestamp, end
     return df.loc[(dates >= start) & (dates <= end)].reset_index(drop=True)
 
 
+def _to_float(value: Any, default: float | None = 0.0) -> float | None:
+    if isinstance(value, bool):
+        return default
+    return float_or(value, default)
+
+
 def _normalize_sina_hqnode_item(
     item: Any,
     *,
@@ -150,12 +155,11 @@ def _normalize_sina_hqnode_item(
     if not symbol.startswith("bj") and source_prefix in {"sh", "sz", "bj"}:
         symbol = f"{source_prefix}{code}"
 
-    trade_price = item.get("trade")
     normalized: Dict[str, Any] = {
         "code": code,
         "name": name,
         "symbol": symbol[:2].upper() + code,
-        "latest_price": 0.0 if isinstance(trade_price, bool) else _to_float(trade_price),
+        "latest_price": _to_float(item.get("trade")),
         "change_pct": _to_float(item.get("changepercent")),
         "turnover_rate": _to_float(item.get("turnoverratio")),
         "float_cap": max(_to_float(item.get("nmc")) / 10000.0, 0.0),
