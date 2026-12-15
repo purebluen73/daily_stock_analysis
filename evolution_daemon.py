@@ -1,1504 +1,816 @@
-"""
-[V8.0] 盘中静默模拟守护进程 (Evolution Daemon)
-L1-L5 五层认知架构:
-  L1 本能层 → 数据有效性过滤 (停牌/异常跳过)
-  L2 直觉层 → Python 量比/乖离硬计算 (唤醒阈值过滤)
-  L3 推理层 → LLM 介入 (读取个股记忆)
-  L4 决策层 → LLM 模拟 BUY/WAIT
-  L5 元认知层 → 快照落盘 (含 vol_ratio, 防未来函数泄露)
+"""A-share intraday simulation, with the existing optional MQ execution bridge."""
 
-运行方式: crontab 09:25 启动, 15:05 pkill -f evolution_daemon.py
-"""
-import os
-import json
-from core.config_loader import load_runtime_config
-from core.report_context_store import load_report_context, get_report_context_for_stock
-from core.llm_runtime import extract_chat_message_text, llm_completion_options
-import time
+import logging
 import random
 import re
-import logging
-from datetime import datetime, timedelta
-try:
-    from zoneinfo import ZoneInfo
-    _TZ_SH = ZoneInfo("Asia/Shanghai")
-except ImportError:
-    _TZ_SH = None
-from pathlib import Path
+import time
 from collections import defaultdict
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta
 
-import akshare as ak
+from core import trading_calendar
+from core.config_loader import load_runtime_config
 from core.data_provider import get_provider
-import pandas as pd
-
-from stock_analyzer import StockTrendAnalyzer
-import requests
-from utils.anti_spider import twin_dynamic_sleep, get_random_headers
-
-try:
-    from core.myquant_bridge import MyQuantBridge
-    from core.mq_signal_handler import MQSignalHandler
-    from core.mq_stock_ranker import MQStockRanker
-    HAS_MQ_STACK = True
-except Exception:
-    MyQuantBridge = None
-    MQSignalHandler = None
-    MQStockRanker = None
-    HAS_MQ_STACK = False
+from core.llm_runtime import llm_completion_options
+from core.price_limit import DEFAULT_LIMIT_TOLERANCE_PCT
+from core.report_context_store import get_report_context_for_stock, load_report_context
+from self_reflection import (
+    BASE_DIR, DATA_DIR, MARKET_CLOSE_HOUR, _get_limit_pct, build_report_summary, call_llm_json, config_int,
+    configure_logging, create_llm_client, finite_number, load_json, lock_data_directory, market_time,
+    normalize_daily_history, normalize_market_date, report_fingerprint, save_json,
+)
+from utils.anti_spider import twin_dynamic_sleep
 
 try:
     from core.herd_signal_loader import is_herd_active, load_herd_signal as _load_herd_signal_core
 except Exception:
-    def _load_herd_signal_core(max_staleness_days: int = 1):  # type: ignore[override]
+    def _load_herd_signal_core():
         return {}
 
-    def is_herd_active(hs):  # type: ignore[override]
-        return bool(isinstance(hs, dict) and hs.get("signal") not in {None, "", "WAIT"})
+    def is_herd_active(signal):
+        return bool(isinstance(signal, dict) and signal.get("signal") not in {None, "", "WAIT"})
 
-# === [Anti-Ban] Global User-Agent Monkeypatch ===
-def get_random_ua():
-    user_agents = [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0", 
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15"
-    ]
-    return random.choice(user_agents)
 
-_original_request = requests.Session.request
-
-def patched_request(self, method, url, *args, **kwargs):
-    kwargs.setdefault('headers', {})
-    if 'User-Agent' not in kwargs['headers'] or 'python' in kwargs['headers']['User-Agent']:
-        kwargs['headers']['User-Agent'] = get_random_ua()
-    return _original_request(self, method, url, *args, **kwargs)
-
-requests.Session.request = patched_request
-
-# === 日志配置 ===
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(message)s',
-    handlers=[
-        logging.FileHandler('evolution.log', encoding='utf-8'),
-    ]
-)
 logger = logging.getLogger(__name__)
-
-BASE_DIR = Path(__file__).parent
-DATA_DIR = BASE_DIR / "data"
 EVENING_STOCKS_PATH = BASE_DIR / "evening_review_stocks.json"
-SGT = ZoneInfo("Asia/Singapore")
+_TZ_SH = trading_calendar.MARKET_TZ
+OPEN = 9 * 60 + 30
+LUNCH = 11 * 60 + 30
+RESUME = 13 * 60
+CLOSE = MARKET_CLOSE_HOUR * 60
+LATE = 14 * 60 + 30
+_HERD_SIGNAL_CACHE = {}
+_HERD_SIGNAL_CACHE_TS = 0.0
+_HERD_SIGNAL_CACHE_TTL = 10.0
 
-_HERD_SIGNAL_CACHE: dict = {}
-_HERD_SIGNAL_CACHE_TS: float = 0.0
-_HERD_SIGNAL_CACHE_TTL: float = 10.0  # seconds
 
-
-def _load_herd_signal() -> dict:
+def _load_herd_signal():
     global _HERD_SIGNAL_CACHE, _HERD_SIGNAL_CACHE_TS
-    now_ts = time.time()
-    if now_ts - _HERD_SIGNAL_CACHE_TS < _HERD_SIGNAL_CACHE_TTL and _HERD_SIGNAL_CACHE:
+    now = time.time()
+    if now - _HERD_SIGNAL_CACHE_TS < _HERD_SIGNAL_CACHE_TTL and _HERD_SIGNAL_CACHE:
         return _HERD_SIGNAL_CACHE
     _HERD_SIGNAL_CACHE = _load_herd_signal_core()
-    _HERD_SIGNAL_CACHE_TS = now_ts
+    _HERD_SIGNAL_CACHE_TS = now
     return _HERD_SIGNAL_CACHE
 
 
-# ==================== 工具函数 ====================
-
-def load_config():
-    """Load merged runtime config (.env + config schema + env override)."""
-    return load_runtime_config()
+def _clock_minutes(now):
+    return now.hour * 60 + now.minute
 
 
-def load_json(filepath):
-    """安全加载 JSON (dict 或 list)"""
-    try:
-        with open(filepath, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        # 根据文件名推断默认类型
-        if 'simulation' in str(filepath):
-            return []
+def is_trading_time(now=None):
+    now = datetime.now(tz=_TZ_SH) if now is None else market_time(now)
+    minute = _clock_minutes(now)
+    return trading_calendar.is_cn_trading_day(now.date()) and (OPEN <= minute < LUNCH or RESUME <= minute < CLOSE)
+
+
+def seconds_to_close(now=None):
+    now = market_time(now)
+    return max(0.0, (now.replace(hour=MARKET_CLOSE_HOUR, minute=0, second=0, microsecond=0) - now).total_seconds())
+
+
+def get_polling_interval(evo_config, now=None):
+    now = datetime.now(tz=_TZ_SH) if now is None else market_time(now)
+    minute = _clock_minutes(now)
+    settings = evo_config.get("sleep_settings", {})
+    key, default = "base_interval", 300
+    if OPEN <= minute <= OPEN + 30:
+        key, default = "opening_interval", 180
+    elif LATE <= minute < CLOSE:
+        key, default = "closing_interval", 180
+    interval = settings.get(key, default) + random.uniform(*settings.get("jitter_range", [2, 5]))
+    return min(interval, seconds_to_close(now))
+
+
+def _bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    raw = str(value).strip().lower()
+    if raw in {"true", "1", "yes", "on"}:
+        return True
+    return False if raw in {"false", "0", "no", "off", ""} else default
+
+
+def _extract_codes(payload):
+    codes = payload.get("codes") if isinstance(payload, dict) else payload
+    return [str(code).strip() for code in codes if re.fullmatch(r"\d{6}", str(code).strip())] if isinstance(codes, list) else []
+
+
+def _active_herd_for_awakening():
+    enabled = str(load_runtime_config().get("HERD_AWAKENING_ENABLED", "true")).strip().lower()
+    if enabled in {"1", "true", "yes", "on"}:
+        signal = _load_herd_signal()
+        if is_herd_active(signal):
+            return signal
+    return {}
+
+
+def _herd_candidate(signal, code):
+    return next((candidate for candidate in signal.get("layer2_candidates", [])
+                 if isinstance(candidate, dict) and str(candidate.get("code", "")) == str(code)), {})
+
+
+def _load_evening_intel(session):
+    intel = load_json(EVENING_STOCKS_PATH, {})
+    if not intel:
         return {}
-
-
-def save_json(filepath, data):
-    """安全保存 JSON"""
-    filepath = Path(filepath)
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    with open(filepath, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-def append_to_json(filepath, record):
-    """追加记录到 JSON 数组"""
-    data = load_json(filepath)
-    if not isinstance(data, list):
-        data = []
-    data.append(record)
-    save_json(filepath, data)
-
-
-def is_trading_time():
-    """判断当前是否在 A 股交易时间内 (09:30-11:30, 13:00-15:00)
-    时区修正: 系统时区可能为 UTC，naive datetime.now() 会按 UTC 判断，
-    导致守护在交易时段内误判为未开盘。改用 Asia/Shanghai 时区。"""
-    now = datetime.now(tz=_TZ_SH) if _TZ_SH else datetime.now()
-    if now.weekday() >= 5:  # 周末
-        return False
-    hour, minute = now.hour, now.minute
-    t = hour * 60 + minute
-    morning = (9 * 60 + 30 <= t <= 11 * 60 + 30)
-    afternoon = (13 * 60 <= t <= 15 * 60)
-    return morning or afternoon
-
-
-def _extract_codes(payload, key="codes"):
-    """从 dict/list 结构中抽取 6 位股票代码。"""
-    if isinstance(payload, list):
-        raw = payload
-    elif isinstance(payload, dict):
-        raw = payload.get(key, [])
-    else:
-        raw = []
-
-    out = []
-    for item in raw:
-        code = str(item).strip()
-        if re.fullmatch(r"\d{6}", code):
-            out.append(code)
-    return out
-
-
-def get_watch_list():
-    """
-    获取监控池（统一链路）:
-    - B类: 自选股 (target_stocks.json)
-    - A类当日: evening_review_stocks.json.codes
-    - 抱团信号: quant_herd_signal (ENTRY/HOLD/SWITCH/EXIT_WARNING 时注入)
-    - 兼容 fallback: data/market_sentiment.json.hot_stocks
-    """
-    target_codes = _extract_codes(load_json(BASE_DIR / "target_stocks.json"), key="codes")
-    evening_codes = _extract_codes(load_json(EVENING_STOCKS_PATH), key="codes")
-
-    legacy_hot = []
-    legacy = load_json(DATA_DIR / "market_sentiment.json")
-    if isinstance(legacy, dict):
-        legacy_hot = _extract_codes({"codes": legacy.get("hot_stocks", [])}, key="codes")
-
-    herd_codes = []
-    try:
-        cfg = load_config()
-        herd_enabled = str(cfg.get("HERD_AWAKENING_ENABLED", "true")).strip().lower() in {"1", "true", "yes", "on"}
-        if herd_enabled:
-            hs = _load_herd_signal()
-            if is_herd_active(hs):
-                sig = str(hs.get("signal", "WAIT"))
-                if sig in {"ENTRY", "HOLD", "SWITCH", "EXIT_WARNING"}:
-                    holding_codes = [str(x).strip() for x in hs.get("holding", []) if str(x).strip()]
-                    l2_codes = [
-                        str(c.get("code", "")).strip()
-                        for c in hs.get("layer2_candidates", [])
-                        if isinstance(c, dict) and str(c.get("code", "")).strip()
-                    ]
-                    herd_codes = sorted(set(holding_codes) | set(l2_codes))
-    except Exception as exc:
-        logger.warning("[Herd] get_watch_list injection failed (%s): %s", type(exc).__name__, exc)
-
-    stocks = sorted(
-        set(target_codes) | set(evening_codes) | set(herd_codes) | set(legacy_hot)
-    )
-
-    MAX_WATCH = 40
-    if len(stocks) > MAX_WATCH:
-        def _ordered_unique(codes):
-            seen = set()
-            ordered = []
-            for code in codes:
-                code_str = str(code).strip()
-                if not code_str or code_str in seen:
-                    continue
-                seen.add(code_str)
-                ordered.append(code_str)
-            return ordered
-
-        prioritized = []
-        for bucket in (
-            _ordered_unique(target_codes),
-            _ordered_unique(evening_codes),
-            _ordered_unique(herd_codes),
-            _ordered_unique(legacy_hot),
-        ):
-            for code in bucket:
-                if code not in prioritized:
-                    prioritized.append(code)
-
-        original_total = len(stocks)
-        stocks = prioritized[:MAX_WATCH]
-        logger.warning(
-            "⚠️ 监控池超上限: total=%d cap=%d truncated=%d (priority=target>evening>herd>legacy)",
-            original_total,
-            MAX_WATCH,
-            original_total - len(stocks),
-        )
-
-    logger.info(
-        "📋 监控池组成: target=%d evening=%d herd=%d legacy=%d total=%d",
-        len(target_codes), len(evening_codes), len(herd_codes), len(legacy_hot), len(stocks)
-    )
-    return stocks
-
-
-def fetch_history_batch(codes):
-    """
-    批量获取历史日线数据 (每只60天)
-    通过 data_provider 统一入口获取，内置 circuit breaker 和 fallback。
-    返回 {code: DataFrame} 字典。一天只需调用一次。
-    列名统一为: date, open, close, high, low, volume
-    """
-    history_cache = {}
-    dp = get_provider()
-    end_date = datetime.now().strftime("%Y-%m-%d")
-    start_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
-
-    for code in codes:
+    source = normalize_market_date(intel.get("source_date"))
+    today = session.isoformat()
+    if source == today and trading_calendar.is_cn_trading_day(session):
+        return intel
+    if source and source < today:
         try:
-            result = dp.fetch_hist(code, start_date, end_date)
-            if not result.ok or result.data is None or result.data.empty:
-                logger.warning(f"data_provider fetch_hist 失败 ({code}): {result.error_code}")
-                twin_dynamic_sleep("interval")
-                continue
-
-            df = result.data
-
-            # 统一列名 (兼顾 akshare 不同源的返回列名)
-            col_map = {
-                '日期': 'date', '开盘': 'open', '收盘': 'close',
-                '最高': 'high', '最低': 'low', '成交量': 'volume',
-                '涨跌幅': 'pct_chg', '换手率': 'turnover'
-            }
-            df = df.rename(columns=col_map)
-
-            # 源可能缺 pct_chg，计算补全
-            if 'pct_chg' not in df.columns and 'close' in df.columns:
-                df['pct_chg'] = df['close'].pct_change() * 100
-
-            # 确保必需字段均存在
-            required_cols = ['date', 'open', 'high', 'low', 'close', 'volume', 'pct_chg']
-            if all(col in df.columns for col in required_cols):
-                df = df.sort_values('date')
-                history_cache[code] = df
-                logger.debug(f"历史数据: {code} ({len(df)} 天)")
-            else:
-                logger.warning(f"数据列不全丢弃 ({code})")
-
-            twin_dynamic_sleep("interval")  # 反爬间隔
-        except Exception as e:
-            logger.warning(f"获取 {code} 历史数据失败: {e}", exc_info=True)
-
-    return history_cache
-
-
-def create_llm_client(config):
-    """创建 OpenAI 兼容客户端"""
-    try:
-        from openai import OpenAI
-        return OpenAI(
-            api_key=config.get("LLM_API_KEY", ""),
-            base_url=config.get("LLM_BASE_URL", "https://api.openai.com/v1")
-        )
-    except Exception as e:
-        logger.error(f"LLM 客户端初始化失败: {e}")
-        return None
-
-
-_MAX_PATTERN_WARNINGS = 8  # 限制注入 prompt 的最大行数
-
-def _build_pattern_warnings(pattern_library):
-    """从 pattern_library 提取有效信号，按影响力排序，限制 Top-N。"""
-    if not pattern_library:
-        return ""
-    items = []
-    for pk, pv in pattern_library.items():
-        if not isinstance(pv, dict) or str(pk).startswith("__"):
-            continue
-        tc = pv.get("total_calls", 0)
-        if tc < 2:
-            continue
-        wr = pv.get("win_rate", 0) * 100
-        desc = str(pv.get("description", pk))[:30]
-        if wr < 30:
-            items.append((0, -tc, pk, f"⚠️强烈反对: {pk}({desc}) {tc}次胜率{wr:.0f}%"))
-        elif wr < 50:
-            items.append((1, -tc, pk, f"📊参考: {pk}({desc}) {tc}次胜率{wr:.0f}%"))
-        elif wr > 70:
-            items.append((2, -tc, pk, f"✅支持: {pk}({desc}) {tc}次胜率{wr:.0f}%"))
-    items.sort(key=lambda x: (x[0], x[1], x[2]))
-    selected = items[:_MAX_PATTERN_WARNINGS]
-    return "\n".join(x[3] for x in selected)
-
-
-# ==================== P4 Breakout Helpers ====================
-
-_BREAKOUT_VETO_KEYWORDS = frozenset({
-    "跌停", "炸板", "系统性", "崩盘", "资金撤", "大幅杀跌", "拉高出货", "出逃",
-    "恐慧", "反转", "崩溃", "止损", "减仓", "避险", "做空", "利空",
-    "limit down", "breakdown", "collapse", "dump", "panic", "reversal",
-})
-
-
-def _safe_float_cfg(cfg, key, default, logger=None):
-    try:
-        return float(cfg.get(key, default))
-    except (TypeError, ValueError) as e:
-        if logger:
-            logger.warning("[CFG_PARSE] %s=%r invalid, using default=%.1f (%s)", key, cfg.get(key), default, e)
-        return default
-
-
-def _safe_int_cfg(cfg, key, default, logger=None):
-    try:
-        return int(cfg.get(key, default))
-    except (TypeError, ValueError) as e:
-        if logger:
-            logger.warning("[CFG_PARSE] %s=%r invalid, using default=%d (%s)", key, cfg.get(key), default, e)
-        return default
-
-
-def _cfg_bool(cfg, key, default):
-    v = cfg.get(key, default)
-    if isinstance(v, bool):
-        return v
-    return str(v).strip().lower() in {"true", "1", "yes"}
-
-
-def _compute_breakout_score(vol_ratio, pct_change, minutes_elapsed, cfg, logger=None):
-    """Mechanical breakout confirmation score (0-3). Twitter-evidence parameters."""
-    vr_thresh  = _safe_float_cfg(cfg, "BREAKOUT_CONFIRM_VR", 2.0, logger)
-    min_thresh = _safe_int_cfg(cfg, "BREAKOUT_CONFIRM_MINUTES", 10, logger)
-    threshold  = _safe_int_cfg(cfg, "BREAKOUT_CONFIRM_SCORE_THRESHOLD", 2, logger)
-    score = 0; conds = []
-    if vol_ratio >= vr_thresh:
-        score += 1; conds.append(f"量比✓({vol_ratio:.1f}≥{vr_thresh})")
-    else:
-        conds.append(f"量比✗({vol_ratio:.1f}<{vr_thresh})")
-    if minutes_elapsed >= min_thresh:
-        score += 1; conds.append(f"时段✓({minutes_elapsed}min≥{min_thresh}min)")
-    else:
-        conds.append(f"时段✗({minutes_elapsed}min<{min_thresh}min)")
-    if pct_change > 0:
-        score += 1; conds.append(f"涨幅✓({pct_change:+.1f}%)")
-    else:
-        conds.append(f"涨幅✗({pct_change:+.1f}%)")
-    return {"score": score, "confirmed": score >= threshold, "detail": " | ".join(conds)}
-
-
-# ==================== L3/L4: LLM 盘中推理 ====================
-
-
-def _get_market_time(metrics: dict) -> str:
-    """Extract HH:MM from market data timestamp if available, else use Shanghai wall-clock."""
-    import re as _re
-    from datetime import datetime, timezone as _tz
-    for key in ("last_update_time", "bar_time", "time", "update_time"):
-        raw = metrics.get(key)
-        if raw is None:
-            continue
-        try:
-            epoch = float(raw)
-            if epoch >= 1e12:
-                epoch /= 1000.0
-            if epoch >= 1e9:
-                dt = datetime.fromtimestamp(epoch, tz=(_TZ_SH or _tz.utc))
-                return dt.strftime("%H:%M")
-        except (TypeError, ValueError):
+            previous = trading_calendar.prev_cn_trading_days(session, 1)[0]
+            if source == previous.isoformat():
+                return intel
+        except trading_calendar.CalendarYearUnsupported:
             pass
-        s = str(raw).strip()
-        m = _re.search(r'\d{4}-\d{2}-\d{2}[T ]\s*(\d{2}:\d{2})', s)
-        if m:
-            return m.group(1)
-        m = _re.match(r'^(\d{2}:\d{2})', s)
-        if m:
-            return m.group(1)
-    _now_sh = datetime.now(tz=_TZ_SH) if _TZ_SH else datetime.now()
-    return _now_sh.strftime("%H:%M")
+    logger.warning("忽略日期不符的解盘候选: source_date=%s, session=%s", source, today)
+    return {}
 
-def llm_intraday_think(
-    client,
-    model,
-    context,
-    metrics,
-    memory,
-    code,
-    name,
-    today_history=None,
-    report_summary="无昨晚有效报告结论",
-    pattern_warnings="",
-    current_time: str = "",
-    config=None,
-):
-    """
-    L3/L4 推理层: 给出 BUY/WAIT/SELL 模拟决策
-    [Fix V8.0.5] 注入作战方针 + 概念 + 身份提示
-    """
-    trajectory_ctx = "(首次观察)"
-    if today_history:
-        parts = []
-        for h in today_history[-3:]:
-            snap = h.get("snapshot", {})
-            parts.append(
-                "  - %s: %s(%s%%) 量比=%.1f 乖离=%.1f%% 理由:%s" % (
-                    h.get("timestamp", "")[11:16],
-                    h.get("simulated_decision", "?"),
-                    h.get("confidence", 0),
-                    snap.get("vol_ratio", 0),
-                    snap.get("ma_bias", 0),
-                    (h.get("llm_reason", "") or "")[:30]
-                )
+
+def get_watch_list(evening_intel=None):
+    target = _extract_codes(load_json(BASE_DIR / "target_stocks.json", {}, alternate=list))
+    if evening_intel is None:
+        evening_intel = _load_evening_intel(market_time().date())
+    evening = _extract_codes(evening_intel)
+    legacy = _extract_codes((load_json(DATA_DIR / "market_sentiment.json", {}) or {}).get("hot_stocks"))
+    herd = []
+    try:
+        signal = _active_herd_for_awakening()
+        if str(signal.get("signal", "WAIT")) in {"ENTRY", "HOLD", "SWITCH", "EXIT_WARNING"}:
+            herd = sorted(
+                {str(code).strip() for code in signal.get("holding", []) if str(code).strip()} |
+                {str(c.get("code", "")).strip() for c in signal.get("layer2_candidates", [])
+                 if isinstance(c, dict) and str(c.get("code", "")).strip()}
             )
-        trajectory_ctx = "\n".join(parts)
+    except Exception as exc:
+        logger.warning("[Herd] 监控池读取失败 (%s): %s", type(exc).__name__, exc)
+    ordered = list(dict.fromkeys(target + evening + herd + legacy))
+    if len(ordered) > 40:
+        logger.warning("监控池 %d 只，按自选、解盘、抱团、旧热点顺序保留 40 只", len(ordered))
+        return ordered[:40]
+    return sorted(ordered)
 
-    # Current time context (injected by caller using Shanghai timezone)
-    if current_time:
-        try:
-            hh, mm = int(current_time[:2]), int(current_time[3:5])
-            t = hh * 60 + mm
-            if 570 <= t < 600:
-                _trading_session = "（早盘开盘阶段，09:30-09:59）"
-            elif 600 <= t < 690:
-                _trading_session = "（早盘中段，10:00-11:29）"
-            elif 690 <= t < 780:
-                _trading_session = "（午休时段，11:30-12:59，市场暂停交易）"
-            elif 780 <= t < 870:
-                _trading_session = "（午后交易时段，13:00-14:29）"
-            elif 870 <= t < 900:
-                _trading_session = "（尾盘阶段，14:30-14:59）"
-            else:
-                _trading_session = "（盘外时段，非交易时间）"
-        except Exception:
-            _trading_session = ""
-        current_time_line = f"**当前时间（上海）**: {current_time}{_trading_session}"
-    else:
-        current_time_line = "**当前时间**: 未知（首次观察，无时间上下文）"
 
-    battle_plan = context.get("battle_plan", "") or "无"
-    source_concepts = context.get("source_concepts", []) or []
-    evening_codes = {str(x) for x in (context.get("evening_codes", []) or [])}
-    evening_stock_concepts = context.get("evening_stock_concepts", {}) or {}
-    concept_db = context.get("concept_db", {}) or {}
-
-    code_str = str(code)
-    concept_parts = []
-    evening_concept = evening_stock_concepts.get(code_str, "") or evening_stock_concepts.get(code, "")
-    if isinstance(evening_concept, str) and evening_concept.strip():
-        concept_parts.extend([x.strip() for x in evening_concept.split("/") if x.strip()])
-
-    db_concepts = concept_db.get(code_str, [])
-    if isinstance(db_concepts, str):
-        concept_parts.extend([x.strip() for x in db_concepts.split("/") if x.strip()])
-    elif isinstance(db_concepts, list):
-        concept_parts.extend([str(x).strip() for x in db_concepts if str(x).strip()])
-
-    seen = set()
-    concept_parts = [c for c in concept_parts if not (c in seen or seen.add(c))]
-    stock_concept_str = "/".join(concept_parts[:3]) if concept_parts else "无概念记录"
-
-    is_evening_stock = code_str in evening_codes
-    concept_hit_wind = False
-    for hc in source_concepts:
-        for c in concept_parts:
-            if hc in c or c in hc:
-                concept_hit_wind = True
-                break
-        if concept_hit_wind:
+def fetch_history_batch(codes, session, started_day_open):
+    provider = get_provider()
+    start = (session - timedelta(days=90)).isoformat()
+    history = {}
+    for code in codes:
+        if not started_day_open():
             break
-
-    if is_evening_stock and concept_hit_wind:
-        identity_hint = "🐲钦定真龙"
-    elif concept_hit_wind:
-        identity_hint = "🦖风口边缘"
-    elif is_evening_stock:
-        identity_hint = "🦖解盘跟踪"
-    elif concept_parts:
-        identity_hint = "🦖概念观察"
-    else:
-        identity_hint = "🐛跟风杂毛"
-
-    herd_label = ""
-    try:
-        hs = _load_herd_signal()
-        if is_herd_active(hs):
-            holding_set = {str(x).strip() for x in hs.get("holding", []) if str(x).strip()}
-            sig = str(hs.get("signal", "WAIT"))
-            if str(code) in holding_set:
-                l2 = hs.get("layer2_candidates", [])
-                score = next(
-                    (
-                        int(c.get("score", 0) or 0)
-                        for c in l2
-                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
-                    ),
-                    0,
-                )
-                amount = next(
-                    (
-                        float(c.get("turnover_amount", 0.0) or 0.0)
-                        for c in l2
-                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
-                    ),
-                    0.0,
-                )
-                tr = next(
-                    (
-                        float(c.get("turnover_rate", 0.0) or 0.0)
-                        for c in l2
-                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
-                    ),
-                    0.0,
-                )
-                vr = next(
-                    (
-                        float(c.get("volume_ratio", 0.0) or 0.0)
-                        for c in l2
-                        if isinstance(c, dict) and str(c.get("code", "")) == str(code)
-                    ),
-                    0.0,
-                )
-                uni = hs.get("uniqueness", {}) if isinstance(hs.get("uniqueness"), dict) else {}
-                ratio = uni.get("ratio")
-                ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
-                herd_label = (
-                    f"\n**量化抱团标记**: signal={sig} score={score} "
-                    f"amount={amount:.1f}亿 tr={tr:.1f}% vr={vr:.1f} "
-                    f"uni={uni.get('status', 'N/A')} ratio={ratio_text}"
-                )
-    except Exception:
-        herd_label = ""
-
-    # [R2] Surface latest 2 trap_history entries prominently (higher priority than tags)
-    recent_lessons = (memory.get("trap_history") or [])[-2:] if memory else []
-    lesson_block = "\n".join(f"  · {l}" for l in recent_lessons) if recent_lessons else "  无"
-
-    _bscore     = metrics.get("breakout_score", 0)
-    _bconfirmed = metrics.get("breakout_confirmed", False)
-    _bdetail    = metrics.get("breakout_detail", "")
-    _bthresh    = metrics.get("breakout_score_threshold", 2)
-    _bline = (
-        f"- 放量确认评分: {_bscore}/3(≥{_bthresh}=CONFIRMED)"
-        f" [{"CONFIRMED ✓" if _bconfirmed else "UNCONFIRMED"}]"
-        f" ({_bdetail})"
-    ) if _bscore or _bconfirmed else ""
-    prompt = f"""**【盘中静默模拟 - V8.1】**
-你是 A 股量化系统盘中观察者。请结合方针、身份和盘口做模拟决策。
-
-**最新个股教训（优先级高于身份标签）**:
-{lesson_block}
-
-**作战方针(A)**: {battle_plan}
-**今日风口**: {'/'.join(source_concepts) if source_concepts else '暂无'}
-**个股身份**: {identity_hint}
-**个股概念**: {stock_concept_str}
-
-**实时数据** ({name} {code}):
-- 现价: {metrics['current_price']}
-- 量比: {metrics['vol_ratio']} (>1.8=放量攻击, <0.6=严重缩量)
-- 乖离率: {metrics['bias']}% (偏离5日线)
-- 已开盘分钟: {metrics['minutes_elapsed']}
-{herd_label}
-{_bline}
-
-{current_time_line}
-
-**今日历史判断**:
-{trajectory_ctx}
-
-**个股历史记忆**:
-{json.dumps(memory, ensure_ascii=False, indent=2) if memory else '无历史前科'}
-
-**昨晚报告结论(R)**:
-{report_summary}
-
-**历史模式胜率 (V8.1)**:
-{pattern_warnings if pattern_warnings else "无历史模式信号"}
-
-**置信度校准**:
-- "⚠️强烈反对"类模式出现时，BUY confidence 不超过 40
-- WAIT 无明确利空时 confidence 应在 60-85，不给 95+
-- 只有确定性极高(涨停封死/跌停无量)才给 90+
-- 若放量确认评分≥{_bthresh}/3（CONFIRMED）：BUY confidence 下限 55；若输出 WAIT，reason 必须写明具体否决事实，禁止以“可能是假突破”或“等待确认”为由
-
-**R 对齐与追高纠偏（严格执行）**:
-- 昨晚报告(R)若包含 WAIT/HOLD、压力测试、反抽减仓、不追高、站稳后再跟随，盘中 BUY 必须引用 R 中的确认价/触发条件，并证明当前价已站上后横住；只写“量比放大/翻红/修复”不够。
-- 开盘首波放量和急拉只算探路，不自动等于低吸。若已经远离昨晚确认价、处在高乖离/压力位附近，或今日历史显示前次 BUY 后量比回落，默认 WAIT，reason 写“已远离确认价/追高性价比不足”。
-- 强指数、科技风口或放量确认可以触发副剧本，但只能把“站稳确认价附近的小仓右侧/回踩低吸”升级为 BUY；不能把高位急拉、单根脉冲、午后缩量拉升伪装成低吸。
-- 若前一条盘中判断已 BUY，后续量比回落到 1.2 附近、未继续突破、跌回确认价，或压力位冲高回落，必须降级 WAIT；不得沿用早盘放量理由。
-
-**主线/情绪核心强确认再评估（防止过度保守）**:
-- 若今日风口/作战方针显示科技抱团、显示/HBM/PCB/半导体/光通信等主线仍在加强，且个股身份为 🐲钦定真龙、🦖风口边缘、解盘跟踪、核心趋势、容量核心、妖股、情绪龙、连板高度票、Phase E 主升前排或昨晚报告前排，不能只用“远离确认价/乖离过大”一票否决。
-- 只要价格已站上 R 的确认价或压力位并持续横住，或今日历史里连续两次观察都在确认价上方且量能没有快速衰减，或出现封板/接近封板并带动同分支扩散，应从主剧本 WAIT 重新切到副剧本小仓 BUY。
-- 午后重新越过确认价、突破早盘高点或分支容量锚同步走强时，必须重新评估；不能沿用早盘“首波探路不追”的理由全天 WAIT。
-- 妖股/情绪龙/连板高度票即使不在解盘主线内，也按独立高度辨识度重估；若封板/接近封板、连续站稳确认价或带动情绪扩散，不得因“非主线/高乖离”直接压成全天 WAIT。
-- 该例外不适用于非主线杂毛（不含妖股/情绪龙/连板高度票）、量比快速降到 1.2 以下、压力位冲高回落、单根无量尾盘拉升或同分支前排集体转弱。
-
-**乖离率使用规则（严格执行）**:
-- 乖离率仅作参考，禁止作为单一否决条件
-- 昨晚报告已预设确认条件且盘中已满足时，只有在价格仍靠近确认价、回踩确认价不破、或封板/强横盘锁筹时，乖离约束才降权
-- Phase E 强趋势股放量越关键价位后，乖离>10% 不构成否决
-- 主线核心、妖股、情绪龙或连板高度票强确认时，乖离是仓位和追价风险，不是单独的 WAIT 理由；普通非主线股只有在低位或回踩确认价附近满足确认时，乖离约束才降权，高乖离、急拉、量比回落时继续 WAIT
-
-请严格输出 JSON：
-{{
-  "action": "BUY / WAIT / SELL",
-  "identity": "{identity_hint}",
-  "reason": "决策依据(<=50字，需体现方针或身份)",
-  "confidence": 70
-}}"""
-
-    max_retries = 2
-    for attempt in range(1, max_retries + 1):
         try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-                **llm_completion_options(
-                    config,
-                    "EVOLUTION_MAX_COMPLETION_TOKENS",
-                    8000,
-                    timeout=180,
-                ),
-            )
-            text = extract_chat_message_text(resp)
-            match = re.search(r'\{[^{}]*\}', text, re.DOTALL)
-            if match:
-                result = json.loads(match.group())
-                result.setdefault("action", "WAIT")
-                result.setdefault("identity", identity_hint)
-                result.setdefault("reason", "")
-                result.setdefault("confidence", 50)
-                return result
-            logger.warning(f"⚠️ LLM 无 JSON ({code}) attempt={attempt}/{max_retries}")
-        except Exception as e:
-            logger.warning(f"⚠️ LLM 异常 ({code}) attempt={attempt}/{max_retries}: {e}")
-
-        if attempt < max_retries:
-            time.sleep(0.5 * (2 ** (attempt - 1)))
-
-    return {"action": "WAIT", "identity": identity_hint, "reason": "LLM降级", "confidence": 0}
+            result = provider.fetch_hist(code, start, session.isoformat())
+            if result.ok:
+                frame = normalize_daily_history(result.data)
+                if not frame.empty and {"open", "high", "low", "close", "volume"} <= set(frame.columns):
+                    history[code] = frame
+            else:
+                logger.warning("%s 历史行情失败: %s", code, result.error_code)
+            if seconds_to_close() > 5:
+                twin_dynamic_sleep("interval")
+        except Exception as exc:
+            logger.warning("%s 历史行情异常: %s", code, exc)
+    return history
 
 
-# ==================== 唤醒判定引擎 (8 Rules + Context Modifiers) ====================
+def _stock_concepts(context, code):
+    recent = (context.get("evening_stock_concepts") or {}).get(code, "")
+    known = (context.get("concept_db") or {}).get(code, [])
+    parts = (recent.split("/") if isinstance(recent, str) else [])
+    parts += known.split("/") if isinstance(known, str) else known if isinstance(known, list) else []
+    return list(dict.fromkeys(str(item).strip() for item in parts if str(item).strip()))
 
-def check_awakening(code, name, vol_ratio, bias, pct_change, metrics,
-                    df_hist, evo_config, market_context, hot_concepts=None):
-    """
-    8 条 OR 规则唤醒判定 + 上下文修改器
-    返回: (is_awakened: bool, triggers: list[str])
-    """
-    rules = evo_config.get("awakening_rules", {})
-    modifiers = evo_config.get("context_modifiers", {})
-    triggers = []
 
-    # Herd override: if code is current herd holding in actionable state, wake up directly.
+def _concept_match(concepts, mainlines):
+    return any(main in concept or concept in main for main in mainlines for concept in concepts)
+
+
+def _build_pattern_warnings(library):
+    warnings = []
+    for key, entry in (library or {}).items():
+        if key.startswith("__") or not isinstance(entry, dict):
+            continue
+        calls = config_int(entry.get("total_calls"), 0)
+        rate = finite_number(entry.get("win_rate"))
+        if calls < 2 or rate is None:
+            continue
+        grade = 0 if rate < 0.30 else 1 if rate < 0.50 else 2 if rate > 0.70 else None
+        if grade is not None:
+            label = ("⚠️强烈反对", "📊参考", "✅支持")[grade]
+            warnings.append((grade, -calls, key, f"{label}: {key}({str(entry.get('description', key))[:30]}) {calls}次胜率{rate:.0%}"))
+    return "\n".join(entry[-1] for entry in sorted(warnings)[:8])
+
+
+def _threshold(config, rule, default, field="threshold"):
+    return finite_number(config.get("awakening_rules", {}).get(rule, {}).get(field), default)
+
+
+def _awakening_thresholds(config, minute, concept_match):
+    modifiers = config.get("context_modifiers", {})
+    attack = _threshold(config, "rule_1_volume_attack", 1.8)
+    decay = _threshold(config, "rule_2_volume_decay", 0.5)
+    surge = _threshold(config, "rule_3_surge", 3.0)
+    crash = _threshold(config, "rule_4_crash", -3.0)
+    if concept_match:
+        bonus = modifiers.get("concept_match_bonus", {})
+        attack = finite_number(bonus.get("vol_ratio_attack_override"), 1.3)
+        decay = finite_number(bonus.get("vol_ratio_decay_override"), 0.7)
+    if OPEN <= minute <= OPEN + 15:
+        opening = modifiers.get("opening_auction_sensitivity", {})
+        surge = finite_number(opening.get("surge_threshold_override"), 2.0)
+        crash = finite_number(opening.get("crash_threshold_override"), -2.0)
+    elif LATE <= minute < CLOSE:
+        closing = modifiers.get("closing_sensitivity", {})
+        surge = finite_number(closing.get("surge_threshold_override"), 1.5)
+        crash = finite_number(closing.get("crash_threshold_override"), -1.5)
+    return attack, decay, surge, crash
+
+
+def check_awakening(code, name, vol_ratio, bias, pct_change, metrics, df_hist, evo_config, market_context, hot_concepts=None, now=None):
     try:
-        cfg = load_config()
-        herd_enabled = str(cfg.get("HERD_AWAKENING_ENABLED", "true")).strip().lower() in {"1", "true", "yes", "on"}
-        if herd_enabled:
-            hs = _load_herd_signal()
-            if is_herd_active(hs):
-                sig = str(hs.get("signal", "WAIT"))
-                holding_set = {str(x).strip() for x in hs.get("holding", []) if str(x).strip()}
-                if str(code) in holding_set and sig in {"ENTRY", "HOLD"}:
-                    l2 = hs.get("layer2_candidates", [])
-                    score = next(
-                        (
-                            int(c.get("score", 0) or 0)
-                            for c in l2
-                            if isinstance(c, dict) and str(c.get("code", "")) == str(code)
-                        ),
-                        0,
-                    )
-                    return True, [f"抱团唤醒(score={score})"]
+        signal = _active_herd_for_awakening()
+        if str(signal.get("signal", "WAIT")) in {"ENTRY", "HOLD"} and str(code) in {
+            str(item).strip() for item in signal.get("holding", []) if str(item).strip()
+        }:
+            score = int(_herd_candidate(signal, code).get("score", 0) or 0)
+            return True, [f"抱团唤醒(score={score})"]
     except Exception:
         pass
 
-    # --- 上下文修改器: 动态阈值调整 ---
-    now = datetime.now()
-    t_min = now.hour * 60 + now.minute
-    is_opening = (9 * 60 + 30 <= t_min <= 9 * 60 + 45)
-    is_closing = (14 * 60 + 30 <= t_min <= 15 * 60)
+    now = market_time(now)
+    minute = _clock_minutes(now)
+    opening = OPEN <= minute <= OPEN + 15
+    mainlines = market_context.get("source_concepts") if hot_concepts is None else hot_concepts
+    matching = _concept_match(_stock_concepts(market_context, code), mainlines or [])
+    attack, decay, surge, crash = _awakening_thresholds(evo_config, minute, matching)
 
-    # 概念匹配: 降低量比门槛（按股票概念映射，而不是全局字段）
-    concept_bonus = modifiers.get("concept_match_bonus", {})
-    is_concept_match = False
-    if hot_concepts:
-        code_str = str(code)
-        stock_concept_parts = []
-
-        evening_map = market_context.get("evening_stock_concepts", {}) or {}
-        evening_concept = evening_map.get(code_str, "") or evening_map.get(code, "")
-        if isinstance(evening_concept, str) and evening_concept.strip():
-            stock_concept_parts.extend([x.strip() for x in evening_concept.split("/") if x.strip()])
-
-        concept_db = market_context.get("concept_db", {}) or {}
-        db_concepts = concept_db.get(code_str, [])
-        if isinstance(db_concepts, str):
-            stock_concept_parts.extend([x.strip() for x in db_concepts.split("/") if x.strip()])
-        elif isinstance(db_concepts, list):
-            stock_concept_parts.extend([str(x).strip() for x in db_concepts if str(x).strip()])
-
-        for hc in hot_concepts:
-            for sc in stock_concept_parts:
-                if hc in sc or sc in hc:
-                    is_concept_match = True
-                    break
-            if is_concept_match:
-                break
-
-    # 妖股: 始终唤醒
-    demon_cfg = modifiers.get("demon_stock_always_awake", {})
-    limit_threshold = demon_cfg.get("condition", "limit_up_count_6d >= 4")
-    # 简化检测: 近6天涨停次数 (涨跌幅 >= 9.5% 视为涨停)
-    if df_hist is not None and len(df_hist) >= 6:
-        recent_6 = df_hist.tail(6)
-        if 'pct_chg' in recent_6.columns:
-            limit_up_count = (recent_6['pct_chg'] >= 9.5).sum()
-            if limit_up_count >= 4:
-                triggers.append(f"👹妖股({limit_up_count}天涨停)")
-
-    # --- 动态阈值 ---
-    r1 = rules.get("rule_1_volume_attack", {})
-    r2 = rules.get("rule_2_volume_decay", {})
-    r3 = rules.get("rule_3_surge", {})
-    r4 = rules.get("rule_4_crash", {})
-    r5 = rules.get("rule_5_gap_open", {})
-    r6 = rules.get("rule_6_weak_to_strong", {})
-    r7 = rules.get("rule_7_bias_extreme", {})
-    r8 = rules.get("rule_8_resistance_test", {})
-
-    vol_attack_th = r1.get("threshold", 1.8)
-    vol_decay_th = r2.get("threshold", 0.5)
-    surge_th = r3.get("threshold", 3.0)
-    crash_th = r4.get("threshold", -3.0)
-    bias_th = r7.get("threshold", 5.0)
-
-    # 概念匹配时降低门槛
-    if is_concept_match:
-        vol_attack_th = concept_bonus.get("vol_ratio_attack_override", 1.3)
-        vol_decay_th = concept_bonus.get("vol_ratio_decay_override", 0.7)
-
-    # 开盘/尾盘时降低涨跌幅门槛
-    if is_opening:
-        surge_th = modifiers.get("opening_auction_sensitivity", {}).get("surge_threshold_override", 2.0)
-        crash_th = modifiers.get("opening_auction_sensitivity", {}).get("crash_threshold_override", -2.0)
-    elif is_closing:
-        surge_th = modifiers.get("closing_sensitivity", {}).get("surge_threshold_override", 1.5)
-        crash_th = modifiers.get("closing_sensitivity", {}).get("crash_threshold_override", -1.5)
-
-    # --- 8 条 OR 规则 ---
-
-    # Rule 1: 倍量攻击
-    if vol_ratio >= vol_attack_th:
-        triggers.append(f"📈倍量攻击(量比{vol_ratio})")
-
-    # Rule 2: 严重缩量
-    if vol_ratio <= vol_decay_th:
-        triggers.append(f"📉严重缩量(量比{vol_ratio})")
-
-    # Rule 3: 盘中急拉
-    if pct_change >= surge_th:
-        triggers.append(f"🚀急拉({pct_change:.1f}%)")
-
-    # Rule 4: 盘中急跌
-    if pct_change <= crash_th:
-        triggers.append(f"💥急跌({pct_change:.1f}%)")
-
-    # Rule 5: 跳空开盘 (仅前15分钟)
-    if is_opening and df_hist is not None and len(df_hist) >= 1:
-        prev_close = float(df_hist['close'].iloc[-1])
-        if prev_close > 0:
-            open_gap_pct = ((metrics['current_price'] - prev_close) / prev_close) * 100
-            gap_th = r5.get("threshold", 2.0)
-            if abs(open_gap_pct) >= gap_th:
-                direction = "高开" if open_gap_pct > 0 else "低开"
-                triggers.append(f"⏫{direction}({open_gap_pct:+.1f}%)")
-
-    # Rule 6: 弱转强翻红 (前30分钟)
-    if t_min <= 10 * 60 and df_hist is not None and len(df_hist) >= 1:
-        prev_close = float(df_hist['close'].iloc[-1])
-        if prev_close > 0:
-            # 当前已翻红，但开盘曾经为负
-            neg_open_th = r6.get("threshold_negative_open", -1.0)
-            today_open = float(metrics.get('today_open', 0))
-            if today_open > 0:
-                open_pct = ((today_open - prev_close) / prev_close) * 100
-                current_pct = pct_change
-                if open_pct <= neg_open_th and current_pct > 0:
-                    triggers.append(f"⚡弱转强(开{open_pct:+.1f}%→现{current_pct:+.1f}%)")
-
-    # Rule 7: 乖离过大
-    if abs(bias) >= bias_th:
-        direction = "超买" if bias > 0 else "超卖"
-        triggers.append(f"📊乖离过大({direction} {metrics['bias']:+.1f}%)")
-
-    # Rule 8: 压力位试盘 (需要 stock_analyzer 提供压力位)
-    # 简化版: 检查是否逼近近60日最高价
-    if df_hist is not None and len(df_hist) >= 20:
-        recent_high = float(df_hist['high'].tail(60).max())
-        if recent_high > 0:
-            proximity_pct = abs(metrics['current_price'] - recent_high) / recent_high * 100
-            resistance_th = r8.get("threshold_pct", 1.0)
-            if proximity_pct <= resistance_th:
-                triggers.append(f"🎯压力位试盘(距高点{proximity_pct:.1f}%)")
-
-    is_awakened = len(triggers) > 0
-    return is_awakened, triggers
+    triggers = []
+    if len(df_hist) >= 6:
+        recent = df_hist.tail(6)
+        limits = recent["date"].map(lambda day: _get_limit_pct(code, name, day) - DEFAULT_LIMIT_TOLERANCE_PCT)
+        boards = int(recent["pct_chg"].ge(limits).sum())
+        if boards >= 4:
+            triggers.append(f"👹妖股({boards}天涨停)")
+    triggers.extend(message for triggered, message in (
+        (vol_ratio >= attack, f"📈倍量攻击(量比{vol_ratio})"),
+        (vol_ratio <= decay, f"📉严重缩量(量比{vol_ratio})"),
+        (pct_change >= surge, f"🚀急拉({pct_change:.1f}%)"),
+        (pct_change <= crash, f"💥急跌({pct_change:.1f}%)"),
+    ) if triggered)
+    price, previous = metrics["current_price"], finite_number(df_hist["close"].iloc[-1], 0)
+    if previous > 0 and OPEN <= minute <= OPEN + 30:
+        gap = (price / previous - 1) * 100
+        if opening and abs(gap) >= _threshold(evo_config, "rule_5_gap_open", 2.0):
+            triggers.append(f"⏫{'高开' if gap > 0 else '低开'}({gap:+.1f}%)")
+        today_open = metrics.get("today_open", 0)
+        opening_pct = (today_open / previous - 1) * 100
+        weak_open = _threshold(evo_config, "rule_6_weak_to_strong", -1.0, "threshold_negative_open")
+        if today_open > 0 and opening_pct <= weak_open and pct_change > 0:
+            triggers.append(f"⚡弱转强(开{opening_pct:+.1f}%→现{pct_change:+.1f}%)")
+    if abs(bias) >= _threshold(evo_config, "rule_7_bias_extreme", 5.0):
+        triggers.append(f"📊乖离过大({'超买' if bias > 0 else '超卖'} {bias:+.1f}%)")
+    if len(df_hist) >= 20:
+        high = finite_number(df_hist["high"].tail(60).max(), 0)
+        if high > 0:
+            proximity = abs(price / high - 1) * 100
+            if proximity <= _threshold(evo_config, "rule_8_resistance_test", 1.0, "threshold_pct"):
+                triggers.append(f"🎯压力位试盘(距高点{proximity:.1f}%)")
+    return bool(triggers), triggers
 
 
-def get_polling_interval(evo_config):
-    """
-    根据时段返回轮询间隔:
-    开盘/尾盘 → 3分钟, 盘中常规 → 5分钟
-    """
-    sleep_cfg = evo_config.get("sleep_settings", {})
-    now = datetime.now()
-    t_min = now.hour * 60 + now.minute
-
-    if 9 * 60 + 30 <= t_min <= 10 * 60:     # 开盘30分钟
-        base = sleep_cfg.get("opening_interval", 180)
-    elif 14 * 60 + 30 <= t_min <= 15 * 60:  # 尾盘30分钟
-        base = sleep_cfg.get("closing_interval", 180)
-    else:
-        base = sleep_cfg.get("base_interval", 300)
-
-    jitter_range = sleep_cfg.get("jitter_range", [2, 5])
-    interval = base + random.uniform(*jitter_range)
-    close_min = 15 * 60
-    if t_min < close_min:
-        seconds_to_close = close_min * 60 - (now.hour * 3600 + now.minute * 60 + now.second)
-        # Do not sleep past the market close boundary; the main loop exits at 15:00.
-        interval = min(interval, max(1.0, seconds_to_close))
-    return interval
+def _compute_breakout_score(vol_ratio, pct_change, minutes_elapsed, config):
+    vr = finite_number(config.get("BREAKOUT_CONFIRM_VR"), 2.0)
+    minutes = config_int(config.get("BREAKOUT_CONFIRM_MINUTES"), 10, minimum=0)
+    threshold = config_int(config.get("BREAKOUT_CONFIRM_SCORE_THRESHOLD"), 2)
+    checks = (vol_ratio >= vr, minutes_elapsed >= minutes, pct_change > 0)
+    score = sum(checks)
+    detail = " | ".join(f"{label}{'✓' if passed else '✗'}" for label, passed in zip(("量比", "时段", "涨幅"), checks))
+    return {"score": score, "confirmed": score >= threshold, "detail": detail}
 
 
-def _as_bool(value, default=False):
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    s = str(value).strip().lower()
-    if s in {"1", "true", "yes", "on"}:
-        return True
-    if s in {"0", "false", "no", "off", ""}:
-        return False
-    return default
+def _simulation_quotes(frame):
+    """Index canonical spot quotes once per poll. 成交量 is already in lots."""
+    import pandas as pd
+
+    needed = {"代码", "最新价", "成交量", "涨跌幅"}
+    if frame is None or not needed <= set(frame.columns):
+        return {}
+    quotes = frame.loc[:, ["代码", "最新价", "成交量", "涨跌幅"]].copy()
+    quotes[["最新价", "成交量", "涨跌幅"]] = quotes[["最新价", "成交量", "涨跌幅"]].apply(pd.to_numeric, errors="coerce")
+    quotes["名称"] = frame["名称"] if "名称" in frame else frame["代码"]
+    quotes["今开"] = pd.to_numeric(frame["今开"], errors="coerce") if "今开" in frame else 0.0
+    return quotes.drop_duplicates("代码", keep="first").set_index("代码").to_dict("index")
 
 
-def _safe_float(value, default=0.0):
+def _quote_metrics(analyzer, quote, history, now):
+    price, volume, change = (finite_number(quote.get(key)) for key in ("最新价", "成交量", "涨跌幅"))
+    if (price is None or price <= 0 or volume is None or volume < 0 or change is None
+            or history is None or len(history) < 5):
+        return None
+    last_five = history.tail(5)
+    if (any(finite_number(value, 0) <= 0 for value in last_five["close"])
+            or any(finite_number(value, -1) < 0 for value in last_five["volume"])
+            or last_five["volume"].sum() <= 0):
+        return None
+    today_open = finite_number(quote.get("今开"), 0.0)
+    metrics = analyzer.calculate_realtime_metrics(history, {
+        "current_price": price, "volume": volume, "time": now.strftime("%H:%M:%S"), "today_open": today_open,
+    })
+    metrics["today_open"] = today_open
+    metrics["pct_change"] = change
+    metrics["vol_ratio_reliable"] = metrics["minutes_elapsed"] >= 5
+    if not metrics["vol_ratio_reliable"]:
+        metrics["vol_ratio"] = 1.0
+    return metrics
+
+
+def _mq_float(value):
+    # Keep the MQ caller's existing numeric defaults.
     try:
         return float(value)
-    except Exception:
-        return default
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
 
 
-def _recent_days_from_hist(df_hist):
-    recent_days = []
-    if df_hist is None or len(df_hist) < 1:
-        return recent_days
-    for _, row in df_hist.tail(3).iterrows():
-        recent_days.append(
-            {
-                "pct_chg": _safe_float(row.get("pct_chg"), 0.0),
-                "vol_ratio": 1.0,
-            }
-        )
-    return recent_days
+def _recent_days_from_hist(hist):
+    if hist is None or hist.empty:
+        return []
+    changes = hist["pct_chg"].tail(3).map(_mq_float) if "pct_chg" in hist else [0.0] * min(3, len(hist))
+    return [{"pct_chg": change, "vol_ratio": 1.0} for change in changes]
+
+
+def _mq_quote_rows(frame):
+    if frame is None or frame.empty or "代码" not in frame:
+        return None
+    codes = frame["代码"].astype(str).str.replace(r"^[a-zA-Z]+", "", regex=True).str.zfill(6)
+    return frame.assign(代码=codes).drop_duplicates("代码", keep="last").set_index("代码")
 
 
 def _build_rank_stock_data(stocks, realtime_df, history_cache):
+    rows = _mq_quote_rows(realtime_df)
+    if rows is None:
+        return {}
+    records = rows.reindex(stocks).to_dict("index")
     stock_data = {}
-    if realtime_df is None or realtime_df.empty or "代码" not in realtime_df.columns:
-        return stock_data
-
-    rows = realtime_df.copy()
-    rows["代码"] = (
-        rows["代码"]
-        .astype(str)
-        .str.replace(r"^[a-zA-Z]+", "", regex=True)
-        .str.zfill(6)
-    )
-    rows = rows.drop_duplicates(subset=["代码"], keep="last").set_index("代码")
-
     for code in stocks:
         hist = history_cache.get(code)
-        if code not in rows.index:
-            stock_data[code] = {
-                "name": code,
-                "suspended": True,
-                "limit_down": False,
-                "opened": False,
-                "current_price": 0.0,
-                "pct_chg": 0.0,
-                "vol_ratio": 0.0,
-                "recent_days": _recent_days_from_hist(hist),
-            }
-            continue
-
-        row = rows.loc[code]
-        current_price = _safe_float(row.get("最新价"), 0.0)
-        pct_chg = _safe_float(row.get("涨跌幅"), 0.0)
-        current_vol = _safe_float(row.get("成交量"), 0.0)
-        avg_vol = 0.0
-        if hist is not None and len(hist) >= 5 and "volume" in hist.columns:
-            avg_vol = _safe_float(hist["volume"].tail(5).mean(), 0.0)
-        vol_ratio = round(current_vol / avg_vol, 2) if avg_vol > 0 else 0.0
-
+        opened = code in rows.index
+        row = records[code] if opened else {}
+        price = _mq_float(row.get("最新价"))
+        pct = _mq_float(row.get("涨跌幅"))
+        avg = _mq_float(hist["volume"].tail(5).mean()) if hist is not None and len(hist) >= 5 and "volume" in hist else 0.0
         stock_data[code] = {
-            "name": str(row.get("名称") or code),
-            "suspended": current_price <= 0,
-            "limit_down": pct_chg <= -9.5,
-            "opened": True,
-            "current_price": current_price,
-            "pct_chg": pct_chg,
-            "vol_ratio": vol_ratio,
-            "recent_days": _recent_days_from_hist(hist),
+            "name": str(row.get("名称") or code), "suspended": price <= 0, "limit_down": pct <= -9.5,
+            "opened": opened, "current_price": price, "pct_chg": pct, "recent_days": _recent_days_from_hist(hist),
+            "vol_ratio": round(_mq_float(row.get("成交量")) / avg, 2) if opened and avg > 0 else 0.0,
         }
-
     return stock_data
 
 
 def _extract_latest_prices(realtime_df, codes):
-    if realtime_df is None or realtime_df.empty or "代码" not in realtime_df.columns:
+    rows = _mq_quote_rows(realtime_df)
+    if rows is None:
         return {}
-    rows = realtime_df[["代码", "最新价"]].copy()
-    rows["代码"] = (
-        rows["代码"]
-        .astype(str)
-        .str.replace(r"^[a-zA-Z]+", "", regex=True)
-        .str.zfill(6)
+    prices = rows["最新价"]
+    return {code: _mq_float(prices.at[code]) for code in codes if code in prices.index}
+
+
+INTRADAY_PROMPT = """结合方针、报告 R 与盘中证据给出模拟决策。
+R 对齐与追高纠偏：BUY 引用确认价或触发条件及站稳证据，只写“量比放大/翻红/修复”不够。辨别压力冲高回落、单根脉冲和午后缩量急拉。追价风险写“已远离确认价/追高性价比不足”。
+主线/情绪核心强确认再评估：主线核心及妖股、情绪龙、连板高度票有独立高度辨识度。出现连续站稳、封板带动分支扩散或午后容量锚走强时，不能只用“远离确认价/乖离过大”一票否决，可重新切到副剧本小仓 BUY。不能沿用早盘“首波探路不追”的理由全天 WAIT。
+非主线杂毛（不含妖股/情绪龙/连板高度票）：普通非主线股只有在低位或回踩确认价附近满足确认时才降低乖离权重。高乖离、急拉、量比回落时继续 WAIT。
+评估历史教训是否适用，优先于身份标签。引用强烈反对模式时写明模式键。WAIT 写出具体否决证据。只输出 JSON 对象，action 为 BUY/WAIT/SELL，reason 为简短依据，confidence 为 0–100 整数。"""
+
+_CAUTIOUS_REPORT = ("WAIT", "HOLD", "压力测试", "反抽减仓", "反抽先减仓", "不追高", "站稳后再跟随", "站稳关键位")
+_REPAIR_VOLUME_FLOOR = 1.2
+_BREAKOUT_VETO_KEYWORDS = {
+    "跌停", "炸板", "系统性", "崩盘", "资金撤", "大幅杀跌", "拉高出货", "出逃",
+    "恐慧", "反转", "崩溃", "止损", "减仓", "避险", "做空", "利空",
+    "limit down", "breakdown", "collapse", "dump", "panic", "reversal",
+    "追高", "回落", "熔断", "跌回", "未站稳", "确认价", "量比回落",
+}
+
+
+def _report_is_cautious(report):
+    scenarios = report.get("scenarios") or {}
+    text = " ".join(str(value or "") for value in (
+        report.get("final_decision"), report.get("reason"), scenarios.get("primary"),
+    )).upper()
+    return any(token in text for token in _CAUTIOUS_REPORT)
+
+
+def _report_levels(report):
+    levels = report.get("dynamic_thresholds") or {}
+    return {key: value for key in ("reclaim_price", "breakout_confirm_price")
+            if (value := finite_number(levels.get(key))) is not None and value > 0}
+
+
+def _buy_follow_through_failed(metrics, levels, previous):
+    if previous.get("simulated_decision") != "BUY":
+        return False
+    snapshot = previous.get("snapshot") or {}
+    prior_price, prior_ratio = finite_number(snapshot.get("price"), 0), finite_number(snapshot.get("vol_ratio"), 0)
+    ratio = metrics["vol_ratio"]
+    lost_level = any(metrics["current_price"] < level <= prior_price for level in levels)
+    volume_faded = metrics["vol_ratio_reliable"] and ratio <= _REPAIR_VOLUME_FLOOR and prior_ratio > ratio
+    return lost_level or volume_faded
+
+
+def _repair_veto(metrics, report, history, strong_core, near_limit, evo_config, *, surge_threshold=None):
+    """Use same-session observations and typed report levels for buy eligibility."""
+    price, ratio = metrics["current_price"], metrics["vol_ratio"]
+    reliable = metrics["vol_ratio_reliable"]
+    levels = _report_levels(report).values()
+    previous = history[-1] if history else {}
+    prior_price = finite_number((previous.get("snapshot") or {}).get("price"), 0)
+    on_levels = [level for level in levels if price >= level]
+    if _buy_follow_through_failed(metrics, levels, previous):
+        return "前次 BUY 后跌回确认价或量比回落"
+
+    cautious = _report_is_cautious(report)
+    near_band = _threshold(evo_config, "rule_8_resistance_test", 1.0, "threshold_pct")
+    near_level = bool(on_levels) and (price / max(on_levels) - 1) * 100 <= near_band + 1e-9
+    high_bias = metrics["bias"] >= _threshold(evo_config, "rule_7_bias_extreme", 5.0)
+    if surge_threshold is None:
+        surge_threshold = _threshold(evo_config, "rule_3_surge", 3.0)
+    surge = metrics["pct_change"] >= surge_threshold
+    # A near-limit leader can be re-evaluated when its own report trigger is satisfied.
+    strong_retest = strong_core and near_limit and reliable and ratio > _REPAIR_VOLUME_FLOOR and (bool(on_levels) or not levels)
+    if (cautious or high_bias and surge) and not strong_core and not near_level:
+        return "已远离确认价/追高性价比不足"
+    follow_through = reliable and ratio > _REPAIR_VOLUME_FLOOR and any(prior_price >= level for level in on_levels)
+    if cautious and not (follow_through or strong_retest):
+        return "尚无确认价上的持续量价证据"
+    if metrics["minutes_elapsed"] < 40 and surge and not (follow_through or strong_retest):
+        return "早盘首波急拉尚无二次确认"
+    return ""
+
+
+def _intraday_response(payload):
+    if not isinstance(payload, dict) or payload.get("action") not in ("BUY", "WAIT", "SELL"):
+        return None
+    reason, raw_confidence = payload.get("reason"), payload.get("confidence")
+    confidence = finite_number(raw_confidence) if type(raw_confidence) in (int, float) else None
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    if confidence is None or not 0 <= confidence <= 100 or not confidence.is_integer():
+        return None
+    return {"action": payload["action"], "reason": reason.strip(), "confidence": int(confidence)}
+
+
+def _apply_intraday_discipline(result, *, identity, repair_veto, breakout_confirmed, pattern_warnings, config):
+    if result is None:
+        return {"action": "WAIT", "identity": identity, "reason": "LLM降级", "confidence": 0}
+    result = {**result, "identity": identity}
+    action, reason = result["action"], result["reason"]
+    if repair_veto and action in {"BUY", "WAIT"}:
+        return {**result, "action": "WAIT", "confidence": min(result["confidence"], 85),
+                "reason": repair_veto if action == "BUY" else reason}
+    substantive_veto = any(keyword in reason.lower() for keyword in _BREAKOUT_VETO_KEYWORDS)
+    if action == "WAIT" and breakout_confirmed and not repair_veto and not substantive_veto:
+        # Preserve the configured upgrade for a valid reply that has no concrete veto.
+        if str(config.get("BREAKOUT_FORCE_UPGRADE", False)).strip().lower() in {"true", "1", "yes"}:
+            result.update(action="BUY", _breakout_forced_upgrade=True)
+        else:
+            result["_breakout_veto_unsubstantiated"] = True
+    if result["action"] == "BUY":
+        if breakout_confirmed:
+            result["confidence"] = max(55, result["confidence"])
+        opposed = (line.removeprefix("⚠️强烈反对: ").partition("(")[0]
+                   for line in pattern_warnings.splitlines() if line.startswith("⚠️强烈反对: "))
+        if any(key and key in reason for key in opposed):
+            result["confidence"] = min(40, result["confidence"])
+    elif action == "WAIT" and not substantive_veto:
+        result["confidence"] = min(85, max(60, result["confidence"]))
+    return result
+
+
+def _herd_prompt_label(code):
+    try:
+        signal = _load_herd_signal()
+        holding = {str(item).strip() for item in signal.get("holding", []) if str(item).strip()} if is_herd_active(signal) else set()
+        if str(code) in holding:
+            candidate = _herd_candidate(signal, code)
+            uni = signal.get("uniqueness", {})
+            uni = uni if isinstance(uni, dict) else {}
+            ratio = "N/A" if uni.get("ratio") is None else f"{float(uni['ratio']):.2f}"
+            return (
+                f"量化抱团: signal={signal.get('signal', 'WAIT')} score={int(candidate.get('score', 0) or 0)} "
+                f"amount={float(candidate.get('turnover_amount', 0) or 0):.1f}亿 "
+                f"tr={float(candidate.get('turnover_rate', 0) or 0):.1f}% vr={float(candidate.get('volume_ratio', 0) or 0):.1f} "
+                f"uni={uni.get('status', 'N/A')} ratio={ratio}"
+            )
+    except Exception:
+        pass
+    return ""
+
+
+def llm_intraday_think(client, model, context, metrics, memory, code, name, history, bundle, patterns, config, evo_config, now, remaining):
+    concepts = _stock_concepts(context, code)
+    mainline = _concept_match(concepts, context.get("source_concepts", []))
+    listed = code in context.get("evening_codes", [])
+    if mainline:
+        identity = "🐲钦定真龙" if listed else "🦖风口边缘"
+    else:
+        identity = "🦖解盘跟踪" if listed else "🦖概念观察" if concepts else "🐛跟风杂毛"
+    report = bundle.get("selected") or {}
+    strong_core = (mainline or listed or bool(report.get("is_demon"))
+                   or config_int(report.get("limit_up_count_6d"), 0) >= 2
+                   or any(trigger.startswith("👹妖股") for trigger in metrics["triggers"]))
+    near_limit = metrics["pct_change"] >= _get_limit_pct(code, name, now.date()) - DEFAULT_LIMIT_TOLERANCE_PCT
+    attack, decay, surge, crash = _awakening_thresholds(evo_config, _clock_minutes(now), mainline)
+    veto = _repair_veto(metrics, report, history, strong_core, near_limit, evo_config, surge_threshold=surge)
+    breakout = metrics["breakout"]
+    observations = [{key: row.get(key) for key in ("timestamp", "simulated_decision", "confidence", "snapshot", "llm_reason")}
+                    for row in history[-3:]]
+    prompt = "\n".join((
+        INTRADAY_PROMPT, f"{name}({code}) {identity} | 概念 {'/'.join(concepts[:3])} | {now:%H:%M:%S}",
+        f"方针 {context.get('battle_plan') or '无'} | 风口 {'/'.join(context.get('source_concepts') or [])}",
+        _herd_prompt_label(code),
+        f"盘口 现价={metrics['current_price']} 量比={metrics['vol_ratio']} 乖离={metrics['bias']}% 已交易={metrics['minutes_elapsed']}分钟",
+        f"唤醒阈值 量比≥{attack:g}/≤{decay:g} 涨跌幅≥{surge:g}%/≤{crash:g}%",
+        f"确认评分 {breakout['score']}/3 {'CONFIRMED' if breakout['confirmed'] else 'UNCONFIRMED'} {breakout['detail']}",
+        f"追高过滤: {veto or '通过'}", f"R:\n{build_report_summary(bundle)}\n报告确认价 {_report_levels(report)}",
+        f"最新教训 {(memory.get('trap_history') or [])[-2:]}",
+        f"历史判断 {observations}", f"个股标签 {memory.get('tags', [])}，历史记录 {memory.get('last_calls', [])}", patterns,
+    ))
+    result = call_llm_json(
+        client, model, prompt, _intraday_response,
+        options=llm_completion_options(config, "EVOLUTION_MAX_COMPLETION_TOKENS", 8000, timeout=180),
+        temperature=0.2, attempts=2, retry_delay=0.5, label=f"盘中模拟 {code}", remaining=remaining,
     )
-    rows = rows.drop_duplicates(subset=["代码"], keep="last").set_index("代码")
-    out = {}
-    for code in codes:
-        if code in rows.index:
-            out[code] = _safe_float(rows.at[code, "最新价"], 0.0)
-    return out
+    return _apply_intraday_discipline(result, identity=identity, repair_veto=veto,
+                                      breakout_confirmed=breakout["confirmed"], pattern_warnings=patterns, config=config)
 
 
-# ==================== 主循环 ====================
+def _simulation_record(now, code, name, metrics, triggers, context, bundle, decision, rank_result):
+    report = bundle.get("selected") or {}
+    scenarios = report.get("scenarios") or {}
+    rank_result = rank_result if isinstance(rank_result, dict) else {}
+    selected = next((candidate for candidate in rank_result.get("buy_candidates", [])
+                     if isinstance(candidate, dict) and str(candidate.get("code", "")) == code), {})
+    try:
+        rank = int(selected["rank"]) if selected.get("rank") is not None else None
+    except (ValueError, TypeError, OverflowError):
+        rank = None
+    return {
+        "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"), "code": code, "name": name, "triggers": triggers,
+        "context_fingerprint": {
+            "sentiment": context["sentiment"], "temperature": context["temperature"],
+            "battle_plan": context["battle_plan"][:120], "identity": decision["identity"],
+            "source_concepts": context["source_concepts"],
+        },
+        "report_context_fingerprint": {
+            **report_fingerprint(bundle), "final_decision": report.get("final_decision", ""),
+            "trade_style": report.get("trade_style", ""),
+            **{key: scenarios.get(key, "") for key in ("primary", "secondary", "circuit_breaker")},
+        },
+        "snapshot": {
+            "price": metrics["current_price"], "vol_ratio": metrics["vol_ratio"],
+            "vol_ratio_raw": metrics.get("vol_ratio_raw", metrics["vol_ratio"]),
+            "vol_ratio_reliable": metrics["vol_ratio_reliable"], "ma_bias": metrics["bias"],
+            "pct_change": metrics["pct_change"], "today_open": metrics["today_open"],
+        },
+        "simulated_decision": decision["action"], "llm_reason": decision["reason"], "confidence": decision["confidence"],
+        "mq_selected": bool(selected), "mq_rank": rank, "mq_cycle_id": rank_result.get("cycle_id", ""),
+    }
+
+
+def _start_mq(config, client, model, before_close):
+    if not _bool(config.get("MQ_ENABLED", False)) or not before_close():
+        return None, None
+    try:
+        from core.myquant_bridge import MyQuantBridge
+        from core.mq_signal_handler import MQSignalHandler
+        from core.mq_stock_ranker import MQStockRanker
+
+        bridge = MyQuantBridge(config)
+        handler = MQSignalHandler(config, bridge)
+        handler.load_state()
+        if not before_close():
+            return None, None
+        reconciliation = handler.reconcile()
+        ranker = MQStockRanker(config, client, model)
+        logger.info("MQ 初始化完成: reconcile=%s intended=%d", reconciliation, len(handler.intended_positions))
+        return handler, ranker
+    except Exception:
+        logger.exception("MQ 执行链不可用，降级为仅模拟")
+        return None, None
+
+
+def _update_mq_ranks(handler, ranker, ranks_done, current_rank, now, can_act, stocks, frame, history, context):
+    stock_data = None
+    for rank_id, minute in (("open", OPEN + 1), ("pm", RESUME + 5)):
+        if rank_id in ranks_done or _clock_minutes(now) < minute or not can_act():
+            continue
+        try:
+            rank_context = f"battle_plan={context['battle_plan']}\nsource_concepts={','.join(context['source_concepts']) or 'none'}"
+            if stock_data is None:
+                stock_data = _build_rank_stock_data(stocks, frame, history)
+            stock_memory = load_json(DATA_DIR / "stock_memory.json", {}) or {}
+            if not can_act():
+                break
+            current_rank = ranker.rank(
+                stocks, stock_data, handler.intended_positions,
+                stock_memory, rank_context, cycle_id=rank_id,
+            )
+            ranks_done.add(rank_id)
+            if current_rank and can_act():
+                handler.process_hold_assessments(current_rank)
+                logger.info("[MQ] %s rank ready: buy=%d hold=%d", rank_id, len(current_rank.get("buy_candidates", [])),
+                            len(current_rank.get("hold_assessments", [])))
+        except Exception:
+            logger.exception("[MQ] rank pipeline failed")
+            break
+    return current_rank
+
 
 def run_daemon():
-    """盘中静默模拟主循环 (8-Rule Awakening System)"""
-    logger.info("=" * 60)
-    logger.info("🧬 V8.0 Evolution Daemon 启动 (8-Rule Awakening v2.0)")
-    logger.info(f"⏰ 当前时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    logger.info("=" * 60)
+    configure_logging("evolution.log")
+    now = market_time()
+    session = now.date()
 
-    config = load_config()
-    evo_config = load_json(DATA_DIR / "evolution_config.json")
-    enable_report_context_for_intraday = bool(config.get("ENABLE_REPORT_CONTEXT_FOR_INTRADAY", True))
+    def before_close():
+        current = market_time()
+        return current.date() == session and _clock_minutes(current) < CLOSE
 
-    # 打印规则摘要
-    rules = evo_config.get("awakening_rules", {})
-    rule_names = [v.get("name", k) for k, v in rules.items() if isinstance(v, dict)]
-    logger.info(f"📜 唤醒规则 ({len(rule_names)} 条): {', '.join(rule_names)}")
+    def can_act():
+        current = market_time()
+        return current.date() == session and is_trading_time(current)
 
-    # LLM 客户端
-    client = create_llm_client(config)
-    model = config.get("EVOLUTION_LLM_MODEL", "gpt-5.6-luna")
-    if not client:
-        logger.error("❌ 无法初始化 LLM 客户端，退出")
+    def remaining():
+        current = market_time()
+        if current.date() != session or not is_trading_time(current):
+            return 0
+        until = current.replace(hour=11, minute=30, second=0, microsecond=0)
+        return (until - current).total_seconds() if _clock_minutes(current) < LUNCH else seconds_to_close(current)
+
+    if not trading_calendar.is_cn_trading_day(session) or not before_close():
+        logger.info("盘中模拟已在收盘边界外")
         return
-
-    analyzer = StockTrendAnalyzer()
-
-    mq_enabled = _as_bool(config.get("MQ_ENABLED", False), False)
-    mq_bridge = None
-    mq_handler = None
-    mq_ranker = None
-    mq_open_rank_done = False
-    mq_pm_rank_done = False
-    mq_rank_result = None
-
-    if mq_enabled:
-        if not HAS_MQ_STACK:
-            logger.error("❌ MQ_ENABLED=true 但 MQ 栈模块不可用，降级为仅模拟模式")
-            mq_enabled = False
-        else:
-            try:
-                mq_bridge = MyQuantBridge(config)
-                mq_handler = MQSignalHandler(config, mq_bridge)
-                mq_handler.load_state()
-                reconcile_state = mq_handler.reconcile()
-                mq_ranker = MQStockRanker(config, client, model)
-                logger.info(
-                    "✅ MQ 执行链初始化完成: reconcile=%s intended=%d",
-                    reconcile_state,
-                    len(mq_handler.intended_positions),
-                )
-            except Exception as e:
-                logger.error(f"❌ MQ 执行链初始化失败，降级为仅模拟模式: {e}", exc_info=True)
-                mq_enabled = False
-
-    # 启动反爬抖动
-    twin_dynamic_sleep("start")
-
-    # [Fix V8.0.5] 加载真实情报链（根目录 evening_review_stocks.json）
-    evening_intel = load_json(EVENING_STOCKS_PATH)
-    if evening_intel:
-        battle_plan = (evening_intel.get("market_sentiment", "") or "").strip()
-        market_context = {
-            # 兼容旧复盘字段
-            "sentiment": battle_plan if battle_plan else "未知",
-            "temperature": "未知",
-            # 新情报字段
-            "battle_plan": battle_plan,
-            "source_concepts": evening_intel.get("source_concepts", []) or [],
-            "evening_stock_concepts": evening_intel.get("stock_concepts", {}) or {},
-            "evening_codes": evening_intel.get("codes", []) or [],
-        }
-        logger.info(
-            f"🌙 晚间解盘情报加载成功: 方针={battle_plan[:60]}, "
-            f"概念主线={market_context['source_concepts']}, 解盘候选={len(market_context['evening_codes'])}只"
-        )
-    else:
-        market_context = {
-            "sentiment": "未知",
-            "temperature": "未知",
-            "battle_plan": "",
-            "source_concepts": [],
-            "evening_stock_concepts": {},
-            "evening_codes": [],
-        }
-        logger.warning("⚠️ evening_review_stocks.json 未找到或为空，以空解盘情报运行")
-
-    # 概念库兜底（自选股常用）
     from concept_db import load_concept_db
-    concept_db_data = load_concept_db() or {}
-    market_context["concept_db"] = concept_db_data
-    logger.info(f"📚 概念库加载: {len(concept_db_data)} 只股票有概念映射")
+    from stock_analyzer import StockTrendAnalyzer
 
-    if enable_report_context_for_intraday:
-        report_context_store = load_report_context()
-        market_context["report_context_store"] = report_context_store
-        logger.info("🧠 报告上下文接入开启: 已加载 report_strategy_context.json")
-    else:
-        market_context["report_context_store"] = {}
-        logger.info("🧠 报告上下文接入关闭: ENABLE_REPORT_CONTEXT_FOR_INTRADAY=false")
-
-    hot_concepts = market_context.get("source_concepts", [])
-
-    # 获取监控池并预加载历史数据
-    stocks = get_watch_list()
-    if not stocks:
-        logger.warning("⚠️ 监控池为空，退出")
+    config = load_runtime_config()
+    settings = load_json(DATA_DIR / "evolution_config.json", {}) or {}
+    try:
+        client = create_llm_client(config)
+    except Exception:
+        logger.exception("LLM 客户端初始化失败")
         return
+    model = config.get("EVOLUTION_LLM_MODEL", "gpt-5.6-luna")
+    try:
+        handler, ranker = _start_mq(config, client, model, before_close)
+        if seconds_to_close() > 30:
+            twin_dynamic_sleep("start")
+        intel = _load_evening_intel(session)
+        battle_plan = str(intel.get("market_sentiment") or "").strip()
+        context = {
+            "sentiment": battle_plan or "未知", "temperature": "未知", "battle_plan": battle_plan,
+            "source_concepts": intel.get("source_concepts") or [], "evening_stock_concepts": intel.get("stock_concepts") or {},
+            "evening_codes": _extract_codes(intel), "concept_db": load_concept_db() or {},
+        }
+        reports = load_report_context() if config.get("ENABLE_REPORT_CONTEXT_FOR_INTRADAY", True) else {}
+        stocks = get_watch_list(intel)
+        if not stocks:
+            logger.warning("盘中监控池为空")
+            return
+        history = fetch_history_batch(stocks, session, before_close)
+        previous = {code: frame.loc[frame["date"] < session.isoformat()] for code, frame in history.items()}
+        _run_cycles(client.with_options(max_retries=0), model, settings, config, context, reports, stocks, history, previous,
+                    StockTrendAnalyzer(), handler, ranker, can_act, before_close, remaining)
+    finally:
+        client.close()
 
-    logger.info(f"📋 监控池: {len(stocks)} 只 → {stocks}")
-    logger.info("📊 正在加载历史数据...")
-    history_cache = fetch_history_batch(stocks)
-    logger.info(f"✅ 历史数据就绪: {len(history_cache)}/{len(stocks)} 只成功")
 
-    # [V8.0.4 Patch 新增] 唤醒冷却记忆库
-    # 格式: { "002028": {"📈倍量攻击": "09:35:00", "🚀急拉": "10:05:00"} }
-    daily_awaken_memory = {}
-
-    # [V8.1] 日内决策缓存 (供 LLM 轨迹上下文)
-    today_sim_cache = defaultdict(list)
-
-    # 主轮询循环
-    cycle = 0
-    total_awakened = 0
-
-    while True:
-        # 同 is_trading_time，用 Asia/Shanghai 判断 15:00 退出点
-        now = datetime.now(tz=_TZ_SH) if _TZ_SH else datetime.now()
-        t = now.hour * 60 + now.minute
-
-        if t >= 15 * 60:
-            logger.info("🛑 15:00 已到，今日盘中模拟结束")
-            break
-            
-        if not is_trading_time():
-            if cycle == 0:
-                logger.info("⏳ 未到开盘时间，等待中...")
-            time.sleep(60)
+def _run_cycles(client, model, settings, config, context, reports, stocks, history, previous,
+                analyzer, handler, ranker, can_act, before_close, remaining):
+    rank_result, ranks_done = None, set()
+    cooldowns, decisions = defaultdict(dict), defaultdict(list)
+    cycle, total_awakened = 0, 0
+    while before_close():
+        if not can_act():
+            time.sleep(min(60, seconds_to_close()))
             continue
-            
         cycle += 1
-        now_str = datetime.now().strftime('%H:%M:%S')
-        logger.info(f"--- 轮询 #{cycle} ({now_str}) ---")
-        matched_quotes = 0
-        evaluated_stocks = 0
-
-        # 刷新全市场实时数据（通过 data_provider 统一入口）
-        realtime_df = None
         try:
-            dp = get_provider()
-            spot_result = dp.get_spot_snapshot()
-            if spot_result.ok and spot_result.data is not None and not spot_result.data.empty:
-                realtime_df = spot_result.data
-                logger.info(f"实时行情(data_provider)刷新成功 ({len(realtime_df)} 只, stale={spot_result.stale})")
-            else:
-                logger.warning(f"实时行情(data_provider)获取失败: {spot_result.error_code}")
-        except Exception as e:
-            logger.error(f"实时行情(data_provider)异常: {e}")
-
-        if realtime_df is None or realtime_df.empty:
-            logger.error("❌ 实时行情双源均获取失败，跳过本轮轮询")
-            time.sleep(60)
+            result = get_provider().get_spot_snapshot()
+            frame = result.data if result.ok else None
+        except Exception:
+            logger.exception("实时行情获取失败")
+            frame = None
+        if not can_act():
             continue
+        if frame is None or frame.empty:
+            time.sleep(min(60, seconds_to_close()))
+            continue
+        now = market_time()
 
-        if mq_enabled and mq_ranker and mq_handler:
+        if handler and ranker:
+            rank_result = _update_mq_ranks(handler, ranker, ranks_done, rank_result, now, can_act, stocks, frame, history, context)
+        if handler and can_act():
             try:
-                stock_memory_all_for_rank = load_json(DATA_DIR / "stock_memory.json")
-                stock_data_for_rank = _build_rank_stock_data(stocks, realtime_df, history_cache)
-                rank_context = (
-                    f"battle_plan={market_context.get('battle_plan', '')}\n"
-                    f"source_concepts={','.join(hot_concepts) if hot_concepts else 'none'}"
-                )
+                signal = _load_herd_signal()
+                if can_act():
+                    actions = handler.process_herd_signal(signal)
+                    if actions:
+                        logger.info("[Herd] intents: %s", " | ".join(actions))
+            except Exception:
+                logger.exception("[Herd] process failed")
 
-                if (not mq_open_rank_done) and (t >= 9 * 60 + 31):
-                    mq_rank_result = mq_ranker.rank(
-                        stocks,
-                        stock_data_for_rank,
-                        mq_handler.intended_positions,
-                        stock_memory_all_for_rank if isinstance(stock_memory_all_for_rank, dict) else {},
-                        rank_context,
-                        cycle_id="open",
-                    )
-                    mq_open_rank_done = True
-                    if mq_rank_result:
-                        mq_handler.process_hold_assessments(mq_rank_result)
-                        logger.info(
-                            "[MQ] open rank ready: buy=%d hold=%d",
-                            len(mq_rank_result.get("buy_candidates", [])),
-                            len(mq_rank_result.get("hold_assessments", [])),
-                        )
-
-                if (not mq_pm_rank_done) and (t >= 13 * 60 + 5):
-                    mq_rank_result = mq_ranker.rank(
-                        stocks,
-                        stock_data_for_rank,
-                        mq_handler.intended_positions,
-                        stock_memory_all_for_rank if isinstance(stock_memory_all_for_rank, dict) else {},
-                        rank_context,
-                        cycle_id="pm",
-                    )
-                    mq_pm_rank_done = True
-                    if mq_rank_result:
-                        mq_handler.process_hold_assessments(mq_rank_result)
-                        logger.info(
-                            "[MQ] pm rank ready: buy=%d hold=%d",
-                            len(mq_rank_result.get("buy_candidates", [])),
-                            len(mq_rank_result.get("hold_assessments", [])),
-                        )
-            except Exception as e:
-                logger.error(f"[MQ] rank pipeline failed: {e}", exc_info=True)
-
-        if mq_enabled and mq_handler:
-            try:
-                herd_data = _load_herd_signal()
-                herd_actions = mq_handler.process_herd_signal(herd_data)
-                if herd_actions:
-                    logger.info("[Herd] intents: %s", " | ".join(herd_actions))
-            except Exception as e:
-                logger.error(f"[Herd] process failed: {e}", exc_info=True)
-
-        awakened_this_round = 0
-
+        # Stale quotes still follow the existing MQ paths. Simulated orders need current evidence.
+        quotes = {} if result.stale else _simulation_quotes(frame)
+        matched_quotes = evaluated_stocks = awakened = 0
+        library = load_json(DATA_DIR / "pattern_library.json", {})
+        patterns = _build_pattern_warnings(library)
+        memories = load_json(DATA_DIR / "stock_memory.json", {}) or {}
         for code in stocks:
-            try:
-                # === L1: 本能层 (数据有效性) ===
-                row = realtime_df[realtime_df['代码'] == code]
-                if row.empty:
-                    continue
-                row = row.iloc[0]
-                matched_quotes += 1
-
-                current_price = float(row['最新价'])
-                if current_price <= 0:  # 停牌
-                    continue
-
-                current_vol = float(row['成交量'])
-                pct_change = float(row['涨跌幅'])
-                name = str(row['名称'])
-
-                # 尝试获取今开 (弱转强判定需要)
-                today_open = 0
-                if '今开' in row.index:
-                    today_open = float(row['今开'])
-
-                # === L2: 直觉层 (Python 量比/乖离计算) ===
-                df_hist = history_cache.get(code)
-                if df_hist is None or len(df_hist) < 5:
-                    continue
-
-                realtime_data = {
-                    'current_price': current_price,
-                    'volume': current_vol,
-                    'time': datetime.now().strftime("%H:%M:%S"),
-                    'today_open': today_open
-                }
-                metrics = analyzer.calculate_realtime_metrics(df_hist, realtime_data)
-                metrics['today_open'] = today_open  # 传递给唤醒判定
-                evaluated_stocks += 1
-
-                # [V8.1] 量比数据质量守护
-                if metrics['minutes_elapsed'] < 5:
-                    metrics['vol_ratio'] = 1.0
-                    metrics['vol_ratio_reliable'] = False
-                else:
-                    metrics['vol_ratio_reliable'] = True
-
-                # === L2: 8-Rule 唤醒判定 ===
-                vol_ratio = metrics['vol_ratio']
-                bias = metrics['bias']
-
-                is_awakened, triggers = check_awakening(
-                    code, name, vol_ratio, bias, pct_change, metrics,
-                    df_hist, evo_config, market_context, hot_concepts
-                )
-
-                if not is_awakened:
-                    continue  # 静默跳过，不浪费 LLM
-
-                # === [V8.0.4 Patch 新增] 唤醒冷却过滤 (1小时/规则/股) ===
-                final_triggers = []
-                now_str = datetime.now().strftime("%H:%M:%S")
-                stock_mem = daily_awaken_memory.setdefault(code, {})
-                
-                for t in triggers:
-                    # 提取纯规则名，如 "📈倍量攻击(量比8.12)" -> "📈倍量攻击"
-                    rule_name = re.sub(r'\(.*?\)', '', t).strip()
-                    
-                    last_time = stock_mem.get(rule_name)
-                    if last_time:
-                        last_t_obj = datetime.strptime(last_time, "%H:%M:%S")
-                        curr_t_obj = datetime.strptime(now_str, "%H:%M:%S")
-                        if (curr_t_obj - last_t_obj).total_seconds() < 3600:  # 1小时冷却
-                            continue 
-                            
-                    stock_mem[rule_name] = now_str
-                    final_triggers.append(t)
-                
-                if not final_triggers:
-                    continue # 所有触发都在冷却期内，跳过
-                    
-                triggers = final_triggers
-                # =======================================================
-
-                awakened_this_round += 1
-                total_awakened += 1
-                trigger_str = " + ".join(triggers)
-                logger.info(f"🔔 [{code} {name}] 唤醒! {trigger_str}")
-
-                # === P4: breakout score ===
-                _safe_vr  = float(vol_ratio) if isinstance(vol_ratio, (int, float)) and vol_ratio == vol_ratio else 0.0
-                _safe_pct = float(pct_change) if isinstance(pct_change, (int, float)) and pct_change == pct_change else 0.0
-                _safe_min = int(metrics.get("minutes_elapsed") or 0)
-                _bs = _compute_breakout_score(_safe_vr, _safe_pct, _safe_min, config, logger)
-                metrics["breakout_score"]     = _bs["score"]
-                metrics["breakout_confirmed"] = _bs["confirmed"]
-                metrics["breakout_detail"]    = _bs["detail"]
-                metrics["breakout_score_threshold"] = _safe_int_cfg(config, "BREAKOUT_CONFIRM_SCORE_THRESHOLD", 2, logger)
-                # === L3/L4: 推理层 (LLM 介入) ===
-                stock_memory_all = load_json(DATA_DIR / "stock_memory.json")
-                memory = stock_memory_all.get(code, {})
-
-                pattern_library = load_json(DATA_DIR / "pattern_library.json")
-                pattern_warnings = _build_pattern_warnings(pattern_library)
-                warn_lines = [x for x in pattern_warnings.splitlines() if x.strip()]
-                top_keys = []
-                for w in warn_lines[:3]:
-                    m = re.search(r":\s*([^()]+)", w)
-                    top_keys.append(m.group(1).strip() if m else w[:24])
-                logger.info("📎 pattern_warnings_count=%d top_keys=%s", len(warn_lines), top_keys)
-
-                report_bundle = {"selected_type": "", "selected": {}, "evening_stock": {}, "watchlist": {}}
-                selected_report_type = ""
-                report_stock_ctx = {}
-                report_summary = "无昨晚有效报告结论"
-                if enable_report_context_for_intraday:
-                    report_bundle = get_report_context_for_stock(
-                        market_context.get("report_context_store", {}), code
-                    )
-                    selected_report_type = report_bundle.get("selected_type", "")
-                    report_stock_ctx = report_bundle.get("selected", {}) or {}
-                    if report_stock_ctx:
-                        scenarios = report_stock_ctx.get("scenarios", {}) or {}
-                        report_summary = "\n".join([
-                            f"- 选用来源: {selected_report_type or 'N/A'}",
-                            f"- 昨晚结论: {report_stock_ctx.get('final_decision', 'N/A')}",
-                            f"- 昨晚战法: {report_stock_ctx.get('trade_style', 'N/A')}",
-                            f"- 昨晚主剧本: {scenarios.get('primary', 'N/A')}",
-                            f"- 昨晚副剧本: {scenarios.get('secondary', 'N/A')}",
-                            f"- 昨晚熔断线: {scenarios.get('circuit_breaker', 'N/A')}",
-                            f"- 昨晚核心逻辑: {report_stock_ctx.get('reason', 'N/A')}",
-                        ])
-
-                simulation_result = llm_intraday_think(
-                    client, model,
-                    {**market_context, "report_source": report_stock_ctx.get("source", "")},
-                    metrics, memory, code, name,
-                    today_history=today_sim_cache.get(code, []),
-                    report_summary=report_summary,
-                    pattern_warnings=pattern_warnings,
-                    current_time=_get_market_time(metrics),
-                    config=config,
-                )
-
-                action_raw = str(simulation_result.get("action", "WAIT")).upper()
-                if action_raw in {"BUY", "WAIT", "SELL"}:
-                    action_norm = action_raw
-                elif ("BUY" in action_raw) and ("SELL" not in action_raw):
-                    action_norm = "BUY"
-                elif ("SELL" in action_raw) and ("BUY" not in action_raw):
-                    action_norm = "SELL"
-                else:
-                    action_norm = "WAIT"
-                simulation_result["action"] = action_norm
-                # P4 post-LLM breakout veto guard
-                if metrics.get("breakout_confirmed") and action_norm == "WAIT":
-                    _veto_reason = str(simulation_result.get("reason", "")).strip()
-                    _veto_norm = _veto_reason.lower()
-                    _has_veto = any(kw in _veto_norm for kw in _BREAKOUT_VETO_KEYWORDS)
-                    _force_up = _cfg_bool(config, "BREAKOUT_FORCE_UPGRADE", False)
-                    if not _has_veto and _force_up:
-                        logger.warning("[BREAKOUT_UPGRADE] %s WAIT->BUY: confirmed, no substantive veto", code)
-                        action_norm = "BUY"
-                        simulation_result["action"] = "BUY"
-                        simulation_result["confidence"] = max(int(_safe_float(simulation_result.get("confidence", 55), 55)), 55)
-                        simulation_result["_breakout_forced_upgrade"] = True
-                    elif _has_veto:
-                        logger.info("[BREAKOUT_VETO_OK] %s WAIT: substantive veto found", code)
-                    else:
-                        logger.warning("[BREAKOUT_VETO_THIN] %s WAIT no substantive veto (len=%d): %r", code, len(_veto_reason), _veto_reason[:60])
-                        simulation_result["_breakout_veto_unsubstantiated"] = True
-                confidence_val = int(_safe_float(simulation_result.get("confidence", 0), 0))
-
-                mq_selected = False
-                mq_rank = None
-                if isinstance(mq_rank_result, dict):
-                    for c in mq_rank_result.get("buy_candidates", []):
-                        if isinstance(c, dict) and str(c.get("code", "")) == code:
-                            mq_selected = True
-                            if c.get("rank") is not None:
-                                try:
-                                    mq_rank = int(c.get("rank"))
-                                except Exception:
-                                    mq_rank = None
-                            break
-
-                if mq_enabled and mq_handler:
-                    try:
-                        mq_changed = mq_handler.process_signal(
-                            code=code,
-                            action=action_norm,
-                            confidence=confidence_val,
-                            current_price=current_price,
-                            rank_result=mq_rank_result if isinstance(mq_rank_result, dict) else None,
-                        )
-                        if mq_changed:
-                            logger.info(
-                                "[MQ] signal applied: %s action=%s conf=%d",
-                                code,
-                                action_norm,
-                                confidence_val,
-                            )
-                    except Exception as e:
-                        logger.error(f"[MQ] process_signal failed ({code}): {e}", exc_info=True)
-
-                # === L5: 元认知落盘 (Snapshot) ===
-                record = {
-                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "code": code,
-                    "name": name,
-                    "triggers": triggers,
-                    "context_fingerprint": {
-                        "sentiment": market_context.get("sentiment", "未知"),
-                        "temperature": market_context.get("temperature", "未知"),
-                        "battle_plan": (market_context.get("battle_plan", "") or "")[:120],
-                        "identity": simulation_result.get("identity", "未知"),
-                        "source_concepts": market_context.get("source_concepts", []),
-                    },
-                    "report_context_fingerprint": {
-                        "exists": bool(report_stock_ctx),
-                        "selected_type": selected_report_type,
-                        "evening_stock_exists": bool(report_bundle.get("evening_stock")),
-                        "watchlist_exists": bool(report_bundle.get("watchlist")),
-                        "final_decision": report_stock_ctx.get("final_decision", ""),
-                        "trade_style": report_stock_ctx.get("trade_style", ""),
-                        "primary": (report_stock_ctx.get("scenarios", {}) or {}).get("primary", ""),
-                        "secondary": (report_stock_ctx.get("scenarios", {}) or {}).get("secondary", ""),
-                        "circuit_breaker": (report_stock_ctx.get("scenarios", {}) or {}).get("circuit_breaker", ""),
-                    },
-                    "snapshot": {
-                        "price": metrics['current_price'],
-                        "vol_ratio": metrics['vol_ratio'],
-                        "vol_ratio_raw": metrics.get("vol_ratio_raw", metrics["vol_ratio"]),
-                        "vol_ratio_reliable": metrics.get("vol_ratio_reliable", True),
-                        "ma_bias": metrics['bias'],
-                        "pct_change": pct_change,
-                        "today_open": today_open
-                    },
-                    "simulated_decision": simulation_result.get("action", "WAIT"),
-                    "llm_reason": simulation_result.get("reason", ""),
-                    "confidence": confidence_val,
-                    "mq_selected": bool(mq_selected),
-                    "mq_rank": mq_rank,
-                    "mq_cycle_id": (
-                        mq_rank_result.get("cycle_id", "")
-                        if isinstance(mq_rank_result, dict) else ""
-                    ),
-                }
-                append_to_json(DATA_DIR / "intraday_simulation.json", record)
-                today_sim_cache[code].append(record)
-                logger.info(
-                    f"📝 [{code} {name}] 决策={simulation_result['action']} "
-                    f"| 量比={vol_ratio} | {simulation_result['reason']}"
-                )
-
-                twin_dynamic_sleep("interval")
-
-            except Exception as e:
-                logger.error(f"处理 {code} 异常: {e}", exc_info=True)
+            if not can_act():
+                break
+            quote = quotes.get(code)
+            if quote is None:
                 continue
-
-        if mq_enabled and mq_handler:
+            matched_quotes += 1
             try:
-                latest_prices = _extract_latest_prices(
-                    realtime_df,
-                    list(mq_handler.intended_positions.keys()),
+                now = market_time()
+                metrics = _quote_metrics(analyzer, quote, previous.get(code), now)
+                if metrics is None:
+                    continue
+                evaluated_stocks += 1
+                name = str(quote["名称"])
+                _, triggers = check_awakening(
+                    code, name, metrics["vol_ratio"], metrics["bias"], metrics["pct_change"], metrics,
+                    previous[code], settings, context, context["source_concepts"], now,
                 )
-                exited = mq_handler.check_auto_exit(
-                    lambda codes: {
-                        c: latest_prices.get(c)
-                        for c in codes
-                        if c in latest_prices
-                    }
+                observed = decisions[code]
+                bundle = get_report_context_for_stock(reports, code, today=now.date()) if triggers or observed else {}
+                if observed and _buy_follow_through_failed(metrics, _report_levels(bundle.get("selected") or {}).values(), observed[-1]):
+                    triggers.append("⚠️买入确认失效")
+                active = []
+                for trigger in triggers:
+                    rule = trigger.partition("(")[0].strip()
+                    prior = cooldowns[code].get(rule)
+                    if prior is None or (now - prior).total_seconds() >= 3600:
+                        cooldowns[code][rule] = now
+                        active.append(trigger)
+                if not active or not can_act():
+                    continue
+                awakened += 1
+                metrics["triggers"] = active
+                metrics["breakout"] = _compute_breakout_score(
+                    metrics["vol_ratio"], metrics["pct_change"], metrics["minutes_elapsed"], config,
                 )
-                if exited:
-                    logger.info("[MQ] auto_exit triggered: %s", [e.get("code") for e in exited])
-                mq_handler.flush_pending_signals()
-            except Exception as e:
-                logger.error(f"[MQ] end-of-cycle sync failed: {e}", exc_info=True)
+                memory = memories.get(code) or {}
+                decision = llm_intraday_think(client, model, context, metrics, memory, code, name,
+                                              observed, bundle, patterns, config, settings, now, remaining)
+                if not can_act():
+                    break
+                if handler:
+                    try:
+                        changed = handler.process_signal(
+                            code=code, action=decision["action"], confidence=decision["confidence"],
+                            current_price=metrics["current_price"], rank_result=rank_result if isinstance(rank_result, dict) else None,
+                        )
+                        if changed:
+                            logger.info("[MQ] signal applied: %s action=%s conf=%d", code, decision["action"], decision["confidence"])
+                    except Exception:
+                        logger.exception("[MQ] process_signal failed (%s)", code)
+                if not can_act():
+                    break
+                record = _simulation_record(now, code, name, metrics, active, context, bundle, decision, rank_result)
+                simulation_path = DATA_DIR / "intraday_simulation.json"
+                with lock_data_directory(DATA_DIR):
+                    if not can_act():
+                        break
+                    simulations = load_json(simulation_path, [])
+                    if simulations is not None:
+                        save_json(simulation_path, [*simulations, record])
+                observed.append(record)
+                logger.info("%s %s 模拟=%s | %s", code, name, decision["action"], decision["reason"])
+                if remaining() > 5:
+                    twin_dynamic_sleep("interval")
+            except Exception:
+                logger.exception("处理 %s 失败", code)
 
-        logger.info(
-            f"✅ 轮询 #{cycle} 完成: {len(stocks)} 只监控, "
-            f"{matched_quotes} 只行情匹配, {evaluated_stocks} 只完成计算, "
-            f"{awakened_this_round} 只唤醒"
-        )
-
-        # 动态轮询间隔 (开盘/尾盘 3min, 常规 5min)
-        sleep_total = get_polling_interval(evo_config)
-        logger.info(f"💤 休眠 {sleep_total:.0f} 秒...")
-        time.sleep(sleep_total)
-
-    logger.info(f"⏹️ Evolution Daemon 退出 | 总轮询: {cycle} 次, 总唤醒: {total_awakened} 次")
+        if handler and can_act():
+            try:
+                prices = _extract_latest_prices(frame, list(handler.intended_positions))
+                if can_act():
+                    exited = handler.check_auto_exit(lambda codes: {code: prices[code] for code in codes if code in prices})
+                    if exited:
+                        logger.info("[MQ] auto_exit triggered: %s", [item.get("code") for item in exited])
+                if can_act():
+                    handler.flush_pending_signals()
+            except Exception:
+                logger.exception("[MQ] end-of-cycle sync failed")
+        total_awakened += awakened
+        logger.info("轮询 #%d: %d 只监控, %d 只行情匹配, %d 只完成计算, %d 只唤醒",
+                    cycle, len(stocks), matched_quotes, evaluated_stocks, awakened)
+        if not before_close():
+            break
+        time.sleep(get_polling_interval(settings))
+    logger.info("Evolution Daemon 退出 | 轮询 %d 次, 唤醒 %d 次", cycle, total_awakened)
 
 
 if __name__ == "__main__":
