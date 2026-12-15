@@ -3,6 +3,8 @@ import re
 from pathlib import Path
 from typing import Dict, Tuple
 
+from core.risk_control import RISK_LIMITS, risk_limit
+
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -159,6 +161,17 @@ def validate_config(cfg: Dict[str, str]) -> Tuple[bool, str]:
     ]
     if invalid_flags:
         return False, f"config keys must be booleans: {', '.join(invalid_flags)}"
+
+    for key, choices in (
+        ("RISK_BLACK_SWAN_SWITCH", _BOOL_VALUES),
+        ("RISK_MODE", {"normal", "conservative"}),
+    ):
+        if key in cfg and str(cfg[key]).strip().lower() not in choices:
+            return False, f"invalid risk setting: {key}"
+
+    invalid_risk = [key for key in RISK_LIMITS if key in cfg and risk_limit(cfg, key) is None]
+    if invalid_risk:
+        return False, f"risk settings out of range: {', '.join(invalid_risk)}"
 
     invalid_budgets = sorted(
         key for key, value in cfg.items()

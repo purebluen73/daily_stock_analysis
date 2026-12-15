@@ -1,318 +1,244 @@
-"""
-[MQ] Stock Ranker — Quantitative pre-filter + LLM ranking + hold assessment.
-Runs at daemon startup (09:25) and 13:05 (pm session).
-"""
 import json
 import logging
+import os
+import re
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional
 
+from core.herd_signal_loader import is_herd_active, load_herd_signal
 from core.llm_runtime import extract_chat_message_text, llm_completion_options
+from core.myquant_bridge import normalize_security_code
+from core.risk_control import configured_flag, configured_position_count, finite_number, write_json_snapshot
+from core.trading_calendar import MARKET_TZ
 
 logger = logging.getLogger(__name__)
-
-try:
-    from core.herd_signal_loader import is_herd_active, load_herd_signal
-except Exception:
-    def load_herd_signal(max_staleness_days: int = 1):  # type: ignore[override]
-        return {}
-
-    def is_herd_active(hs):  # type: ignore[override]
-        return bool(isinstance(hs, dict) and hs.get("signal") not in {None, "", "WAIT"})
-
-BASE_DIR = Path(__file__).resolve().parent.parent
+BASE_DIR = Path(os.environ.get("STOCK_BASE_DIR") or Path(__file__).resolve().parents[1])
 DATA_DIR = BASE_DIR / "data"
 RANK_CACHE_PATH = DATA_DIR / "mq_rank_result.json"
+_CALIBRATION_DEFAULTS = {"buy_accuracy": "N/A", "sell_accuracy": "N/A",
+                         "recent_buy_accuracy": "N/A", "total": 0, "avg_conf": 0}
 
 
-def _compute_buy_hit_rate(last_calls: list) -> Optional[float]:
-    """Compute BUY hit rate from stock_memory last_calls (runtime calculation)."""
+def _compute_buy_hit_rate(last_calls: list) -> float | None:
     if not isinstance(last_calls, list):
         return None
-    buy_calls = [c for c in last_calls if isinstance(c, dict) and c.get("action") == "BUY"]
-    if len(buy_calls) < 2:
-        return None
-    right = sum(1 for c in buy_calls if c.get("verdict") == "RIGHT")
-    return round(right / len(buy_calls) * 100, 1)
+    buys = right = 0
+    for call in last_calls:
+        if isinstance(call, dict) and call.get("action") == "BUY":
+            buys += 1
+            right += call.get("verdict") == "RIGHT"
+    return round(right / buys * 100, 1) if buys >= 2 else None
 
 
-def _load_calibration_stats(calibration_path: Path) -> dict:
-    """
-    Load calibration stats. V4.3 note: buy_accuracy/sell_accuracy/recent_buy_accuracy
-    may not exist yet (cold start). Returns safe defaults when missing.
-    """
+@lru_cache(maxsize=8)
+def _calibration_stats(path, mtime_ns, size):
     try:
-        with open(calibration_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(path.read_bytes())
+        stats = data.get("stats", {})
         return {
             "buy_accuracy": data.get("buy_accuracy", "N/A"),
             "sell_accuracy": data.get("sell_accuracy", "N/A"),
             "recent_buy_accuracy": data.get("recent_buy_accuracy", "N/A"),
-            "total": data.get("stats", {}).get("total", 0),
-            "avg_conf": data.get("stats", {}).get("avg_conf", 0),
+            "total": stats.get("total", 0),
+            "avg_conf": stats.get("avg_conf", 0),
         }
-    except Exception:
-        return {"buy_accuracy": "N/A", "sell_accuracy": "N/A",
-                "recent_buy_accuracy": "N/A", "total": 0, "avg_conf": 0}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return _CALIBRATION_DEFAULTS
+
+
+def _load_calibration_stats(calibration_path: Path) -> dict:
+    try:
+        state = calibration_path.stat()
+    except OSError:
+        return _CALIBRATION_DEFAULTS.copy()
+    return _calibration_stats(calibration_path, state.st_mtime_ns, state.st_size).copy()
+
+
+def _safe_list(value):
+    return value if isinstance(value, list) else []
+
+
+def validate_rank_response(raw_result, eligible_candidates, current_positions, max_positions):
+    source = raw_result if isinstance(raw_result, dict) else {}
+    available_slots = max(0, max_positions - len(current_positions))
+    eligible = set(eligible_candidates) - set(current_positions)
+    buys, assessments = [], []
+    for row in _safe_list(source.get("buy_candidates")):
+        if len(buys) == available_slots:
+            break
+        if not isinstance(row, dict):
+            continue
+        code, tier = row.get("code"), row.get("weight_tier")
+        if not isinstance(code, str) or code not in eligible:
+            continue
+        eligible.remove(code)
+        buys.append({
+            "code": code, "rank": len(buys) + 1,
+            "weight_tier": tier if tier in ("heavy", "normal", "light") else "normal",
+            "reason": str(row.get("reason") or ""),
+        })
+
+    held = set(current_positions)
+    for row in _safe_list(source.get("hold_assessments")):
+        if not isinstance(row, dict):
+            continue
+        code, action = row.get("code"), row.get("action")
+        if not isinstance(code, str) or code not in held or action not in ("HOLD", "REDUCE", "EXIT"):
+            continue
+        held.remove(code)
+        conviction = finite_number(row.get("conviction"), text=True) or 0
+        assessments.append({
+            "code": code, "action": action, "conviction": int(max(0, min(conviction, 100))),
+            "reason": str(row.get("reason") or ""),
+        })
+    return {"buy_candidates": buys, "hold_assessments": assessments,
+            "portfolio_comment": str(source.get("portfolio_comment") or "")}
 
 
 class MQStockRanker:
-    """Quantitative pre-filter + LLM ranking + hold assessment."""
-
     def __init__(self, config: dict, llm_client, llm_model: str):
         self.config = config
         self.client = llm_client
         self.model = llm_model
-        try:
-            configured = int(config.get("MQ_MAX_POSITIONS", "8"))
-        except (TypeError, ValueError):
-            configured = 8
-        self.max_positions = max(1, min(configured, 10))
+        self.max_positions = configured_position_count(config)
+        self.allow_star_market = configured_flag(config, "MQ_ALLOW_STAR_MARKET", False)
 
-    def rank(self, stocks: list, stock_data: dict,
-             current_positions: dict, stock_memory: dict,
-             source_context: str, cycle_id: str = "open") -> Optional[dict]:
-        """
-        Full ranking pipeline: pre-filter → LLM rank → validate → cache.
-        Returns rank_result dict or None on failure.
-        """
-        t0 = time.time()
+    def rank(self, stocks: list, stock_data: dict, current_positions: dict, stock_memory: dict,
+             source_context: str, cycle_id: str = "open") -> dict:
+        started = time.monotonic()
         try:
-            # Step 1: Quantitative pre-filter
-            candidates = self._prefilter(stocks, stock_data)
+            herd = load_herd_signal()
+            candidates = self._prefilter(stocks, stock_data, herd=herd or {})
             if not candidates:
-                logger.warning("[MQ-Rank] pre-filter eliminated all candidates — degraded mode")
                 return self._degraded_result(cycle_id)
-
-            # Step 2: LLM ranking
-            result = self._llm_rank(
-                candidates, stock_data, current_positions,
-                stock_memory, source_context, cycle_id,
-            )
-            if result is None:
-                logger.warning("[MQ-Rank] LLM ranking failed — degraded mode")
+            result = self._llm_rank(candidates, stock_data, current_positions, stock_memory,
+                                    source_context, cycle_id, herd=herd or {})
+            if not isinstance(result, dict):
                 return self._degraded_result(cycle_id)
-
-            # Step 3: Validate + cache
-            result["cycle_id"] = cycle_id
-            result["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            result["pre_filter_count"] = len(candidates)
-            result["total_pool"] = len(stocks)
-
+            result = validate_rank_response(result, candidates, current_positions, self.max_positions)
+            result.update(cycle_id=cycle_id, timestamp=_timestamp(),
+                          pre_filter_count=len(candidates), total_pool=len(stocks))
             self._cache_result(result)
-            elapsed = time.time() - t0
-            logger.info(
-                f"[MQ-Rank] {cycle_id}: {len(stocks)}→{len(candidates)} candidates, "
-                f"{len(result.get('buy_candidates', []))} buys, "
-                f"{len(result.get('hold_assessments', []))} assessments, "
-                f"elapsed={elapsed:.1f}s"
-            )
+            logger.info("[MQ-Rank] %s ranked %d candidates in %.2fs", cycle_id, len(candidates), time.monotonic() - started)
             return result
-
-        except Exception as e:
-            logger.error(f"[MQ-Rank] rank failed: {e}")
+        except Exception as error:
+            logger.error("[MQ-Rank] Ranking unavailable: %s", type(error).__name__)
             return self._degraded_result(cycle_id)
 
-    # ==================== Step 1: Pre-filter ====================
-
-    def _prefilter(self, stocks: list, stock_data: dict) -> list:
-        """Remove obviously unsuitable candidates (no LLM call, millisecond)."""
-        herd_exempt: set[str] = set()
-        try:
-            hs = load_herd_signal()
-            sig = str(hs.get("signal", "WAIT"))
-            if is_herd_active(hs) and sig in {"ENTRY", "HOLD"}:
-                herd_exempt = {
-                    str(code).strip()
-                    for code in hs.get("holding", [])
-                    if str(code).strip()
-                }
-        except Exception:
-            herd_exempt = set()
-
+    def _prefilter(self, stocks: list, stock_data: dict, *, herd=None) -> list:
+        herd = load_herd_signal() if herd is None else herd
+        exempt = set()
+        if _active_herd(herd) and herd.get("signal") in ("ENTRY", "HOLD"):
+            exempt = set(_safe_list(herd.get("holding")))
         candidates = []
+        lookup = stock_data.get
+        allow_star = self.allow_star_market
         for code in stocks:
-            if code in herd_exempt:
-                candidates.append(code)
+            stock = lookup(code) or {}
+            if stock.get("suspended") or stock.get("limit_down") and not stock.get("opened"):
                 continue
-            data = stock_data.get(code, {})
-            # Skip: suspended
-            if data.get("suspended"):
+            if normalize_security_code(code, allow_star) is None:
                 continue
-            # Skip: limit-down and not opened
-            if data.get("limit_down") and not data.get("opened"):
-                continue
-            # Skip: 3 consecutive shrinking-volume down days
-            recent = data.get("recent_days", [])
-            if len(recent) >= 3:
-                all_shrink_down = all(
-                    d.get("pct_chg", 0) < 0 and d.get("vol_ratio", 1) < 0.8
-                    for d in recent[-3:]
-                )
-                if all_shrink_down:
+            recent = stock.get("recent_days")
+            if code not in exempt and recent and len(recent) >= 3:
+                for day in recent[-3:]:
+                    if day.get("pct_chg", 0) >= 0 or day.get("vol_ratio", 1) >= 0.8:
+                        break
+                else:
                     continue
             candidates.append(code)
         return candidates
 
-    # ==================== Step 2: LLM Ranking ====================
-
-    def _llm_rank(self, candidates: list, stock_data: dict,
-                  positions: dict, memory: dict,
-                  source_context: str, cycle_id: str) -> Optional[dict]:
-        """Call LLM for portfolio ranking."""
+    def _llm_rank(self, candidates: list, stock_data: dict, positions: dict, memory: dict,
+                  source_context: str, cycle_id: str, *, herd=None) -> dict | None:
         calibration = _load_calibration_stats(DATA_DIR / "llm_calibration.json")
-        available_slots = self.max_positions - len(positions)
-
-        # Build position section
         pos_lines = []
-        for code, pos in positions.items():
-            entry = pos.get("execution_price") or pos.get("decision_price", 0)
+        for code, position in positions.items():
+            entry = position.get("execution_price") or position.get("decision_price") or 0
             current = stock_data.get(code, {}).get("current_price", entry)
-            pnl = ((current - entry) / entry * 100) if entry > 0 else 0
-            days = pos.get("hold_days", 0)
-            pos_lines.append(f"  {code} | entry={entry:.2f} | now={current:.2f} | "
-                           f"pnl={pnl:+.1f}% | days={days} | phase={pos.get('phase','?')}")
+            pnl = (current - entry) / entry * 100 if entry > 0 else 0
+            pos_lines.append(f"{code} | entry={entry:.2f} | now={current:.2f} | pnl={pnl:+.1f}% | "
+                             f"days={position.get('hold_days', 0)} | phase={position.get('phase', '?')}")
 
-        # Build candidate section with per-stock hit rate (runtime computed)
         cand_lines = []
         for code in candidates:
-            d = stock_data.get(code, {})
-            mem = memory.get(code, {})
-            hit_rate = _compute_buy_hit_rate(mem.get("last_calls", []))
-            hit_str = f"{hit_rate:.0f}%" if hit_rate is not None else "N/A"
-            tags = mem.get("tags", [])
-            if isinstance(tags, list):
-                tags_text = ",".join(str(t) for t in tags)
-            elif tags:
-                tags_text = str(tags)
-            else:
-                tags_text = ""
-            cand_lines.append(
-                f"  {code} | {d.get('name','?')} | chg={d.get('pct_chg',0):+.1f}% | "
-                f"vol_ratio={d.get('vol_ratio',0):.1f} | tags={tags_text} | "
-                f"buy_hit={hit_str}"
-            )
+            stock, memo = stock_data.get(code, {}), memory.get(code, {})
+            hit = _percent(_compute_buy_hit_rate(memo.get("last_calls")))
+            tags = memo.get("tags")
+            tags = ",".join(map(str, tags)) if isinstance(tags, list) else str(tags or "")
+            cand_lines.append(f"{code} | {stock.get('name', '?')} | chg={stock.get('pct_chg', 0):+.1f}% | "
+                              f"vol_ratio={stock.get('vol_ratio', 0):.1f} | tags={tags} | buy_hit={hit}")
 
-        herd_snippet = ""
-        try:
-            hs = load_herd_signal()
-            sig = str(hs.get("signal", "WAIT"))
-            uni = hs.get("uniqueness", {}) if isinstance(hs.get("uniqueness"), dict) else {}
-            top1 = str(uni.get("top1", "") or "")
-            top1_name = str(uni.get("top1_name", "") or "")
-            if is_herd_active(hs):
-                top1_score = 0
-                for c in hs.get("layer2_candidates", []):
-                    if isinstance(c, dict) and str(c.get("code", "")) == top1:
-                        top1_score = int(c.get("score", 0) or 0)
-                        break
-                ratio = uni.get("ratio")
-                ratio_text = "N/A" if ratio is None else f"{float(ratio):.2f}"
-                herd_snippet = (
-                    "\n## 量化抱团信号\n"
-                    f"- 信号: {sig} | top1: {top1_name}({top1}) "
-                    f"score={top1_score} 唯一性比={ratio_text}"
-                )
-        except Exception:
-            herd_snippet = ""
+        herd = load_herd_signal() if herd is None else herd
+        herd_line = ""
+        if _active_herd(herd):
+            uniqueness = herd.get("uniqueness") or {}
+            top = uniqueness.get("top1")
+            score = next((row.get("score") for row in _safe_list(herd.get("layer2_candidates"))
+                          if isinstance(row, dict) and row.get("code") == top), None)
+            herd_line = f"\n抱团 {herd['signal']} | {top} | score={score} | ratio={uniqueness.get('ratio')}"
 
-        prompt = f"""你是一个 A 股短线交易组合管理器。当前模拟账户最多持有 {self.max_positions} 只股票。
+        positions_text = "\n".join(pos_lines) or "空仓"
+        candidates_text = "\n".join(cand_lines)
+        prompt = f"""你是 A 股短线组合管理器。按优先级排序买入建议，并评估持仓。
 
-## 当前持仓（{len(positions)}只）
-{chr(10).join(pos_lines) if pos_lines else "  （空仓）"}
+持仓（上限 {self.max_positions}）
+{positions_text}
 
-## 候选池（预筛后{len(candidates)}只）
-{chr(10).join(cand_lines)}
-{herd_snippet}
+候选
+{candidates_text}
+{herd_line}
 
-## 晚间解盘作战方针
+晚间解盘
 {source_context[:500] if source_context else "无"}
 
-## LLM 校准统计（由 self_reflection.py 维护）
-- 全局 BUY 正确率: {calibration['buy_accuracy']}%
-- 全局 SELL 正确率: {calibration['sell_accuracy']}%
-- 近 5 日 BUY 正确率: {calibration['recent_buy_accuracy']}%
+校准 BUY {_percent(calibration['buy_accuracy'])} | SELL {_percent(calibration['sell_accuracy'])} | 近 5 日 BUY {_percent(calibration['recent_buy_accuracy'])}
 
-## 任务
-1. 从候选池中选出最多 {max(available_slots, 0)} 只值得买入的标的，按优先级排序
-2. 对当前每只持仓给出评估: HOLD / REDUCE / EXIT
-3. 给出每只推荐标的的建议权重档位
-
-## 输出 JSON（严格遵循此格式）
-{{
-  "buy_candidates": [
-    {{"code": "600519", "rank": 1, "weight_tier": "heavy", "reason": "..."}}
-  ],
-  "hold_assessments": [
-    {{"code": "000001", "action": "HOLD", "conviction": 75, "reason": "..."}}
-  ],
-  "portfolio_comment": "..."
-}}"""
-
+输出 JSON
+{{"buy_candidates":[{{"code":"600519","weight_tier":"normal","reason":"..."}}],
+"hold_assessments":[{{"code":"000001","action":"HOLD","conviction":75,"reason":"..."}}],
+"portfolio_comment":"..."}}
+"""
         try:
             response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                **llm_completion_options(
-                    self.config,
-                    "MQ_RANKER_MAX_COMPLETION_TOKENS",
-                    8000,
-                    timeout=180,
-                ),
+                model=self.model, messages=[{"role": "user", "content": prompt}], temperature=0.3,
+                **llm_completion_options(self.config, "MQ_RANKER_MAX_COMPLETION_TOKENS", 8000, timeout=180),
             )
-            text = extract_chat_message_text(response)
-            # Extract JSON from response
-            import re
-            json_match = re.search(r"\{[\s\S]*\}", text)
-            if not json_match:
-                logger.error("[MQ-Rank] no JSON in LLM response")
-                return None
-            result = json.loads(json_match.group())
-
-            # Schema validation
-            if "buy_candidates" not in result:
-                result["buy_candidates"] = []
-            if "hold_assessments" not in result:
-                result["hold_assessments"] = []
-            return result
-
-        except Exception as e:
-            logger.error(f"[MQ-Rank] LLM call failed: {e}")
+            match = re.search(r"\{[\s\S]*\}", extract_chat_message_text(response))
+            return json.loads(match.group()) if match else None
+        except Exception as error:
+            logger.error("[MQ-Rank] Model response unavailable: %s", type(error).__name__)
             return None
 
-    # ==================== Degraded mode ====================
-
     def _degraded_result(self, cycle_id: str) -> dict:
-        """Fallback when ranking fails — only high-confidence signals pass."""
-        return {
-            "buy_candidates": [],
-            "hold_assessments": [],
-            "portfolio_comment": "DEGRADED: ranking unavailable, high-confidence only",
-            "cycle_id": cycle_id,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "degraded": True,
-        }
-
-    # ==================== Cache ====================
+        return {"buy_candidates": [], "hold_assessments": [], "portfolio_comment": "",
+                "cycle_id": cycle_id, "timestamp": _timestamp(), "degraded": True}
 
     def _cache_result(self, result: dict):
         try:
-            RANK_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with open(RANK_CACHE_PATH, "w", encoding="utf-8") as f:
-                json.dump(result, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.error(f"[MQ-Rank] cache write failed: {e}")
+            write_json_snapshot(RANK_CACHE_PATH, result)
+        except (OSError, ValueError, TypeError) as error:
+            logger.error("[MQ-Rank] Cache update failed: %s", type(error).__name__)
 
     @staticmethod
-    def load_cached_rank() -> Optional[dict]:
-        """Load cached rank result (for L6 O(1) lookup)."""
-        if not RANK_CACHE_PATH.exists():
-            return None
+    def load_cached_rank() -> dict | None:
         try:
-            with open(RANK_CACHE_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
+            result = json.loads(RANK_CACHE_PATH.read_bytes())
+        except (OSError, ValueError):
             return None
+        return result if isinstance(result, dict) else None
+
+
+def _active_herd(herd):
+    return is_herd_active(herd) and herd.get("snapshot_type") != "preview"
+
+
+def _percent(value):
+    number = finite_number(value, text=True)
+    return f"{number:g}%" if number is not None else "N/A"
+
+
+def _timestamp():
+    return datetime.now(MARKET_TZ).isoformat(sep=" ", timespec="seconds")

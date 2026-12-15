@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import sys
+import json
+import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core import mq_signal_handler as handler_module, risk_control
 from core.mq_signal_handler import MQSignalHandler
 
 
@@ -71,6 +76,130 @@ class TestSignalHandlerFlush(unittest.TestCase):
 
         self.assertFalse(handler._dirty)
         self.assertTrue(bridge.rebalanced)
+
+
+class TestSignalHandlerState(unittest.TestCase):
+    def setUp(self):
+        self.data = Path(self.enterContext(tempfile.TemporaryDirectory())) / "data"
+        self.today = date(2026, 12, 15)
+        self.clock = self.enterContext(patch.object(handler_module, "market_date", side_effect=lambda: self.today))
+        self.bridge = Mock(dry_run=True, _live_unavailable=False)
+        self.config = {"MQ_DRY_RUN": True, "HERD_MQ_AUTO_TRADE": True, "MQ_RANK_EXEMPT_CONFIDENCE": 70}
+        self.handler = self.new_handler()
+
+    def new_handler(self):
+        return MQSignalHandler(self.config, self.bridge, data_dir=self.data)
+
+    def herd(self, **changes):
+        return {
+            "trading_day": self.today.isoformat(), "strategy_version": "fixture",
+            "snapshot_type": "final", "signal": "ENTRY", "holding": ["600001"],
+            "layer2_candidates": [{"code": "600001", "score": 85, "latest_price": 10}],
+        } | changes
+
+    def test_cooldown_survives_legacy_state_on_same_day_and_clears_next_session(self):
+        self.assertTrue(self.handler.process_signal("SHSE.600001", "BUY", 90, 10))
+        self.assertTrue(self.handler.process_signal("SHSE.600001", "SELL", 0, 0))
+        path = self.handler._state_path
+        saved = json.loads(path.read_bytes())
+        del saved["cooldown_date"]
+        saved["last_updated"] = self.today.isoformat() + " 10:00:00"
+        path.write_text(json.dumps(saved))
+
+        same_day = self.new_handler()
+        same_day.load_state()
+        self.assertFalse(same_day.process_signal("600001", "BUY", 90, 10))
+        self.today = date(2026, 12, 16)
+        self.assertTrue(same_day.process_signal("600001", "BUY", 90, 10))
+        self.assertEqual(json.loads(path.read_bytes())["exit_cooldown_set"], [])
+
+    def test_herd_atomic_retry_and_idempotency_after_restart(self):
+        path = self.handler._state_path
+        signal = self.herd()
+        with patch.object(risk_control.os, "replace", side_effect=OSError("fixture disk error")):
+            with self.assertRaises(OSError):
+                self.handler.process_herd_signal(signal)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.handler.intended_positions, {})
+        self.assertEqual(list(path.parent.iterdir()), [])
+        with patch.object(self.handler, "_save_state", wraps=self.handler._save_state) as save:
+            self.assertEqual(len(self.handler.process_herd_signal(signal)), 1)
+            save.assert_called_once()
+        state = json.loads(path.read_bytes())
+        self.assertEqual(len(state["herd_signal_seen"]), 1)
+        restored = self.new_handler()
+        restored.load_state()
+        self.assertEqual(restored.process_herd_signal(signal | {"layer2_candidates": [
+            {"code": "600002", "latest_price": 1}, *signal["layer2_candidates"],
+        ]}), [])
+        self.assertEqual(restored.intended_positions["600001"]["phase"], "probe")
+        self.assertTrue(restored._dirty)
+
+    def test_switch_preflights_target_and_can_reuse_the_released_slot(self):
+        self.config.update(MQ_MAX_POSITIONS=1, MQ_RANK_EXEMPT_CONFIDENCE=85)
+        self.handler = self.new_handler()
+        self.assertTrue(self.handler.process_signal("000002", "BUY", 90, 10))
+        signal = self.herd(signal="SWITCH", prev_holding=["000002"])
+        self.assertEqual(self.handler.process_herd_signal(signal), [])
+        self.assertEqual(set(self.handler.intended_positions), {"000002"})
+        self.handler.process_hold_assessments({"buy_candidates": [{"code": "600001", "rank": 1}]})
+        for changes in ({"snapshot_type": "preview"}, {"trading_day": "2026-12-16"}, {"trading_day": None},
+                        {"layer2_candidates": [{"code": "600001", "score": 85, "latest_price": True}]}):
+            self.assertEqual(self.handler.process_herd_signal(signal | changes), [])
+            self.assertEqual(set(self.handler.intended_positions), {"000002"})
+        self.assertEqual(len(self.handler.process_herd_signal(signal)), 2)
+        self.assertEqual(set(self.handler.intended_positions), {"600001"})
+
+    def test_reconciliation_preserves_unknown_snapshot_and_blocks_untracked_liquidation(self):
+        bridge = Mock(dry_run=False, _live_unavailable=False, last_stale_orders=[])
+        handler = MQSignalHandler({"MQ_DRY_RUN": False}, bridge, data_dir=self.data)
+        bridge.pull_positions.return_value = {"600001": 0.2}
+        self.assertEqual(handler.reconcile(), "LOCAL_STALE")
+        handler._dirty = True
+        handler.flush_pending_signals()
+        self.assertEqual(handler.untracked_broker_positions, {"600001"})
+        bridge.rebalance.assert_not_called()
+        bridge.pull_positions.return_value = None
+        self.assertEqual(handler.reconcile(), "PULL_FAILED")
+        self.assertEqual(handler.broker_snapshot, {"600001": 0.2})
+        self.assertEqual(json.loads(handler._state_path.read_bytes())["untracked_broker_positions"], ["600001"])
+
+    def test_rejected_order_leaves_dirty_intent_on_disk(self):
+        bridge = Mock(dry_run=True, _live_unavailable=False, last_stale_orders=[])
+        bridge.rebalance.return_value = [{"order_id": "fixture-rejected", "status": "rejected"}]
+        handler = MQSignalHandler(self.config, bridge, data_dir=self.data)
+        self.assertTrue(handler.process_signal("600001", "BUY", 90, 10))
+        handler.flush_pending_signals()
+        self.assertTrue(handler._dirty)
+        self.assertTrue(json.loads(handler._state_path.read_bytes())["_dirty"])
+        self.assertEqual(handler._last_uploaded_weights, {})
+        bridge.rebalance.assert_called_once()
+
+    def test_exit_confirmation_requires_adjacent_sessions_and_reduce_cannot_increase(self):
+        self.today = date(2026, 9, 24)
+        self.assertTrue(self.handler.process_signal("600001", "BUY", 90, 10))
+
+        def assess(cycle, action):
+            self.handler.process_hold_assessments(
+                {"cycle_id": cycle, "hold_assessments": [{"code": "600001", "action": action}]},
+            )
+
+        assess("open", "EXIT")
+        half = self.handler.build_target_portfolio()
+        assess("open", "EXIT")
+        self.assertEqual(self.handler.build_target_portfolio(), half)
+        assess("open", "REDUCE")
+        self.assertEqual(self.handler.build_target_portfolio(), half)
+        assess("pm", "EXIT")
+        self.today = date(2026, 9, 28)
+        assess("open", "EXIT")
+        self.assertEqual(self.handler.build_target_portfolio(), {})
+        self.today = date(2026, 9, 29)
+        self.assertTrue(self.handler.process_signal("600001", "BUY", 90, 10))
+        assess("open", "EXIT")
+        self.today = date(2026, 10, 9)
+        assess("pm", "EXIT")
+        self.assertEqual(self.handler.intended_positions["600001"]["exit_signal_streak"], 1)
 
 
 if __name__ == "__main__":

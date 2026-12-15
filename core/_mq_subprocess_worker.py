@@ -1,301 +1,311 @@
 #!/usr/bin/env python3
-"""MQ subprocess worker — runs in venv_mq310 with gmtrade SDK.
-
-Protocol v1:
-  stdin  -> JSON: {"v": 1, "cmd": "<allowlisted>", "token": "...", "account_id": "...",
-                   "endpoint": "...", "max_wait_ms": 15000, "args": [], "kwargs": {}}
-  stdout -> framed line: __MQ_RESULT__<JSON>
-           {"v": 1, "ok": true, "data": ...} or {"v": 1, "ok": false, "error": "...", "status": <int|null>}
-  stderr -> logging only (never parsed by caller)
-
-The __MQ_RESULT__ prefix ensures the caller can find the result line even if the SDK
-prints noise to stdout.
-"""
 from __future__ import annotations
-import json
-import sys
-import logging
-import re
 
-logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
-logger = logging.getLogger("mq_worker")
+import inspect
+import json
+import math
+import re
+import sys
 
 PROTOCOL_VERSION = 1
 RESULT_PREFIX = "__MQ_RESULT__"
-
-# --- Strict command classification ---
-_READ_COMMANDS = frozenset({
-    "get_positions",
-    "get_position",
-    "get_cash",
-    "get_orders",
-    "get_unfinished_orders",
-    "get_execution_reports",
-})
 _WRITE_COMMANDS = frozenset({
-    "order_target_percent",
-    "order_percent",
-    "order_volume",
-    "order_value",
-    "order_cancel",
-    "order_cancel_all",
-    "order_close_all",
+    "order_target_percent", "order_percent", "order_volume", "order_value",
+    "order_cancel", "order_cancel_all", "order_close_all",
 })
-_ALLOWED_COMMANDS = _READ_COMMANDS | _WRITE_COMMANDS
 
-# --- Alternate names for SDK version compatibility ---
-_CMD_ALTERNATES = {
-    "get_positions": ["get_position"],
-    "get_position": ["get_positions"],
-}
-
-# --- Explicit DTO fields for known SDK objects ---
-_POSITION_FIELDS = [
-    "symbol", "side", "volume", "volume_today", "amount", "price",
-    "fpnl", "cost", "order_frozen", "order_frozen_today",
-    "available", "available_today", "market_value", "last_price",
-    "account_id", "vwap",
-]
-_ORDER_FIELDS = [
-    "order_id", "cl_ord_id", "symbol", "side", "position_effect",
-    "order_type", "status", "price", "volume", "filled_volume",
-    "filled_amount", "filled_vwap", "created_at", "updated_at",
+_CODE_FIELDS = ("symbol", "code", "order_book_id", "sec_id", "stock_code")
+_ORDER_ID_FIELDS = ("order_id", "id", "cl_ord_id", "entrust_no")
+_STATUS_FIELDS = ("status", "state", "order_status", "entrust_status")
+_POSITION_FIELDS = _CODE_FIELDS + (
+    "side", "volume", "volume_today", "amount", "price", "fpnl", "cost", "available",
+    "available_today", "order_frozen", "order_frozen_today", "market_value", "last_price",
+    "account_id", "vwap", "weight", "target_weight", "percent", "position_ratio", "ratio",
+)
+_ORDER_FIELDS = _CODE_FIELDS + _ORDER_ID_FIELDS + _STATUS_FIELDS + (
+    "side", "position_effect", "order_type", "price", "volume", "filled_volume", "filled_quantity",
+    "remaining_volume", "leaves_qty", "filled_amount", "filled_vwap", "created_at", "updated_at",
     "account_id", "strategy_id",
-]
-_CASH_FIELDS = [
-    "available", "balance", "frozen", "market_value", "nav",
-    "pnl", "fpnl", "cum_inout", "cum_trade", "cum_commission",
-    "last_trade", "last_pnl", "last_commission", "last_inout",
-    "account_id",
-]
-_EXEC_RPT_FIELDS = [
-    "exec_id", "order_id", "cl_ord_id", "symbol", "side",
-    "position_effect", "exec_type", "price", "volume", "amount",
-    "commission", "cost", "created_at", "account_id",
-]
-
-# --- Parameter schema for write commands ---
-_SYMBOL_RE = re.compile(r"^[A-Z]{4}\.\d{6}$")  # e.g., SHSE.600519
-
-_WRITE_CMD_VALIDATORS = {
-    "order_target_percent": lambda args, kw: (
-        len(args) >= 2
-        and isinstance(args[0], str) and _SYMBOL_RE.match(args[0])
-        and isinstance(args[1], (int, float)) and -0.01 <= float(args[1]) <= 1.0
-    ),
-    "order_percent": lambda args, kw: (
-        len(args) >= 2
-        and isinstance(args[0], str) and _SYMBOL_RE.match(args[0])
-        and isinstance(args[1], (int, float)) and -1.0 <= float(args[1]) <= 1.0
-    ),
-    "order_volume": lambda args, kw: (
-        len(args) >= 2
-        and isinstance(args[0], str) and _SYMBOL_RE.match(args[0])
-        and isinstance(args[1], (int, float)) and float(args[1]) >= 0
-    ),
-    "order_value": lambda args, kw: (
-        len(args) >= 2
-        and isinstance(args[0], str) and _SYMBOL_RE.match(args[0])
-        and isinstance(args[1], (int, float)) and float(args[1]) >= 0
-    ),
-    "order_cancel": lambda args, kw: len(args) >= 1 and isinstance(args[0], str),
-    "order_cancel_all": lambda args, kw: True,
-    "order_close_all": lambda args, kw: True,
+)
+_CASH_FIELDS = (
+    "cash", "available", "available_cash", "total_cash", "balance", "frozen", "market_value", "nav",
+    "pnl", "fpnl", "cum_inout", "cum_trade", "cum_commission", "last_trade", "last_pnl",
+    "last_commission", "last_inout", "account_id",
+)
+_EXEC_FIELDS = _ORDER_FIELDS + (
+    "exec_id", "execution_id", "exec_type", "fill_status", "avg_price", "trade_price", "quantity",
+    "last_price", "last_qty", "filled_qty", "amount", "commission", "cost", "trading_day",
+    "trade_date", "date", "timestamp", "trade_time", "execution_time",
+)
+_LIST_FIELDS = {
+    "get_positions": _POSITION_FIELDS, "get_position": _POSITION_FIELDS, "get_orders": _ORDER_FIELDS,
+    "get_unfinished_orders": _ORDER_FIELDS, "get_execution_reports": _EXEC_FIELDS,
 }
+_ALLOWED_COMMANDS = _LIST_FIELDS.keys() | _WRITE_COMMANDS | {"get_cash"}
+_CMD_ALTERNATES = {
+    "get_positions": ("get_position",), "get_position": ("get_positions",),
+    "get_orders": ("get_unfinished_orders",),
+}
+_ALL_FIELDS = frozenset(_POSITION_FIELDS + _ORDER_FIELDS + _CASH_FIELDS + _EXEC_FIELDS)
+_SYMBOL_RE = re.compile(r"(?:SHSE\.6[0-9]{5}|SZSE\.[03][0-9]{5})")
+_SENSITIVE_RE = re.compile(r"[0-9a-fA-F]{20,}|ac[0-9a-fA-F-]{30,}")
 
-# --- Sensitive pattern redaction ---
-_SENSITIVE_RE = re.compile(r"[0-9a-fA-F]{20,}|ac[0-9a-f-]{30,}")
 
-
-def _error_status_code(e: Exception) -> "int | None":
-    """Extract numeric status code from SDK exception."""
-    msg = str(e)
+def _valid_write(cmd, args):
+    if cmd == "order_cancel":
+        return len(args) >= 1 and isinstance(args[0], str) and bool(args[0].strip())
+    if cmd in {"order_cancel_all", "order_close_all"}:
+        return True
+    if len(args) < 2 or not isinstance(args[0], str) or not _SYMBOL_RE.fullmatch(args[0]):
+        return False
+    value = args[1]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
     try:
-        d = json.loads(msg)
-        s = d.get("status")
-        if isinstance(s, int):
-            return s
-    except Exception:
-        pass
-    return None
+        value = float(value)
+    except OverflowError:
+        return False
+    if not math.isfinite(value):
+        return False
+    if cmd == "order_target_percent":
+        return len(args) == 2 and 0 <= value <= 1
+    if cmd == "order_percent":
+        return -1 <= value <= 1
+    return value > 0 and (cmd != "order_volume" or value.is_integer())
 
 
-def _redact(text: str) -> str:
-    """Strip token/account-like patterns from text."""
+def _error_status_code(error):
+    for attr in ("status", "code", "errno"):
+        value = getattr(error, attr, None)
+        if isinstance(value, (int, str)) and not isinstance(value, bool) and str(value).isdigit():
+            return int(value)
+    match = re.search(r'\bstatus"?\s*[:=]\s*"?(\d+)\b', str(error), re.IGNORECASE)
+    return int(match[1]) if match else None
+
+
+def _redact(text, *credentials):
+    for value in credentials:
+        if value:
+            text = text.replace(value, "***")
     return _SENSITIVE_RE.sub("***", text)
 
 
-def _extract_fields(obj, fields: "list[str]") -> dict:
-    """Extract known fields from an SDK object. Safe, no reflection."""
-    if isinstance(obj, dict):
-        return {f: obj.get(f) for f in fields}
-    d = {}
-    for f in fields:
+def _select_invocation(fn, candidates):
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return candidates[0]
+    for args, kwargs in candidates:
         try:
-            val = getattr(obj, f, None)
-            if val is not None and not callable(val):
-                if hasattr(val, "isoformat"):
-                    val = val.isoformat()
-                elif not isinstance(val, (str, int, float, bool)):
-                    val = str(val)
-                d[f] = val
-            else:
-                d[f] = None
-        except Exception:
-            d[f] = None
-    return d
+            signature.bind(*args, **kwargs)
+        except TypeError:
+            continue
+        return args, kwargs
+    raise TypeError("SDK signature does not accept explicit account arguments")
 
 
-def _normalize_result(cmd: str, result):
-    """Normalize SDK result using explicit DTO mapping per command.
+def _accepted_binding(result):
+    if result is False or type(result) is int and result != 0:
+        return False
+    return not isinstance(result, dict) or (result.get("ok") is not False and result.get("status") in (None, 0))
 
-    Contract: list-returning commands always return list; scalar commands return scalar.
-    None fields are preserved (not silently dropped).
-    """
-    if result is None:
-        return None
 
-    if isinstance(result, (int, float, str, bool)):
+def _bind_first(api, names, candidates):
+    for name in names:
+        fn = getattr(api, name, None)
+        if callable(fn):
+            try:
+                args, kwargs = _select_invocation(fn, candidates)
+                if _accepted_binding(fn(*args, **kwargs)):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _bind_endpoint(api, endpoint):
+    return not endpoint or _bind_first(
+        api, ("set_serv_addr_v5", "set_serv_addr", "set_endpoint"), [((endpoint,), {})],
+    )
+
+
+def _bind_account(api, account_id):
+    if not account_id:
+        return True
+    keywords = [((), {key: account_id}) for key in ("account_id", "account", "account_alias")]
+    return (_bind_first(api, ("set_account_id", "set_account"), [((account_id,), {}), *keywords])
+            or _bind_first(api, ("login", "account"), keywords))
+
+
+def _target_order_arguments(api, fn, args, account_id):
+    side = getattr(api, "PositionSide_Long", None)
+    if side is None:
+        side = getattr(api, "PositionSide_Buy", None)
+    market = getattr(api, "OrderType_Market", None)
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        if side is None or market is None:
+            raise TypeError("SDK order enums unavailable")
+        return (*args, side, market), {"account": account_id}
+
+    params = signature.parameters
+    variadic = any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in params.values())
+    account_key = next((key for key in ("account", "account_id") if key in params), None)
+    if account_key is None and not variadic:
+        raise TypeError("SDK target order does not accept an account")
+    values = {account_key or "account": account_id}
+    side_key = "side" if "side" in params and "position_side" not in params else "position_side"
+    for key, value in ((side_key, side), ("order_type", market)):
+        if key in params or variadic and value is not None:
+            if value is None:
+                raise TypeError(f"SDK enum unavailable for {key}")
+            values[key] = value
+
+    positional = [param for param in params.values() if param.kind == inspect.Parameter.POSITIONAL_ONLY]
+    required = [index for index, param in enumerate(positional) if param.name in values]
+    if required:
+        for param in positional[len(args):max(required) + 1]:
+            value = values.pop(param.name, param.default)
+            if value is inspect.Parameter.empty:
+                raise TypeError(f"SDK positional value unavailable for {param.name}")
+            args += (value,)
+    signature.bind(*args, **values)
+    return args, values
+
+
+def _query_arguments(fn, args, kwargs):
+    candidates = [(args, kwargs)]
+    if len(args) == 1 and not kwargs:
+        candidates.extend(((), {key: args[0]}) for key in ("account_id", "account"))
+    return _select_invocation(fn, [*candidates, ((), {})])
+
+
+def _matches_write_account(fn, args, kwargs, account_id):
+    accounts = ("account", "account_id")
+    if any(key in kwargs and kwargs[key] != account_id for key in accounts):
+        return False
+    try:
+        bound = inspect.signature(fn).bind(*args, **kwargs).arguments
+    except (TypeError, ValueError):
+        return True
+    return all(key not in bound or bound[key] == account_id for key in accounts)
+
+
+def _sdk_function(api, cmd):
+    for name in (cmd, *_CMD_ALTERNATES.get(cmd, ())):
+        fn = getattr(api, name, None)
+        if callable(fn):
+            return fn
+    raise AttributeError(f"SDK function unavailable: {cmd}")
+
+
+def _plain_value(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, (list, tuple)):
+        return [_plain_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _plain_value(item) for key, item in value.items()}
+    isoformat = getattr(value, "isoformat", None)
+    to_datetime = getattr(value, "ToDatetime", None)
+    if callable(isoformat):
+        return isoformat()
+    if callable(to_datetime):
+        from datetime import timezone
+        return to_datetime(tzinfo=timezone.utc).isoformat()
+    return str(value)
+
+
+def _extract_fields(obj, fields):
+    if isinstance(obj, dict):
+        return {key: _plain_value(obj.get(key)) for key in fields}
+    attr = getattr(obj, "ListFields", None)
+    if callable(attr):
+        present = {field.name: value for field, value in attr()}
+        return {key: _plain_value(present.get(key)) for key in fields}
+    row = {}
+    for key in fields:
+        value = getattr(obj, key, None)
+        row[key] = None if callable(value) else _plain_value(value)
+    return row
+
+
+def _normalize_result(cmd, result):
+    if result is None or isinstance(result, (int, float, str, bool)):
         return result
-
-    field_map = {
-        "get_positions": _POSITION_FIELDS,
-        "get_position": _POSITION_FIELDS,
-        "get_cash": _CASH_FIELDS,
-        "get_orders": _ORDER_FIELDS,
-        "get_unfinished_orders": _ORDER_FIELDS,
-        "get_execution_reports": _EXEC_RPT_FIELDS,
-        "order_target_percent": _ORDER_FIELDS,
-        "order_percent": _ORDER_FIELDS,
-        "order_volume": _ORDER_FIELDS,
-        "order_value": _ORDER_FIELDS,
-        "order_cancel": _ORDER_FIELDS,
-        "order_cancel_all": _ORDER_FIELDS,
-        "order_close_all": _ORDER_FIELDS,
-    }
-    fields = field_map.get(cmd)
-
-    list_commands = {"get_positions", "get_position", "get_orders",
-                     "get_unfinished_orders", "get_execution_reports"}
-
+    fields = _LIST_FIELDS.get(cmd, _CASH_FIELDS if cmd == "get_cash" else _ORDER_FIELDS)
+    to_records = getattr(result, "to_dict", None)
+    if callable(to_records):
+        result = to_records("records")
+        if not isinstance(result, list):
+            raise ValueError("SDK table has invalid record shape")
     if isinstance(result, (list, tuple)):
-        items = [_extract_fields(item, fields) for item in result] if fields else [str(item) for item in result]
-        return items
-
-    if cmd in list_commands and fields:
-        return [_extract_fields(result, fields)]
-
-    if fields:
-        return _extract_fields(result, fields)
-
-    if isinstance(result, dict):
-        return {str(k): v for k, v in result.items()
-                if isinstance(v, (str, int, float, bool, type(None)))}
-
-    return str(result)
+        return [None if row is None else _extract_fields(row, fields) for row in result]
+    row = _extract_fields(result, fields)
+    return [row] if cmd in _LIST_FIELDS else row
 
 
-def _emit(payload: dict):
-    """Write framed result to stdout."""
-    sys.stdout.write(RESULT_PREFIX + json.dumps(payload) + "\n")
+def _emit(payload):
+    sys.stdout.write(RESULT_PREFIX + json.dumps(payload, allow_nan=False) + "\n")
     sys.stdout.flush()
 
 
-def _fail(msg: str, status: "int | None" = None):
-    _emit({"v": PROTOCOL_VERSION, "ok": False, "error": msg, "status": status})
+def _fail(message, status=None):
+    _emit({"v": PROTOCOL_VERSION, "ok": False, "error": message, "status": status})
 
 
 def main():
-    raw = sys.stdin.read().strip()
-    if not raw:
-        _fail("empty stdin")
-        return
-
     try:
-        req = json.loads(raw)
-    except json.JSONDecodeError as e:
-        _fail(f"invalid JSON: {e}")
-        return
+        req = json.loads(sys.stdin.read())
+    except ValueError:
+        return _fail("Invalid request JSON")
+    if not isinstance(req, dict) or type(req.get("v")) is not int or req["v"] != PROTOCOL_VERSION:
+        return _fail("Unsupported protocol version")
 
-    if req.get("v", 1) != PROTOCOL_VERSION:
-        _fail(f"unsupported protocol version: {req.get('v')}")
-        return
-
-    cmd = req.get("cmd", "")
-    token = req.get("token", "")
-    account_id = req.get("account_id", "")
-    endpoint = req.get("endpoint", "")
+    cmd = req.get("cmd")
+    if not isinstance(cmd, str) or cmd not in _ALLOWED_COMMANDS:
+        return _fail("Command is not allowlisted")
+    token, account_id, endpoint = (req.get(key, "") for key in ("token", "account_id", "endpoint"))
+    args, kwargs = req.get("args", []), req.get("kwargs", {})
     max_wait_ms = req.get("max_wait_ms", 15000)
-    args = req.get("args", [])
-    kwargs = req.get("kwargs", {})
-
-    if cmd not in _ALLOWED_COMMANDS:
-        _fail(f"command '{cmd}' not in allowlist")
-        return
+    if (not all(isinstance(value, str) for value in (token, account_id, endpoint))
+            or not isinstance(args, list) or not isinstance(kwargs, dict)
+            or type(max_wait_ms) is not int or max_wait_ms <= 0):
+        return _fail("Invalid request parameters")
 
     if cmd in _WRITE_COMMANDS:
-        validator = _WRITE_CMD_VALIDATORS.get(cmd)
-        if validator and not validator(args, kwargs):
-            _fail(f"parameter validation failed for '{cmd}'")
-            return
+        if not all(value.strip() for value in (token, account_id, endpoint)):
+            return _fail("Write requires token, endpoint and account")
+        if not _valid_write(cmd, args):
+            return _fail(f"Invalid parameters for {cmd}")
 
     try:
         from gmtrade import api  # type: ignore[import-not-found]
-    except ImportError:
-        _fail("gmtrade not installed in this environment")
-        return
 
-    try:
-        api.set_token(token)
+        if not _accepted_binding(api.set_token(token)):
+            return _fail("Cannot bind SDK token")
+        _bind_first(api, ("set_option",), [((), {"max_wait_time": max_wait_ms})])
+        if not _bind_endpoint(api, endpoint):
+            return _fail("Cannot bind SDK endpoint")
+        if not _bind_account(api, account_id):
+            return _fail("Cannot bind SDK account")
 
-        if hasattr(api, "set_option"):
-            try:
-                api.set_option(max_wait_time=max_wait_ms)
-            except Exception:
-                pass
-
-        if endpoint:
-            for fn_name in ["set_serv_addr_v5", "set_serv_addr", "set_endpoint"]:
-                fn = getattr(api, fn_name, None)
-                if callable(fn):
-                    try:
-                        fn(endpoint)
-                        break
-                    except Exception:
-                        continue
-
-        if account_id:
-            login_fn = getattr(api, "login", None)
-            if callable(login_fn):
-                login_fn(account_id)
-            else:
-                for fn_name in ["set_account_id", "set_account"]:
-                    fn = getattr(api, fn_name, None)
-                    if callable(fn):
-                        try:
-                            fn(account_id)
-                            break
-                        except Exception:
-                            continue
-
-        fn = getattr(api, cmd, None)
-        if fn is None:
-            for alt in _CMD_ALTERNATES.get(cmd, []):
-                fn = getattr(api, alt, None)
-                if fn is not None:
-                    break
-
-        if fn is None or not callable(fn):
-            _fail(f"SDK function '{cmd}' not found in gmtrade.api")
-            return
-
-        result = fn(*args, **kwargs)
-        data = _normalize_result(cmd, result)
+        fn = _sdk_function(api, cmd)
+        if cmd == "order_target_percent":
+            if kwargs:
+                return _fail("Target order requires symbol and percent")
+            args, kwargs = _target_order_arguments(api, fn, tuple(args), account_id)
+        elif cmd in _LIST_FIELDS or cmd == "get_cash":
+            args, kwargs = _query_arguments(fn, args, kwargs)
+        elif cmd in _WRITE_COMMANDS and not _matches_write_account(fn, args, kwargs, account_id):
+            return _fail("Write account differs from bound account")
+        data = _normalize_result(cmd, fn(*args, **kwargs))
         _emit({"v": PROTOCOL_VERSION, "ok": True, "data": data})
-
-    except Exception as e:
-        status = _error_status_code(e)
-        _fail(_redact(str(e)), status)
+    except Exception as error:
+        _fail(_redact(str(error), token, account_id), _error_status_code(error))
 
 
 if __name__ == "__main__":

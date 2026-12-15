@@ -11,7 +11,7 @@ from typing import Any
 from core.config_loader import load_runtime_config
 from core.http_client import post_file_with_retry
 
-BASE_DIR = Path('/opt/daily_stock_analysis')
+BASE_DIR = Path(os.environ.get('STOCK_BASE_DIR') or Path(__file__).resolve().parent)
 DATA_DIR = BASE_DIR / 'data'
 REPORT_DIR = BASE_DIR / 'reports' / 'mq_data'
 
@@ -21,34 +21,34 @@ MQ_PORTFOLIO_STATE = DATA_DIR / 'mq_portfolio_state.json'
 
 
 def _safe_load_json(path: Path, default: Any) -> Any:
-    if not path.exists():
-        return default
     try:
         return json.loads(path.read_text(encoding='utf-8'))
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return default
 
 
 def _mtime_text(path: Path) -> str:
-    if not path.exists():
+    try:
+        ts = datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
         return 'MISSING'
-    ts = datetime.fromtimestamp(path.stat().st_mtime)
     return ts.strftime('%Y-%m-%d %H:%M:%S')
 
 
 def _build_report_text(exec_report: dict[str, Any], nav_history: list[Any], state: dict[str, Any]) -> str:
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-    trades = exec_report.get('trades', []) if isinstance(exec_report, dict) else []
-    if not isinstance(trades, list):
-        trades = []
-
-    broker_snapshot = state.get('broker_snapshot', {}) if isinstance(state, dict) else {}
+    trade_rows = exec_report.get('trades') if isinstance(exec_report, dict) else None
+    trades_available = isinstance(trade_rows, list) and not exec_report.get('dry_run')
+    trades = trade_rows if trades_available else []
+    snapshot = state.get('broker_snapshot', state.get('confirmed_positions')) if isinstance(state, dict) else None
+    snapshot_available = (
+        isinstance(snapshot, dict) and not state.get('dry_run')
+        and state.get('broker_snapshot_confirmed', True) is True
+    )
+    broker_snapshot = snapshot if snapshot_available else {}
     intended_positions = state.get('intended_positions', {}) if isinstance(state, dict) else {}
     stale_orders = state.get('stale_orders', []) if isinstance(state, dict) else []
-
-    if not isinstance(broker_snapshot, dict):
-        broker_snapshot = {}
     if not isinstance(intended_positions, dict):
         intended_positions = {}
     if not isinstance(stale_orders, list):
@@ -56,32 +56,28 @@ def _build_report_text(exec_report: dict[str, Any], nav_history: list[Any], stat
 
     latest_nav = None
     latest_nav_date = 'N/A'
-    if isinstance(nav_history, list) and nav_history:
-        last_item = nav_history[-1]
-        if isinstance(last_item, dict):
-            latest_nav = last_item.get('nav')
-            latest_nav_date = str(last_item.get('date', 'N/A'))
+    nav_rows = [row for row in nav_history if isinstance(row, dict) and not row.get('dry_run')] if isinstance(nav_history, list) else []
+    if nav_rows:
+        latest_nav = nav_rows[-1].get('nav')
+        latest_nav_date = str(nav_rows[-1].get('date', 'N/A'))
 
     lines: list[str] = []
     lines.append('# MQ Simulated Account Data Report')
     lines.append('')
     lines.append(f'- generated_at: {now}')
-    lines.append(f'- execution_report_file: {MQ_EXECUTION_REPORT}')
     lines.append(f'- execution_report_mtime: {_mtime_text(MQ_EXECUTION_REPORT)}')
-    lines.append(f'- nav_history_file: {MQ_NAV_HISTORY}')
     lines.append(f'- nav_history_mtime: {_mtime_text(MQ_NAV_HISTORY)}')
-    lines.append(f'- portfolio_state_file: {MQ_PORTFOLIO_STATE}')
     lines.append(f'- portfolio_state_mtime: {_mtime_text(MQ_PORTFOLIO_STATE)}')
     lines.append('')
 
     lines.append('## Summary')
     lines.append(f"- pull_date: {exec_report.get('date', 'N/A') if isinstance(exec_report, dict) else 'N/A'}")
     lines.append(f"- pull_time: {exec_report.get('pull_time', 'N/A') if isinstance(exec_report, dict) else 'N/A'}")
-    lines.append(f'- trades_count: {len(trades)}')
-    lines.append(f'- broker_positions_count: {len(broker_snapshot)}')
+    lines.append(f"- trades_count: {len(trades) if trades_available else 'N/A'}")
+    lines.append(f"- broker_positions_count: {len(broker_snapshot) if snapshot_available else 'N/A'}")
     lines.append(f'- intended_positions_count: {len(intended_positions)}')
     lines.append(f'- stale_orders_count: {len(stale_orders)}')
-    lines.append(f'- nav_points_count: {len(nav_history) if isinstance(nav_history, list) else 0}')
+    lines.append(f'- nav_points_count: {len(nav_rows)}')
     lines.append(f'- latest_nav_date: {latest_nav_date}')
     lines.append(f"- latest_nav: {latest_nav if latest_nav is not None else 'N/A'}")
     lines.append(f"- last_reconcile: {state.get('last_reconcile', 'N/A') if isinstance(state, dict) else 'N/A'}")
@@ -92,7 +88,7 @@ def _build_report_text(exec_report: dict[str, Any], nav_history: list[Any], stat
         for code, weight in list(broker_snapshot.items())[:20]:
             lines.append(f'- {code}: {weight}')
     else:
-        lines.append('- (empty)')
+        lines.append('- (empty)' if snapshot_available else '- (unavailable)')
     lines.append('')
 
     lines.append('## Latest Trades (top 20)')
@@ -108,13 +104,13 @@ def _build_report_text(exec_report: dict[str, Any], nav_history: list[Any], stat
             status = trade.get('status', 'N/A')
             lines.append(f'- {idx}. code={code} side={side} qty={qty} price={price} status={status}')
     else:
-        lines.append('- (empty)')
+        lines.append('- (empty)' if trades_available else '- (unavailable)')
     lines.append('')
 
     lines.append('## Data Files For Manual Query')
-    lines.append(f'- {MQ_EXECUTION_REPORT}')
-    lines.append(f'- {MQ_NAV_HISTORY}')
-    lines.append(f'- {MQ_PORTFOLIO_STATE}')
+    lines.append(f'- {MQ_EXECUTION_REPORT.name}')
+    lines.append(f'- {MQ_NAV_HISTORY.name}')
+    lines.append(f'- {MQ_PORTFOLIO_STATE.name}')
     lines.append('')
 
     return '\n'.join(lines)
@@ -140,9 +136,9 @@ def _send_document(bot_token: str, chat_id: str, report_path: Path, caption: str
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description='Generate and push MQ simulation data report to Telegram.')
-    parser.add_argument('--chat-id', default='', help='Override TG chat id.')
-    parser.add_argument('--source', default='auto-1600', help='Push source tag for caption.')
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--chat-id', default='')
+    parser.add_argument('--source', default='auto-1600')
     args = parser.parse_args()
 
     cfg = load_runtime_config()

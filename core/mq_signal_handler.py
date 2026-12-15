@@ -1,720 +1,631 @@
-"""
-[MQ] Signal Handler — signal→weight, local portfolio intent, throttle,
-stop-loss/take-profit, position limits, and broker-snapshot reconciliation.
-"""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
-import tempfile
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
-from typing import Dict, Optional, Set
 
-from core.myquant_bridge import MyQuantBridge, from_mq_code
+from core.myquant_bridge import (
+    MyQuantBridge, _FAILED_ORDER_STATES, _MQWriteNonRetryableError, confirmed_buy_fills,
+    normalize_security_code, to_mq_code,
+)
+from core.risk_control import (
+    configured_flag, configured_position_count, daily_loss_blocked,
+    effective_single_position_cap, finite_number, is_black_swan_active, market_date,
+    parse_market_date, read_risk_json, risk_limit, write_json_snapshot,
+)
+from core.trading_calendar import (
+    MARKET_TZ, CalendarYearUnsupported, is_cn_trading_day, is_supported_year, prev_cn_trading_days,
+)
 
 logger = logging.getLogger(__name__)
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
-STATE_PATH = DATA_DIR / "mq_portfolio_state.json"
-
-ABSOLUTE_MAX_POSITIONS = 10  # Hard ceiling, not overridable
+BASE_DIR = Path(os.environ.get("STOCK_BASE_DIR") or Path(__file__).resolve().parents[1])
+_DEFAULT_DATA = BASE_DIR / "data"
+DATA_DIR = _DEFAULT_DATA
+_STATE_NAME = "mq_portfolio_state.json"
+STATE_PATH = DATA_DIR / _STATE_NAME
+_UNKNOWN_ACK = {"order_id": "", "reason": "Rebalance acknowledgement unavailable"}
 
 
 class MQSignalHandler:
-    """Manage local trading intent, probe/full stepping, and flush lifecycle."""
-
-    def __init__(self, config: dict, bridge: MyQuantBridge):
+    def __init__(self, config: dict, bridge: MyQuantBridge, *, data_dir=None):
         self.config = config
         self.bridge = bridge
-
-        # --- Validated params ---
-        self.max_positions = self._validated_max_positions()
-        self.single_cap = self._validated_single_cap()
+        self._data_dir = data_dir or (BASE_DIR / "data" if DATA_DIR == _DEFAULT_DATA else DATA_DIR)
+        self._state_path = (self._data_dir / _STATE_NAME
+                            if data_dir is not None or STATE_PATH == _DEFAULT_DATA / _STATE_NAME else STATE_PATH)
+        self.max_positions = configured_position_count(config)
+        self.single_cap = effective_single_position_cap(config)
         self.min_confidence = _cfg_int(config, "MQ_MIN_CONFIDENCE", 60)
         self.probe_upgrade_confidence = _cfg_int(config, "MQ_PROBE_UPGRADE_CONFIDENCE", 70)
-        self.nav_fail_block_upgrade = _cfg_bool(config, "MQ_NAV_FAIL_BLOCK_UPGRADE", True)
-        self.stop_loss_pct = _cfg_float(config, "MQ_STOP_LOSS_PCT", 0.05)
-        self.take_profit_pct = _cfg_float(
-            config, "MQ_TAKE_PROFIT_PCT", 0.15
-        )
+        self.stop_loss_pct = risk_limit(config, "MQ_STOP_LOSS_PCT")
+        self.take_profit_pct = risk_limit(config, "MQ_TAKE_PROFIT_PCT")
         self.max_hold_days = _cfg_int(config, "MQ_MAX_HOLD_DAYS", 5)
-        self.probe_ratio = self._validated_probe_ratio()
-        self.rank_exempt_confidence = _cfg_int(
-            config, "MQ_RANK_EXEMPT_CONFIDENCE", 85
-        )
+        probe_ratio = finite_number(config.get("MQ_PROBE_RATIO", 0.5), text=True)
+        self.probe_ratio = max(0.1, min(probe_ratio if probe_ratio is not None else 0.5, 1.0))
+        self.rank_exempt_confidence = _cfg_int(config, "MQ_RANK_EXEMPT_CONFIDENCE", 85)
         self.dry_run = _cfg_bool(config, "MQ_DRY_RUN", True)
+        self.allow_star_market = _cfg_bool(config, "MQ_ALLOW_STAR_MARKET", False)
 
-        # --- State ---
-        self.intended_positions: Dict[str, dict] = {}
-        self.broker_snapshot: Dict[str, float] = {}
-        self.stale_orders: list = []
-        self.last_reconcile: str = ""
-        self.exit_cooldown_set: Set[str] = set()
-        self.herd_signal_seen: Dict[str, str] = {}
+        self.intended_positions: dict[str, dict] = {}
+        self.broker_snapshot: dict[str, float] = {}
+        self._broker_snapshot_confirmed = False
+        self.untracked_broker_positions: set[str] = set()
+        self.pending_exits: set[str] = set()
+        self.stale_orders: list[dict] = []
+        self.last_reconcile = ""
+        self.exit_cooldown_set: set[str] = set()
+        self.cooldown_date = market_date()
+        self.herd_signal_seen: dict[str, str] = {}
+        self._rank_result: dict | None = None
+        self._rank_date: date | None = None
+        self._dirty = False
+        self._state_unavailable = False
+        self._last_upload_time = 0.0
+        self._last_uploaded_weights: dict[str, float] = {}
 
-        # --- Throttle ---
-        self._dirty: bool = False
-        self._last_upload_time: float = 0.0
-        self._last_uploaded_weights: Dict[str, float] = {}
-
-        logger.info(
-            f"[MQ] init: max_positions={self.max_positions}, "
-            f"single_cap={self.single_cap}, min_conf={self.min_confidence}, "
-            f"probe_upgrade_conf={self.probe_upgrade_confidence}, "
-            f"nav_fail_block={self.nav_fail_block_upgrade}, "
-            f"stop_loss={self.stop_loss_pct}, take_profit={self.take_profit_pct}, "
-            f"dry_run={self.dry_run}"
-        )
-
-
-    def _read_nav_state(self) -> dict:
-        """Read nav state from .nav_state.json written by mq_sync.py nav."""
-        import json as _json
-        from pathlib import Path as _Path
-        nav_state_path = _Path(__file__).resolve().parent.parent / ".nav_state.json"
-        try:
-            state = _json.loads(nav_state_path.read_text())
-            return state if isinstance(state, dict) else {}
-        except Exception:
-            return {}
+    def _read_nav_state(self):
+        return read_risk_json(self._data_dir.parent / ".nav_state.json")
 
     @property
-    def _nav_should_block(self) -> bool:
-        """Block probe->full only when NAV SDK is available but requests fail >=3 times."""
-        if not self.nav_fail_block_upgrade:
-            return False
-        state = self._read_nav_state()
-        status = str(state.get("status", "unknown"))
-        if status == "compat":
-            return False
-        if status == "fail":
-            return int(state.get("consecutive_failures", 0)) >= 3
-        return False
+    def _live(self):
+        return not self.dry_run and getattr(self.bridge, "dry_run", False) is False
 
-    # ==================== Validation ====================
-
-    def _validated_max_positions(self) -> int:
-        configured = _cfg_int(self.config, "MQ_MAX_POSITIONS", 8)
-        return max(1, min(configured, ABSOLUTE_MAX_POSITIONS))
-
-    def _validated_single_cap(self) -> float:
-        configured = _cfg_float(
-            self.config,
-            "MQ_SINGLE_POSITION_CAP",
-            0.20,
-        )
-        return max(0.05, min(configured, 0.30))
-
-    def _validated_probe_ratio(self) -> float:
-        configured = _cfg_float(self.config, "MQ_PROBE_RATIO", 0.5)
-        return max(0.1, min(configured, 1.0))
-
-    @staticmethod
-    def _weights_match(local_positions: Dict[str, dict], broker_positions: Dict[str, float], tol: float = 1e-6) -> bool:
-        if set(local_positions.keys()) != set(broker_positions.keys()):
-            return False
-        for code, broker_weight in broker_positions.items():
-            try:
-                local_weight = float(local_positions.get(code, {}).get("target_weight", 0) or 0)
-            except (TypeError, ValueError):
-                local_weight = 0.0
-            try:
-                broker_weight_val = float(broker_weight)
-            except (TypeError, ValueError):
-                broker_weight_val = 0.0
-            if abs(local_weight - broker_weight_val) > tol:
-                return False
-        return True
-
-    # ==================== State Persistence ====================
+    def _increase_blocked(self, today):
+        return (getattr(self.bridge, "_live_unavailable", False) is True or self._state_unavailable
+                or is_black_swan_active(self.config, dry_run=not self._live)
+                or self.stop_loss_pct is None or self.take_profit_pct is None
+                or daily_loss_blocked(self.config, self._data_dir, not self._live, today=today,
+                                      nav_state=self._read_nav_state()))
 
     def _save_state(self):
-        """Atomic write state to JSON (tmp + rename)."""
-        state = {
-            "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        if self._state_unavailable:
+            raise MyQuantBridge.BrokerStateUnavailable("Cannot overwrite unreadable portfolio state")
+        write_json_snapshot(self._state_path, {
+            "last_updated": _timestamp(),
             "intended_positions": self.intended_positions,
             "broker_snapshot": self.broker_snapshot,
+            "broker_snapshot_confirmed": self._broker_snapshot_confirmed,
+            "untracked_broker_positions": sorted(self.untracked_broker_positions),
+            "pending_exits": sorted(self.pending_exits),
             "stale_orders": self.stale_orders,
             "last_reconcile": self.last_reconcile,
-            "exit_cooldown_set": list(self.exit_cooldown_set),
+            "exit_cooldown_set": sorted(self.exit_cooldown_set),
+            "cooldown_date": self.cooldown_date.isoformat(),
             "herd_signal_seen": self.herd_signal_seen,
-        }
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=str(STATE_PATH.parent), suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, str(STATE_PATH))
-        except Exception:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
+            "_dirty": self._dirty,
+            "last_upload_time": self._last_upload_time,
+            "last_uploaded_weights": self._last_uploaded_weights,
+        })
 
     def load_state(self):
-        """Load state from disk (startup step 1)."""
-        if not STATE_PATH.exists():
-            logger.info("[MQ] no prior state file — starting fresh")
+        try:
+            state = json.loads(self._state_path.read_bytes())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            self._state_unavailable = True
+            logger.error("[MQ] Portfolio state unreadable")
             return
 
         try:
-            with open(STATE_PATH, "r", encoding="utf-8") as f:
-                state = json.load(f)
-            self.intended_positions = state.get("intended_positions", {})
-
-            # Compatibility with old state schema.
-            self.broker_snapshot = state.get("broker_snapshot", state.get("confirmed_positions", {}))
-            self.stale_orders = state.get("stale_orders", [])
+            positions = {}
+            for code, position in state.get("intended_positions", {}).items():
+                weight = _position_weight(position)
+                canonical = normalize_security_code(code)
+                if canonical is None or canonical in positions or weight is None:
+                    raise ValueError("Invalid persisted holding")
+                positions[canonical] = dict(position, target_weight=weight)
+            broker = _normalized_weights(state.get("broker_snapshot", state.get("confirmed_positions", {})))
+            uploaded = _normalized_weights(state.get("last_uploaded_weights", {}))
+            if broker is None or uploaded is None:
+                raise ValueError("Invalid persisted snapshot weights")
+            stale = state.get("stale_orders", [])
+            if not isinstance(stale, list) or any(not isinstance(order, dict) for order in stale):
+                raise ValueError("Invalid unresolved order state")
+            updated = str(state.get("last_updated") or "")[:10]
+            cooldown = parse_market_date(state.get("cooldown_date", updated))
+            if cooldown is not None:
+                self.cooldown_date = cooldown
+                self.exit_cooldown_set = set(state.get("exit_cooldown_set", state.get("exit_cooldown", [])))
+            self.pending_exits = set(state.get("pending_exits", []))
+            self.untracked_broker_positions = set(state.get("untracked_broker_positions", []))
+            self.herd_signal_seen = dict(state.get("herd_signal_seen", {}) or {})
+            self.intended_positions = positions
+            self.broker_snapshot = broker
+            self._broker_snapshot_confirmed = state.get(
+                "broker_snapshot_confirmed", "broker_snapshot" in state or "confirmed_positions" in state,
+            ) is True
+            self.stale_orders = stale
             self.last_reconcile = state.get("last_reconcile", "")
-            self.exit_cooldown_set = set(state.get("exit_cooldown_set", []))
-            self.herd_signal_seen = {
-                str(k): str(v)
-                for k, v in (state.get("herd_signal_seen", {}) or {}).items()
-                if str(k).strip()
-            }
+            self._dirty = state.get("_dirty") is True or bool(stale) or bool(self.pending_exits)
+            self._last_uploaded_weights = uploaded
+            self._last_upload_time = finite_number(state.get("last_upload_time"), text=True) or 0.0
+            if self._rollover_cooldown(market_date()):
+                self._save_state()
+        except (AttributeError, TypeError, ValueError):
+            self._state_unavailable = True
+            logger.error("[MQ] Invalid portfolio state")
 
-            logger.info(
-                f"[MQ] loaded state: intended={len(self.intended_positions)}, "
-                f"broker_snapshot={len(self.broker_snapshot)}"
-            )
-        except Exception as e:
-            logger.error(f"[MQ] failed to load state: {e} — starting fresh")
-            self.intended_positions = {}
-            self.broker_snapshot = {}
-            self.stale_orders = []
-            self.herd_signal_seen = {}
-
-    # ==================== Reconciliation (startup step 2) ====================
+    def _record_broker_snapshot(self, positions):
+        self.broker_snapshot = positions
+        self._broker_snapshot_confirmed = True
+        self.untracked_broker_positions = positions.keys() - self.intended_positions.keys() - self.pending_exits
+        self.last_reconcile = _timestamp()
+        if self.untracked_broker_positions:
+            logger.warning("[MQ] Untracked broker positions: %s", sorted(self.untracked_broker_positions))
+        if self.stale_orders and self._live:
+            resolver = getattr(self.bridge, "unresolved_orders", None)
+            if callable(resolver):
+                self.stale_orders = resolver(self.stale_orders)
 
     def reconcile(self) -> str:
-        """
-        Broker is the source of truth. This method refreshes broker snapshot for audit.
-        Returns: "MATCH" | "LOCAL_STALE" | "PULL_FAILED"
-        """
-        broker_positions = self.bridge.pull_positions()
-        if broker_positions is None:
-            logger.warning("[MQ] reconcile: broker pull failed")
+        positions = _normalized_weights(self.bridge.pull_positions())
+        if positions is None or self._state_unavailable:
+            logger.warning("[MQ] Broker reconciliation unavailable")
             return "PULL_FAILED"
+        matches = self.intended_positions.keys() == positions.keys() and all(
+            (local := _position_weight(self.intended_positions[code])) is not None and abs(local - weight) <= 1e-6
+            for code, weight in positions.items()
+        )
+        if self._live:
+            self._record_broker_snapshot(positions)
+            self._save_state()
+        return "MATCH" if matches else "LOCAL_STALE"
 
-        if self._weights_match(self.intended_positions, broker_positions):
-            result = "MATCH"
-        else:
-            result = "LOCAL_STALE"
-            logger.warning("[MQ] reconcile: local intent diverged from broker snapshot")
+    def _rollover_cooldown(self, today):
+        if self._state_unavailable or self.cooldown_date == today or not is_cn_trading_day(today):
+            return False
+        self.cooldown_date = today
+        self.exit_cooldown_set.clear()
+        return True
 
-        self.broker_snapshot = {c: float(w) for c, w in broker_positions.items()}
-        self.last_reconcile = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self._save_state()
-        return result
+    def reset_daily(self):
+        if self._rollover_cooldown(market_date()):
+            self._save_state()
 
-    # ==================== Replay pending (deprecated in MQ mode) ====================
+    def _remember_rank(self, rank_result, today):
+        if isinstance(rank_result, dict):
+            self._rank_result = rank_result
+            self._rank_date = today
 
-    def replay_pending(self):
-        """Deprecated in MQ mode (no pending_upload replay model)."""
-        return
-
-    # ==================== Signal Processing (L6) ====================
-
-    def process_signal(
-        self,
-        code: str,
-        action: str,
-        confidence: int,
-        current_price: float,
-        rank_result: Optional[dict] = None,
-    ) -> bool:
+    def process_signal(self, code: str, action: str, confidence: int, current_price: float,
+                       rank_result: dict | None = None) -> bool:
         if action == "BUY":
             return self._handle_buy(code, confidence, current_price, rank_result)
         if action == "SELL":
             return self._handle_sell(code)
         return False
 
-    def _handle_buy(
-        self,
-        code: str,
-        confidence: int,
-        current_price: float,
-        rank_result: Optional[dict],
-    ) -> bool:
-        if confidence < self.min_confidence:
-            logger.info(
-                f"[MQ] {code} BUY rejected — confidence {confidence} < "
-                f"min_confidence {self.min_confidence}"
-            )
-            return False
+    def _buy_plan(self, code, confidence, price, rank_result, today, removing=()):
+        if self._state_unavailable:
+            return None
+        try:
+            code = to_mq_code(code, self.allow_star_market)[5:]
+        except ValueError:
+            logger.info("[MQ] BUY rejected: unsupported security code")
+            return None
+        price, confidence = finite_number(price), finite_number(confidence)
+        if price is None or price <= 0 or confidence is None or confidence <= 0 or confidence < self.min_confidence:
+            logger.info("[MQ] %s BUY rejected: invalid price or insufficient confidence", code)
+            return None
+        if code in self.exit_cooldown_set or code in self.untracked_broker_positions:
+            logger.info("[MQ] %s BUY rejected: cooldown or untracked broker holding", code)
+            return None
+        existing = self.intended_positions.get(code)
+        if existing is None and len(self.intended_positions) - len(removing) >= self.max_positions:
+            logger.info("[MQ] %s BUY rejected: position limit reached", code)
+            return None
 
-        if code in self.exit_cooldown_set:
-            logger.info(
-                f"[MQ] {code} BUY rejected — in exit_cooldown "
-                f"(cooldown_size={len(self.exit_cooldown_set)})"
-            )
-            return False
-
-        if code not in self.intended_positions and len(self.intended_positions) >= self.max_positions:
-            logger.info(
-                f"[MQ] {code} BUY rejected — at max positions "
-                f"(current={len(self.intended_positions)}, max={self.max_positions}, "
-                f"existing={sorted(self.intended_positions.keys())})"
-            )
-            return False
-
-        buy_candidates = {}
-        if rank_result:
-            buy_candidates = {c["code"]: c for c in rank_result.get("buy_candidates", []) if isinstance(c, dict)}
-        in_candidates = code in buy_candidates
-        if not in_candidates and confidence < self.rank_exempt_confidence:
-            candidate_preview = ",".join(sorted(buy_candidates.keys())[:5]) if buy_candidates else "none"
-            logger.info(
-                f"[MQ] {code} BUY rejected — not in rank buy_candidates and confidence "
-                f"{confidence} < rank_exempt_confidence {self.rank_exempt_confidence} "
-                f"(rank_result={'present' if rank_result else 'missing'}, "
-                f"candidate_count={len(buy_candidates)}, candidate_preview={candidate_preview})"
-            )
-            return False
-
-        base_weight = 1.0 / self.max_positions
-        rank = int(buy_candidates[code]["rank"]) if in_candidates and "rank" in buy_candidates[code] else 99
-
-        if code not in self.intended_positions:
-            weight = base_weight * self.probe_ratio
-            self.intended_positions[code] = {
-                "target_weight": weight,
-                "phase": "probe",
-                "decision_price": current_price,
-                "execution_price": None,
-                "entry_date": str(date.today()),
-                "confidence": confidence,
-                "rank": rank,
+        candidates = rank_result.get("buy_candidates", []) if isinstance(rank_result, dict) else []
+        candidates = candidates if isinstance(candidates, list) else []
+        candidate = next((row for row in candidates if isinstance(row, dict) and row.get("code") == code), None)
+        if candidate is None and confidence < self.rank_exempt_confidence:
+            logger.info("[MQ] %s BUY rejected: outside ranking and below confidence exemption", code)
+            return None
+        raw_rank = finite_number(candidate.get("rank"), text=True) if candidate is not None else None
+        rank = int(raw_rank) if raw_rank is not None and raw_rank >= 1 else 99
+        base = 1.0 / self.max_positions
+        if self.single_cap <= 0:
+            logger.info("[MQ] %s BUY rejected: invalid position cap", code)
+            return None
+        if existing is None:
+            if self._increase_blocked(today):
+                logger.info("[MQ] %s BUY rejected by risk guard", code)
+                return None
+            return code, {
+                "target_weight": min(base * self.probe_ratio, self.single_cap),
+                "phase": "probe", "decision_price": price, "execution_price": None,
+                "entry_date": today.isoformat(), "confidence": confidence, "rank": rank,
             }
-            logger.info(f"[MQ] {code} PROBE entry: weight={weight:.4f}, conf={confidence}, rank={rank}")
-        elif self.intended_positions[code].get("phase") == "probe":
-            if self._nav_should_block:
-                nav_state = self._read_nav_state()
-                logger.warning(
-                    f"[MQ] {code} probe->full blocked — NAV real failure "
-                    f"(consecutive={nav_state.get('consecutive_failures', '?')})"
-                )
-                return True
-            if confidence >= self.probe_upgrade_confidence:
-                if rank <= 3:
-                    weight = base_weight * 1.2
-                elif rank <= 7:
-                    weight = base_weight * 1.0
-                else:
-                    weight = base_weight * 0.8
-                self.intended_positions[code]["target_weight"] = weight
-                self.intended_positions[code]["phase"] = "full"
-                self.intended_positions[code]["confidence"] = confidence
-                logger.info(f"[MQ] {code} FULL upgrade: weight={weight:.4f}")
-            else:
-                logger.info(f"[MQ] {code} probe hold — conf {confidence} < 70")
-                return True
-        else:
-            old_w = float(self.intended_positions[code].get("target_weight", 0))
-            if rank <= 3:
-                new_w = base_weight * 1.2
-            elif rank <= 7:
-                new_w = base_weight * 1.0
-            else:
-                new_w = base_weight * 0.8
-            if abs(new_w - old_w) >= 0.02:
-                self.intended_positions[code]["target_weight"] = new_w
-                logger.info(f"[MQ] {code} reweight: {old_w:.4f} → {new_w:.4f}")
+        previous = _position_weight(existing)
+        if previous is None:
+            logger.warning("[MQ] %s BUY rejected: invalid prior weight", code)
+            return None
+        weight = min(base * (1.2 if rank <= 3 else 1.0 if rank <= 7 else 0.8), self.single_cap)
+        probe = existing.get("phase") == "probe"
+        if probe and confidence < self.probe_upgrade_confidence:
+            return code, None
+        if (probe or weight > previous) and self._increase_blocked(today):
+            logger.info("[MQ] %s BUY rejected by risk guard", code)
+            return None
+        if probe:
+            return code, dict(existing, target_weight=weight, phase="full", confidence=confidence)
+        if abs(weight - previous) >= 0.02:
+            return code, dict(existing, target_weight=weight)
+        return code, None
 
-        self._dirty = True
-        self._save_state()
-        return True
-
-    def _handle_sell(self, code: str) -> bool:
-        if code in self.intended_positions:
-            del self.intended_positions[code]
-            self.exit_cooldown_set.add(code)
+    def _handle_buy(self, code, confidence, current_price, rank_result) -> bool:
+        today = market_date()
+        changed = self._rollover_cooldown(today)
+        self._remember_rank(rank_result, today)
+        plan = self._buy_plan(code, confidence, current_price, rank_result, today)
+        if plan is not None and plan[1] is not None:
+            self.intended_positions[plan[0]] = plan[1]
+            self.pending_exits.discard(plan[0])
             self._dirty = True
+            changed = True
+        if changed:
             self._save_state()
-            logger.info(f"[MQ] {code} SELL — removed from intended + cooldown")
-            return True
-        return False
+        return plan is not None
 
-    # ==================== Auto Exit ====================
+    def _remove_position(self, code):
+        del self.intended_positions[code]
+        self.exit_cooldown_set.add(code)
+        if self._live or code in self.broker_snapshot:
+            self.pending_exits.add(code)
+        self._dirty = True
+
+    def _handle_sell(self, code) -> bool:
+        changed = self._rollover_cooldown(market_date())
+        code = normalize_security_code(code)
+        held = code in self.intended_positions
+        if held and not self._state_unavailable:
+            self._remove_position(code)
+            changed = True
+        if changed:
+            self._save_state()
+        return held and not self._state_unavailable
 
     def check_auto_exit(self, price_fetcher) -> list:
-        held_codes = list(self.intended_positions.keys())
-        if not held_codes:
+        if self._state_unavailable:
             return []
-
-        prices = price_fetcher(held_codes)
+        today = market_date()
+        changed = self._rollover_cooldown(today)
+        prices = price_fetcher(list(self.intended_positions)) if self.intended_positions else {}
+        prices = prices if isinstance(prices, dict) else {}
         exited = []
-        today = date.today()
-
-        for code in list(self.intended_positions.keys()):
-            pos = self.intended_positions[code]
-            current_price = prices.get(code)
-            if current_price is None:
-                continue
-
-            entry = pos.get("execution_price") or pos.get("decision_price")
-            if not entry or entry <= 0:
-                continue
-
+        for code, pos in tuple(self.intended_positions.items()):
+            price = finite_number(prices.get(code))
+            entry = finite_number(pos.get("execution_price")) or finite_number(pos.get("decision_price"))
             reason = None
-            if current_price < entry * (1 - self.stop_loss_pct):
-                reason = f"stop_loss: {current_price:.2f} < {entry:.2f}*{1-self.stop_loss_pct}"
-            elif current_price > entry * (1 + self.take_profit_pct):
-                reason = f"take_profit: {current_price:.2f} > {entry:.2f}*{1+self.take_profit_pct}"
-            else:
-                try:
-                    entry_date = datetime.strptime(pos.get("entry_date", ""), "%Y-%m-%d").date()
-                except Exception:
-                    entry_date = today
-                if (today - entry_date).days > self.max_hold_days:
-                    reason = f"timeout: {self.max_hold_days}d"
-
+            if price is None or price <= 0:
+                logger.warning("[MQ] %s price unavailable for exit evaluation", code)
+                price = None
+            elif entry is not None and entry > 0:
+                if self.stop_loss_pct is not None and price < entry * (1 - self.stop_loss_pct):
+                    reason = f"stop_loss: {price:.2f} below entry {entry:.2f}"
+                elif self.take_profit_pct is not None and price > entry * (1 + self.take_profit_pct):
+                    reason = f"take_profit: {price:.2f} above entry {entry:.2f}"
+            entered = parse_market_date(pos.get("entry_date"))
+            if reason is None and entered is not None and (today - entered).days > self.max_hold_days:
+                reason = f"timeout: {self.max_hold_days}d"
             if reason:
-                logger.info(f"[MQ] auto_exit {code}: {reason}")
-                del self.intended_positions[code]
-                self.exit_cooldown_set.add(code)
-                exited.append({"code": code, "reason": reason, "price": current_price})
-
-        if exited:
-            self._dirty = True
+                self._remove_position(code)
+                exited.append({"code": code, "reason": reason, "price": price})
+        if changed or exited:
             self._save_state()
         return exited
 
-    # ==================== Hold Assessment Processing ====================
-
-    @staticmethod
-    def _is_consecutive_cycle(prev_cycle: Optional[str], curr_cycle: str) -> bool:
-        return (prev_cycle == "open" and curr_cycle == "pm") or (prev_cycle == "pm" and curr_cycle == "open")
-
-    def process_hold_assessments(self, rank_result: Optional[dict]):
+    def process_hold_assessments(self, rank_result: dict | None):
+        if self._state_unavailable:
+            return
+        today = market_date()
+        changed = self._rollover_cooldown(today)
+        self._remember_rank(rank_result, today)
         if not rank_result:
+            if changed:
+                self._save_state()
             return
 
-        cycle_id = str(rank_result.get("cycle_id", "unknown"))
-        changed = False
-
+        cycle_id = rank_result.get("cycle_id")
         for assessment in rank_result.get("hold_assessments", []):
             if not isinstance(assessment, dict):
                 continue
-            code = assessment.get("code")
-            action = str(assessment.get("action", "HOLD")).upper()
-            if code not in self.intended_positions:
+            code = normalize_security_code(assessment.get("code"))
+            action = str(assessment.get("action", "")).upper()
+            if code not in self.intended_positions or action not in {"HOLD", "REDUCE", "EXIT"}:
                 continue
-
             pos = self.intended_positions[code]
-            base_weight = 1.0 / self.max_positions
-
-            if action == "REDUCE":
-                pos["target_weight"] = base_weight * self.probe_ratio
-                pos.pop("exit_signal_streak", None)
-                pos.pop("last_exit_rank_cycle_id", None)
-                self._dirty = True
-                changed = True
-                logger.info(f"[MQ] {code} REDUCE to probe level")
-
-            elif action == "EXIT":
+            weight = _position_weight(pos)
+            if weight is None:
+                continue
+            if action == "EXIT":
+                previous = parse_market_date(pos.get("last_exit_date"))
                 last_cycle = pos.get("last_exit_rank_cycle_id")
-                if cycle_id == last_cycle:
-                    logger.info(f"[MQ] {code} EXIT ignored — duplicate cycle_id={cycle_id}")
+                if cycle_id not in {"open", "pm"} or not is_cn_trading_day(today):
                     continue
-
-                prev_streak = int(pos.get("exit_signal_streak", 0) or 0)
-                if prev_streak >= 1 and self._is_consecutive_cycle(last_cycle, cycle_id):
-                    streak = prev_streak + 1
+                if previous == today and last_cycle == cycle_id:
+                    continue
+                consecutive = _consecutive_cycles(previous, last_cycle, today, cycle_id)
+                if consecutive and _cfg_int(pos, "exit_signal_streak", 0) >= 1:
+                    self._remove_position(code)
                 else:
-                    streak = 1
-
-                pos["exit_signal_streak"] = streak
-                pos["last_exit_rank_cycle_id"] = cycle_id
-
-                if streak >= 2:
-                    logger.info(f"[MQ] {code} EXIT confirmed (streak={streak}) — clearing")
-                    del self.intended_positions[code]
-                    self.exit_cooldown_set.add(code)
-                else:
-                    pos["target_weight"] = float(pos.get("target_weight", 0)) * 0.5
-                    logger.info(f"[MQ] {code} EXIT signal 1/2 — weight halved")
-                self._dirty = True
-                changed = True
-
-            else:
-                old_streak = pos.pop("exit_signal_streak", None)
-                old_cycle = pos.pop("last_exit_rank_cycle_id", None)
-                if old_streak is not None or old_cycle is not None:
+                    pos.update(exit_signal_streak=1, last_exit_rank_cycle_id=cycle_id,
+                               last_exit_date=today.isoformat(), target_weight=weight * 0.5)
+                self._dirty = changed = True
+                continue
+            if action == "REDUCE":
+                reduced = min(weight, self.single_cap, self.probe_ratio / self.max_positions)
+                if reduced < weight:
+                    pos["target_weight"] = reduced
+                    self._dirty = changed = True
+            for key in ("exit_signal_streak", "last_exit_rank_cycle_id", "last_exit_date"):
+                if key in pos:
+                    del pos[key]
                     changed = True
-
         if changed:
             self._save_state()
 
-    # ==================== Herd Signal Processing ====================
+    def _prune_herd_signal_seen(self, today=None, max_trading_days=2):
+        today = today or market_date()
+        try:
+            cutoff = prev_cn_trading_days(today, max_trading_days + int(not is_cn_trading_day(today)))[-1]
+        except CalendarYearUnsupported:
+            return
+        self.herd_signal_seen = {key: value for key, value in self.herd_signal_seen.items()
+                                 if (day := parse_market_date(value)) is not None and cutoff <= day <= today}
 
-    @staticmethod
-    def _trading_days_between(start_day: date, end_day: date) -> int:
-        """Count elapsed trading days (Mon-Fri) from start_day(exclusive) to end_day(inclusive)."""
-        if end_day <= start_day:
-            return 0
-        count = 0
-        cur = start_day
-        while cur < end_day:
-            cur = cur + timedelta(days=1)
-            if cur.weekday() < 5:
-                count += 1
-        return count
-
-    def _prune_herd_signal_seen(self, max_trading_days: int = 2) -> None:
-        """Keep herd signal_id cache within trading-day TTL window."""
-        today = date.today()
-        kept: Dict[str, str] = {}
-        for sig_id, sig_day_text in self.herd_signal_seen.items():
-            try:
-                sig_day = datetime.strptime(str(sig_day_text), "%Y-%m-%d").date()
-            except Exception:
-                continue
-            if self._trading_days_between(sig_day, today) <= max_trading_days:
-                kept[str(sig_id)] = sig_day.strftime("%Y-%m-%d")
-        self.herd_signal_seen = kept
-
-    def process_herd_signal(self, herd_data: Optional[dict]) -> list[str]:
-        """
-        Process quant herd signal into trading intents.
-        - ENTRY/HOLD/SWITCH buy target uses holding[0]
-        - EXIT_ALL/SWITCH sell side only affects prev_holding
-        - _stale and WAIT are skipped
-        - signal_id is idempotent with 2 trading-day TTL
-        """
-        actions: list[str] = []
+    def process_herd_signal(self, herd_data: dict | None) -> list[str]:
+        if self._state_unavailable or not isinstance(herd_data, dict) or herd_data.get("_stale") or herd_data.get("stale"):
+            return []
+        sig = herd_data.get("signal")
+        snapshot = herd_data.get("snapshot_type")
+        if (not isinstance(sig, str) or sig not in {"ENTRY", "HOLD", "SWITCH", "EXIT_ALL", "EXIT_WARNING"}
+                or snapshot not in (None, "", "final")):
+            return []
         auto_trade = _cfg_bool(self.config, "HERD_MQ_AUTO_TRADE", False)
+        if auto_trade and self._live and snapshot != "final":
+            return []
+        today = market_date()
+        trading_day = parse_market_date(herd_data.get("trading_day"))
+        if (trading_day is None or trading_day > today or not is_supported_year(today.year)
+                or not is_cn_trading_day(trading_day)):
+            return []
+        if trading_day != today:
+            try:
+                if trading_day < prev_cn_trading_days(today, 1 + int(not is_cn_trading_day(today)))[-1]:
+                    return []
+            except CalendarYearUnsupported:
+                return []
 
-        if not isinstance(herd_data, dict):
-            return actions
+        holding = _herd_codes(herd_data.get("holding"))
+        previous = _herd_codes(herd_data.get("prev_holding"))
+        if holding is None or previous is None:
+            return []
+        signal_id = str(herd_data.get("signal_id") or "").strip()
+        if not signal_id:
+            identity = (trading_day.isoformat(), str(herd_data.get("strategy_version") or ""),
+                        sig, tuple(holding), tuple(previous))
+            signal_id = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:32]
+        prior_seen = self.herd_signal_seen.copy()
+        self._prune_herd_signal_seen(today)
+        if signal_id in self.herd_signal_seen:
+            return []
 
-        sig = str(herd_data.get("signal", "WAIT"))
-        if sig == "WAIT" or herd_data.get("_stale") or herd_data.get("stale"):
-            if herd_data.get("_stale") or herd_data.get("stale"):
-                logger.warning(
-                    "herd_signal_stale: skip trading action reason=%s",
-                    herd_data.get("_stale_reason", ""),
-                )
-            return actions
-
-        self._prune_herd_signal_seen(max_trading_days=2)
-        signal_id = str(herd_data.get("signal_id", "") or "").strip()
-        if signal_id and signal_id in self.herd_signal_seen:
-            logger.info("[Herd] skip duplicate signal_id=%s", signal_id)
-            return actions
-
-        holding = [str(x).strip() for x in herd_data.get("holding", []) if str(x).strip()]
-        prev_holding = [str(x).strip() for x in herd_data.get("prev_holding", []) if str(x).strip()]
-        l2 = herd_data.get("layer2_candidates", [])
-
-        l2_price_map = {
-            str(c.get("code", "")).strip(): float(c.get("latest_price", 0.0) or 0.0)
-            for c in l2
-            if isinstance(c, dict) and str(c.get("code", "")).strip()
-        }
-        l2_score_map = {
-            str(c.get("code", "")).strip(): int(c.get("score", 0) or 0)
-            for c in l2
-            if isinstance(c, dict) and str(c.get("code", "")).strip()
-        }
-
-        if sig in {"ENTRY", "HOLD"} and holding:
-            target_code = holding[0]
-            score = l2_score_map.get(target_code, 0)
-            confidence = 75 if score >= 80 else (65 if score >= 70 else 60)
-            current_price = l2_price_map.get(target_code, 0.0)
-            action_str = f"HERD_{sig}: {target_code} conf={confidence} score={score} price={current_price}"
-            logger.info("[Herd] %s (auto_trade=%s)", action_str, auto_trade)
-            actions.append(action_str)
-            if auto_trade and sig == "ENTRY" and current_price > 0:
-                self.process_signal(target_code, "BUY", confidence, current_price)
-
-        elif sig == "EXIT_ALL":
-            for code in prev_holding:
-                if code in self.intended_positions:
-                    action_str = f"HERD_EXIT: {code}"
-                    logger.info("[Herd] %s (auto_trade=%s)", action_str, auto_trade)
-                    actions.append(action_str)
-                    if auto_trade:
-                        self.process_signal(code, "SELL", 100, 0.0)
-
-        elif sig == "SWITCH" and holding:
-            target_code = holding[0]
-            new_holding_set = set(holding)
-            for code in prev_holding:
-                if code not in new_holding_set and code in self.intended_positions:
-                    action_str = f"HERD_SWITCH_SELL: {code}"
-                    logger.info("[Herd] %s (auto_trade=%s)", action_str, auto_trade)
-                    actions.append(action_str)
-                    if auto_trade:
-                        self.process_signal(code, "SELL", 100, 0.0)
-
-            score = l2_score_map.get(target_code, 0)
-            confidence = 75 if score >= 80 else (65 if score >= 70 else 60)
-            current_price = l2_price_map.get(target_code, 0.0)
-            if current_price > 0:
-                action_str = f"HERD_SWITCH_BUY: {target_code} conf={confidence} price={current_price}"
-                logger.info("[Herd] %s (auto_trade=%s)", action_str, auto_trade)
-                actions.append(action_str)
-                if auto_trade:
-                    self.process_signal(target_code, "BUY", confidence, current_price)
-
-        elif sig == "EXIT_WARNING":
-            if holding:
-                action_str = f"HERD_EXIT_WARNING: {holding[0]}"
-            else:
-                action_str = "HERD_EXIT_WARNING"
-            logger.info("[Herd] %s (auto_trade=%s)", action_str, auto_trade)
-            actions.append(action_str)
-
-        if signal_id:
-            self.herd_signal_seen[signal_id] = datetime.now().strftime("%Y-%m-%d")
+        prior_positions = self.intended_positions.copy()
+        prior_cooldown = self.exit_cooldown_set.copy(), self.cooldown_date
+        prior_exits, prior_dirty = self.pending_exits.copy(), self._dirty
+        self._rollover_cooldown(today)
+        try:
+            actions = self._apply_herd_signal(sig, holding, previous, herd_data, today, auto_trade)
+            if not actions:
+                if self.cooldown_date != prior_cooldown[1]:
+                    self._save_state()
+                return []
+            self.herd_signal_seen[signal_id] = trading_day.isoformat()
             self._save_state()
-
+        except Exception:
+            self.intended_positions = prior_positions
+            self.exit_cooldown_set, self.cooldown_date = prior_cooldown
+            self.pending_exits, self._dirty = prior_exits, prior_dirty
+            self.herd_signal_seen = prior_seen
+            raise
+        for action in actions:
+            logger.info("[Herd] %s (auto_trade=%s)", action, auto_trade)
         return actions
 
-    # ==================== Portfolio Building ====================
+    def _apply_herd_signal(self, signal, holding, previous, herd_data, today, auto_trade):
+        if signal == "EXIT_WARNING":
+            return [f"HERD_EXIT_WARNING: {holding[0]}" if holding else "HERD_EXIT_WARNING"]
+        if signal == "EXIT_ALL":
+            exits = [code for code in previous if code in self.intended_positions]
+            if auto_trade:
+                for code in exits:
+                    self._remove_position(code)
+            return [f"HERD_EXIT: {code}" for code in exits]
+        if not holding:
+            return []
+        target = holding[0]
+        candidates = herd_data.get("layer2_candidates")
+        candidates = candidates if isinstance(candidates, list) else []
+        entry = next((row for row in candidates
+                      if isinstance(row, dict) and normalize_security_code(row.get("code")) == target), {})
+        score = finite_number(entry.get("score")) or 0
+        confidence = 75 if score >= 80 else 65 if score >= 70 else 60
+        price = finite_number(entry.get("latest_price"))
+        if signal == "HOLD":
+            return [f"HERD_HOLD: {target} conf={confidence} score={score:g} price={price}"]
+        if (normalize_security_code(target, self.allow_star_market) is None or price is None or price <= 0
+                or self._increase_blocked(today)):
+            return []
+        exits = [code for code in previous if code not in holding and code in self.intended_positions] if signal == "SWITCH" else []
+        if auto_trade:
+            rank = self._rank_result if self._rank_date == today else None
+            plan = self._buy_plan(target, confidence, price, rank, today, removing=exits)
+            if plan is None or plan[1] is None:
+                return []
+            for code in exits:
+                self._remove_position(code)
+            self.intended_positions[plan[0]] = plan[1]
+            self.pending_exits.discard(target)
+            self._dirty = True
+        entry_label = "ENTRY" if signal == "ENTRY" else "SWITCH_BUY"
+        return [*(f"HERD_SWITCH_SELL: {code}" for code in exits),
+                f"HERD_{entry_label}: {target} conf={confidence} score={score:g} price={price}"]
 
-    def build_target_portfolio(self) -> Dict[str, float]:
-        weights = {code: float(pos.get("target_weight", 0)) for code, pos in self.intended_positions.items()}
-        if not weights:
+    def build_target_portfolio(self) -> dict[str, float]:
+        weights = {}
+        for code, position in self.intended_positions.items():
+            weight = _position_weight(position)
+            if weight is not None and normalize_security_code(code, self.allow_star_market) == code:
+                weights[code] = min(weight, self.single_cap)
+        if len(weights) > self.max_positions:
             return {}
-
         total = sum(weights.values())
-        if total > 1.0 and total > 0:
-            weights = {c: w / total for c, w in weights.items()}
-
-        weights = {c: min(max(w, 0.0), self.single_cap) for c, w in weights.items()}
-        return weights
-
-    # ==================== Flush (rebalance with throttling) ====================
+        return {code: value / total for code, value in weights.items()} if total > 1.0 else weights
 
     def flush_pending_signals(self):
-        if not self._dirty:
+        if (not self._dirty or self.stale_orders or self.untracked_broker_positions or self._state_unavailable
+                or getattr(self.bridge, "_live_unavailable", False) is True
+                or self.dry_run and getattr(self.bridge, "dry_run", True) is False):
             return
-
         now = time.time()
-        if now - self._last_upload_time < 300:
+        if not self.pending_exits and 0 <= now - self._last_upload_time < 300:
             return
-
         weights = self.build_target_portfolio()
+        if weights.keys() != self.intended_positions.keys():
+            logger.error("[MQ] Flush blocked by invalid local portfolio")
+            return
+        if self._live:
+            snapshot = _normalized_weights(self.bridge.pull_positions())
+            if snapshot is None:
+                return
+            self._record_broker_snapshot(snapshot)
+            if self.untracked_broker_positions:
+                self._save_state()
+                return
 
-        if self._last_uploaded_weights:
-            deltas = [
-                abs(weights.get(c, 0) - self._last_uploaded_weights.get(c, 0))
-                for c in set(weights) | set(self._last_uploaded_weights)
-            ]
-            max_delta = max(deltas) if deltas else 0
-            sum_delta = sum(deltas)
-            if max_delta < 0.01 and sum_delta < 0.03:
+        blocked = self._increase_blocked(market_date())
+        requested = weights
+        if blocked:
+            weights = {code: min(weight, self.broker_snapshot.get(code, 0.0)) for code, weight in weights.items()}
+            if not any(weights.get(code, 0.0) < held for code, held in self.broker_snapshot.items()):
+                return
+        elif not self._live and not self.pending_exits and self._last_uploaded_weights:
+            changes = [abs(weights.get(code, 0) - self._last_uploaded_weights.get(code, 0))
+                       for code in weights.keys() | self._last_uploaded_weights.keys()]
+            if max(changes, default=0) < 0.01 and sum(changes) < 0.03:
                 self._dirty = False
                 self._save_state()
                 return
 
+        if self._live:
+            self.stale_orders = [dict(_UNKNOWN_ACK)]
+            self._save_state()
+
         try:
-            self.bridge.rebalance(weights)
-            self._last_uploaded_weights = weights
-            self._last_upload_time = now
-            self._dirty = False
-            self.stale_orders = []
-
-            latest = self.bridge.pull_positions()
-            if latest is not None:
-                self.broker_snapshot = latest
-
+            if isinstance(self.bridge, MyQuantBridge) and self._live:
+                orders = self.bridge.rebalance(weights, managed_codes=set(self.intended_positions) | self.pending_exits)
+            else:
+                orders = self.bridge.rebalance(weights)
+            if isinstance(orders, list) and any(
+                isinstance(order, dict) and str(order.get("status", "")).lower() in _FAILED_ORDER_STATES
+                for order in orders
+            ):
+                raise MyQuantBridge.OrderSettlementFailed("Rebalance returned a failed order")
+        except Exception as error:
+            stale = list(getattr(self.bridge, "last_stale_orders", []))
+            known_failure = isinstance(error, (MyQuantBridge.BrokerStateUnavailable,
+                                               MyQuantBridge.OrderSettlementFailed, ValueError))
+            if stale or known_failure or isinstance(self.bridge, MyQuantBridge) and isinstance(error, TimeoutError):
+                self.stale_orders = stale
+            elif not self.stale_orders and isinstance(error, _MQWriteNonRetryableError):
+                self.stale_orders = [dict(_UNKNOWN_ACK)]
             self._save_state()
-            logger.info(f"[MQ] flush OK: {len(weights)} positions")
-
-        except MyQuantBridge.BrokerStateUnavailable as e:
-            self._dirty = True
-            self._save_state()
-            logger.error(f"[MQ] flush skipped (broker unavailable): {e}")
-
-        except TimeoutError as e:
-            self._dirty = True
-            self.stale_orders = list(getattr(self.bridge, "last_stale_orders", []))
-            self._save_state()
-            logger.error(f"[MQ] flush timeout: {e}; stale_orders={self.stale_orders}")
-
-        except Exception as e:
-            self._dirty = True
-            self._save_state()
-            logger.error(f"[MQ] flush FAILED — keep dirty: {e}")
-
-    # ==================== Manual unblock (deprecated) ====================
-
-    def manual_unblock(self) -> str:
-        """Kept only for compatibility with older TG command handlers."""
-        return "no upload block in MyQuant mode"
-
-    # ==================== Execution price backfill ====================
-
-    def backfill_execution_prices(self, trades: list):
-        if not trades:
+            logger.error("[MQ] Rebalance incomplete: %s", type(error).__name__)
             return
 
-        trade_prices = {}
-        for t in trades:
-            if not isinstance(t, dict):
-                continue
-            code_raw = str(t.get("order_book_id") or t.get("code") or t.get("symbol") or "")
-            if "." in code_raw:
-                try:
-                    code_raw = from_mq_code(code_raw)
-                except ValueError:
-                    continue
-            avg_price = t.get("avg_price") or t.get("last_price") or t.get("price")
-            if avg_price and code_raw:
-                try:
-                    trade_prices[code_raw] = float(avg_price)
-                except (TypeError, ValueError):
-                    continue
-
-        updated = 0
-        for code, pos in self.intended_positions.items():
-            if code in trade_prices and pos.get("execution_price") is None:
-                pos["execution_price"] = trade_prices[code]
-                updated += 1
-
-        if updated:
-            self._save_state()
-            logger.info(f"[MQ] backfilled execution_price for {updated} positions")
-
-    # ==================== Day reset ====================
-
-    def reset_daily(self):
-        self.exit_cooldown_set.clear()
+        self.stale_orders = []
+        latest = _normalized_weights(self.bridge.pull_positions())
+        if latest is not None and self._live:
+            self._record_broker_snapshot(latest)
+        if latest is not None:
+            self.pending_exits.intersection_update(latest)
+        self._dirty = weights != requested or bool(self.pending_exits) or self._live and latest is None
+        self._last_uploaded_weights = weights
+        if not self._dirty:
+            self._last_upload_time = now
         self._save_state()
-        logger.info("[MQ] daily reset: cooldown cleared")
+
+    def backfill_execution_prices(self, trades: list, *, day=None, save=True):
+        day = day or market_date()
+        account_id = str(self.config.get("MQ_ACCOUNT_ID") or "")
+        fills = confirmed_buy_fills(trades, day, account_id)
+        changed = False
+        for code, pos in self.intended_positions.items():
+            if pos.get("entry_date") != day.isoformat() or pos.get("execution_price") is not None:
+                continue
+            order_id = str(pos.get("order_id") or "").strip()
+            matched = confirmed_buy_fills(trades, day, account_id, order_id=order_id) if order_id else fills
+            if code in matched:
+                pos["execution_price"] = matched[code]["avg_price"]
+                changed = True
+        if changed and save:
+            self._save_state()
 
 
-def _cfg_bool(config: dict, key: str, default: bool, fallback_key: Optional[str] = None) -> bool:
-    raw = config.get(key)
-    if raw is None and fallback_key:
-        raw = config.get(fallback_key)
-    if raw is None:
-        return default
-    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+def _normalized_weights(positions):
+    if not isinstance(positions, dict):
+        return None
+    result = {}
+    for code, weight in positions.items():
+        canonical = normalize_security_code(code)
+        value = finite_number(weight, text=True)
+        if canonical is None or canonical in result or value is None or value < 0:
+            return None
+        result[canonical] = value
+    return result
 
 
-def _cfg_int(config: dict, key: str, default: int, fallback_key: Optional[str] = None) -> int:
-    raw = config.get(key)
-    if raw is None and fallback_key:
-        raw = config.get(fallback_key)
+def _position_weight(position):
+    weight = finite_number(position.get("target_weight"), text=True) if isinstance(position, dict) else None
+    return weight if weight is not None and weight >= 0 else None
+
+
+def _herd_codes(codes):
+    if codes is None:
+        return []
+    if not isinstance(codes, (list, tuple)):
+        return None
+    normalized = [normalize_security_code(code) for code in codes]
+    return list(dict.fromkeys(normalized)) if None not in normalized else None
+
+
+def _consecutive_cycles(previous, last_cycle, today, cycle):
+    if previous == today:
+        return last_cycle == "open" and cycle == "pm"
+    if previous is not None and last_cycle == "pm" and cycle == "open":
+        try:
+            return is_cn_trading_day(previous) and previous == prev_cn_trading_days(today, 1)[0]
+        except CalendarYearUnsupported:
+            return False
+    return False
+
+
+def _timestamp():
+    return datetime.now(MARKET_TZ).isoformat(sep=" ", timespec="seconds")
+
+
+def _cfg_bool(config, key, default):
+    return configured_flag(config, key, default)
+
+
+def _cfg_int(config, key, default):
     try:
-        return int(raw)
-    except Exception:
-        return default
-
-
-def _cfg_float(config: dict, key: str, default: float, fallback_key: Optional[str] = None) -> float:
-    raw = config.get(key)
-    if raw is None and fallback_key:
-        raw = config.get(fallback_key)
-    try:
-        return float(raw)
-    except Exception:
+        return int(str(config.get(key, default)))
+    except ValueError:
         return default
