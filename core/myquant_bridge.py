@@ -16,7 +16,7 @@ from core._mq_subprocess_worker import (
     PROTOCOL_VERSION as _SUBPROCESS_PROTOCOL_VERSION,
     RESULT_PREFIX as _RESULT_PREFIX,
     _ALL_FIELDS, _CODE_FIELDS, _LIST_FIELDS, _ORDER_ID_FIELDS, _STATUS_FIELDS, _WRITE_COMMANDS,
-    _accepted_binding, _bind_account, _bind_endpoint, _bind_first, _error_status_code,
+    _accepted_binding, _bind_account, _bind_endpoint, _bind_first, _cancel_arguments, _error_status_code,
     _matches_write_account, _plain_value, _query_arguments, _redact, _sdk_function, _target_order_arguments,
     _valid_write,
 )
@@ -312,6 +312,8 @@ class MyQuantBridge:
                     args, kwargs = _target_order_arguments(gmtrade_api, fn, args, self._account_id)
                 elif not _matches_write_account(fn, args, kwargs, self._account_id):
                     raise ValueError("Write account differs from bound account")
+                elif cmd == "order_cancel":
+                    args = _cancel_arguments(gmtrade_api, args, kwargs, self._account_id)
                 self._check_deadline()
                 return fn(*args, **kwargs)
             return _sdk_call_with_api(gmtrade_api, cmd, *args, **kwargs)
@@ -914,7 +916,7 @@ def confirmed_buy_fills(trades: list[dict], day: date, account_id="", *, order_i
         if _first_text(row, ("side",)).lower() not in {"buy", "1", "orderside_buy"}:
             continue
         account = _first_text(row, ("account_id",))
-        if account_id and account and account != account_id:
+        if account_id and account != account_id:
             continue
         broker_order = _first_text(row, ("order_id", "cl_ord_id", "entrust_no"))
         if order_id and broker_order != order_id:
@@ -941,24 +943,24 @@ def confirmed_buy_fills(trades: list[dict], day: date, account_id="", *, order_i
         if quantity is None or quantity <= 0 or price is None or price <= 0 or not math.isfinite(price * quantity):
             continue
         status = "filled" if state in _SUCCESS_ORDER_STATES or event == "filled" else "partially_filled"
-        key = (account or account_id, broker_order, execution_id)
+        key = (account, broker_order, execution_id)
         fill = (code, quantity, price, _number(row.get("commission")), status)
         executions[key] = fill if key not in executions or executions[key] == fill else None
 
     with_fragments = {(account, order) for account, order, execution in executions if order and execution}
     by_code = {}
-    accounts = {}
+    identities = {}
     invalid = {key[:2] for key, fill in executions.items() if fill is None}
     for (account, order, execution), fill in executions.items():
         if (account, order) in invalid or not execution and (account, order) in with_fragments:
             continue
         code, *values = fill
         by_code.setdefault(code, []).append(values)
-        accounts.setdefault(code, set()).add(account)
+        identities.setdefault(code, set()).add((account, order, "" if order else execution))
 
     result = {}
     for code, fills in by_code.items():
-        if len(accounts[code]) > 1:
+        if len(identities[code]) != 1:
             continue
         try:
             quantity = math.fsum(fill[0] for fill in fills)

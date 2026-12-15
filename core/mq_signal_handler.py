@@ -668,7 +668,9 @@ class MQSignalHandler:
             self._save_state()
 
     def _backfill_execution_prices(self, trades, day):
-        account_id = str(self.config.get("MQ_ACCOUNT_ID") or "")
+        account_id = self._account_id
+        if not account_id:
+            return False
         fills = confirmed_buy_fills(trades, day, account_id)
         changed = False
         for code, pos in self.intended_positions.items():

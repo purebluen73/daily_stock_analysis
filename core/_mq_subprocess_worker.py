@@ -53,7 +53,7 @@ _SENSITIVE_RE = re.compile(r"[0-9a-fA-F]{20,}|ac[0-9a-fA-F-]{30,}")
 
 def _valid_write(cmd, args):
     if cmd == "order_cancel":
-        return len(args) >= 1 and isinstance(args[0], str) and bool(args[0].strip())
+        return len(args) == 1 and isinstance(args[0], str) and bool(args[0].strip())
     if cmd in {"order_cancel_all", "order_close_all"}:
         return True
     if len(args) < 2 or not isinstance(args[0], str) or not _SYMBOL_RE.fullmatch(args[0]):
@@ -248,7 +248,9 @@ def _normalize_result(cmd, result):
     return [row] if cmd in _LIST_FIELDS else row
 
 
-def _cancel_arguments(api, args, account_id):
+def _cancel_arguments(api, args, kwargs, account_id):
+    if kwargs.keys() - {"account", "account_id", "account_alias"}:
+        raise ValueError("Unsupported cancellation arguments")
     order_id = args[0].strip()
     query = _sdk_function(api, "get_orders")
     query_args, query_kwargs = _query_arguments(query, (account_id,), {})
@@ -261,7 +263,7 @@ def _cancel_arguments(api, args, account_id):
     }
     if accounts != {account_id}:
         raise ValueError("Cannot confirm cancellation order account")
-    return (order_id, *args[1:])
+    return (order_id,)
 
 
 def _emit(payload):
@@ -320,7 +322,7 @@ def main():
             if not _matches_write_account(fn, args, kwargs, account_id):
                 return _fail("Write account differs from bound account")
             if cmd == "order_cancel":
-                args = _cancel_arguments(api, args, account_id)
+                args = _cancel_arguments(api, args, kwargs, account_id)
         data = _normalize_result(cmd, fn(*args, **kwargs))
         _emit({"v": PROTOCOL_VERSION, "ok": True, "data": data})
     except Exception as error:

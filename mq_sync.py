@@ -76,7 +76,10 @@ def cmd_enrich(config: dict) -> bool:
         logger.warning("[mq_sync] No confirmed execution report for the current market day")
         return False
     trades = report["trades"]
-    account_id = str(config.get("MQ_ACCOUNT_ID") or "")
+    account_id = str(config.get("MQ_ACCOUNT_ID") or "").strip()
+    if not account_id:
+        logger.warning("[mq_sync] No account to reconcile execution feedback")
+        return False
     fills = confirmed_buy_fills(trades, day, account_id)
     try:
         with lock_data_directory(data):

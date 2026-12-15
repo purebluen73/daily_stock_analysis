@@ -162,6 +162,34 @@ class MQProperties(unittest.TestCase):
             self.assertTrue(frame["ok"])
             submit.assert_called_once_with("SZSE.000001", value)
 
+    def test_cancellation_is_scoped_to_a_confirmed_order_account(self):
+        cancel = Mock(return_value={})
+        lookup = Mock(return_value=[])
+        api = fake_native(get_orders=lookup, order_cancel=cancel)
+        matching = {"cl_ord_id": "fixture-order", "account_id": self.account_id}
+        unowned = ([], [{"cl_ord_id": "fixture-order"}],
+                   [matching | {"account_id": "other"}], [matching, matching | {"account_id": "other"}])
+        request = {"cmd": "order_cancel", "args": [" fixture-order "]}
+        with self.native(api):
+            bridge = MyQuantBridge(dict(LIVE))
+            self.assertTrue(bridge.connect())
+            for orders in unowned:
+                lookup.return_value = orders
+                answer, _ = worker_frame(request, get_orders=lookup, order_cancel=cancel)
+                self.assertFalse(answer["ok"])
+                with self.assertRaises(myquant_bridge._MQWriteNonRetryableError):
+                    bridge._sdk_or_subprocess("order_cancel", "fixture-order")
+            cancel.assert_not_called()
+
+            lookup.return_value = [matching]
+            answer, _ = worker_frame(request | {"kwargs": {"order_id": "other"}}, get_orders=lookup, order_cancel=cancel)
+            self.assertFalse(answer["ok"])
+            cancel.assert_not_called()
+            answer, _ = worker_frame(request, get_orders=lookup, order_cancel=cancel)
+            self.assertTrue(answer["ok"])
+            bridge._sdk_or_subprocess("order_cancel", " fixture-order ")
+            self.assertEqual([item.args for item in cancel.call_args_list], [("fixture-order",)] * 2)
+
     def test_terminal_state_survives_unknown_execs_and_remaining_shares_block_completion(self):
         rng = random.Random(41143)
         for _ in range(48):
@@ -518,6 +546,14 @@ class MQProperties(unittest.TestCase):
             self.assertEqual(fills["600001"]["avg_price"], 11.5)
             self.assertEqual(fills["600001"]["filled_quantity"], 400)
 
+        unrelated = part | {"order_id": "other-order", "exec_id": "other-exec", "price": 8}
+        unidentified = part | {"account_id": None, "exec_id": "unknown-owner", "price": 9}
+        self.assertEqual(myquant_bridge.confirmed_buy_fills([*trades, unrelated], DAY, self.account_id), {})
+        explicit = myquant_bridge.confirmed_buy_fills(
+            [*trades, unrelated, unidentified], DAY, self.account_id, order_id="o1",
+        )
+        self.assertEqual(explicit["600001"]["avg_price"], 11.5)
+
         handler = MQSignalHandler(dict(LIVE), Mock(dry_run=False), data_dir=self.data)
         handler.intended_positions["600001"] = {"entry_date": DAY.isoformat(), "target_weight": 0.1}
         handler.backfill_execution_prices(trades, day=DAY)
@@ -646,6 +682,25 @@ class MQProperties(unittest.TestCase):
                 ranker._cache_result(result | {"cycle_id": "pm"})
             self.assertEqual(rank_path.read_bytes(), old)
             self.assertEqual(list(self.data.glob("*.tmp")), [])
+
+    def test_rank_cache_requires_a_current_market_timestamp_and_known_cycle(self):
+        rank_path = self.data / "mq_rank_result.json"
+        with (patch.object(mq_stock_ranker, "RANK_CACHE_PATH", rank_path),
+              patch.object(mq_stock_ranker, "datetime", wraps=datetime) as clock):
+            clock.now.return_value = self.clock.replace(hour=13, minute=40)
+            for timestamp, cycle, valid in (
+                ("2026-12-15 09:35:00", "open", True),
+                ("2026-12-15T05:10:00+00:00", "pm", True),
+                ("2026-12-14T05:10:00+00:00", "pm", False),
+                ("2026-12-15 13:41:00", "pm", False),
+                ("2026-12-15 09:35:00", "overnight", False),
+                ("2026-12-15", "open", False),
+            ):
+                with self.subTest(timestamp=timestamp, cycle=cycle):
+                    payload = {"timestamp": timestamp, "cycle_id": cycle}
+                    self.write(rank_path, payload)
+                    result = mq_stock_ranker.MQStockRanker.load_cached_rank()
+                    self.assertEqual(result, payload if valid else None)
 
     def test_runtime_risk_domains_and_default_precedence(self):
         safe = {"MQ_ENABLED": False, "MQ_DRY_RUN": True, "HERD_MQ_AUTO_TRADE": False}
