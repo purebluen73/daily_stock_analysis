@@ -150,11 +150,12 @@ def _normalize_sina_hqnode_item(
     if not symbol.startswith("bj") and source_prefix in {"sh", "sz", "bj"}:
         symbol = f"{source_prefix}{code}"
 
+    trade_price = item.get("trade")
     normalized: Dict[str, Any] = {
         "code": code,
         "name": name,
         "symbol": symbol[:2].upper() + code,
-        "latest_price": _to_float(item.get("trade")),
+        "latest_price": 0.0 if isinstance(trade_price, bool) else _to_float(trade_price),
         "change_pct": _to_float(item.get("changepercent")),
         "turnover_rate": _to_float(item.get("turnoverratio")),
         "float_cap": max(_to_float(item.get("nmc")) / 10000.0, 0.0),

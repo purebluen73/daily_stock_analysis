@@ -16,9 +16,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import evolution_daemon
 import mq_data_report
 import mq_sync
-from core import config_loader, mq_signal_handler, mq_stock_ranker, myquant_bridge, risk_control
+from core import config_loader, data_provider, mq_signal_handler, mq_stock_ranker, myquant_bridge, risk_control
 from core.mq_signal_handler import MQSignalHandler
 from core.myquant_bridge import MyQuantBridge
 from test_mq_bridge import LIVE, fake_native, worker_frame
@@ -352,6 +353,116 @@ class MQProperties(unittest.TestCase):
             self.assertEqual(handler.stale_orders, json.loads(handler._state_path.read_bytes())["stale_orders"])
             self.assertNotIn("expected_weights", handler.stale_orders[0])
             api.order_target_percent.assert_called_once()
+
+    def test_settled_targets_require_the_submission_endpoint_even_after_restart(self):
+        primary = LIVE["MQ_ENDPOINT"]
+        backup = LIVE["MQ_ENDPOINT_CANDIDATES"]
+        for action in ("BUY", "SELL"):
+            for submission in (primary, backup):
+                with self.subTest(action=action, submission=submission):
+                    data = self.root / f"{action}-{submission}" / "data"
+                    data.mkdir(parents=True)
+                    self.write(data.parent / ".nav_state.json", self.nav)
+                    api = fake_native()
+                    current = None
+                    recovering = False
+                    holding = [{"symbol": "SHSE.600001", "weight": 0.0625, "account_id": self.account_id}]
+                    before, target = ([], holding) if action == "BUY" else (holding, [])
+                    target_weights = {"600001": 0.0625} if action == "BUY" else {}
+
+                    def bind(endpoint):
+                        nonlocal current
+                        current = endpoint
+
+                    def positions(*_args, **_kwargs):
+                        if not api.order_target_percent.called:
+                            if current != submission:
+                                raise TimeoutError("submission route fixture")
+                            return before
+                        if current == submission and not recovering:
+                            raise TimeoutError("confirmation fixture")
+                        return target
+
+                    api.set_endpoint.side_effect = bind
+                    api.get_positions.side_effect = positions
+                    with self.native(api):
+                        handler = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=data)
+                        if action == "SELL":
+                            self.assertTrue(handler.process_signal("600001", "BUY", 95, 10))
+                        self.assertTrue(handler.process_signal("600001", action, 95, 10))
+                        handler.flush_pending_signals()
+                        self.assertTrue(handler._dirty)
+                        self.assertEqual(handler._last_upload_time, 0)
+                        self.assertEqual(handler._last_uploaded_weights, {})
+                        pending, = handler.stale_orders
+                        self.assertEqual(pending["route_key"], handler.bridge._route_key(submission))
+                        self.assertEqual(pending["expected_weights"], target_weights)
+                        # A general query can get the matching alternate snapshot.
+                        self.assertEqual(handler.bridge.pull_positions(), target_weights)
+                        self.assertNotEqual(current, submission)
+                        self.assertEqual(handler.stale_orders, [pending])
+
+                        restarted = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=data)
+                        self.assertEqual(restarted.reconcile(), "PULL_FAILED")
+                        restarted.flush_pending_signals()
+                        self.assertEqual(restarted.stale_orders, [pending])
+                        self.assertEqual(restarted._last_upload_time, 0)
+                        api.order_target_percent.assert_called_once()
+
+                        recovering = True
+                        restarted.flush_pending_signals()
+                        self.assertEqual(current, submission)
+                        self.assertEqual(restarted.stale_orders, [])
+                        self.assertEqual(restarted._last_uploaded_weights, target_weights)
+                        self.assertGreater(restarted._last_upload_time, 0)
+                        self.assertFalse(restarted._dirty)
+                        api.order_target_percent.assert_called_once()
+
+    def test_legacy_snapshot_cannot_be_confirmed_without_submission_route(self):
+        api = fake_native(get_positions=Mock(return_value=[{"symbol": "SHSE.600001", "weight": 0.0625}]))
+        with self.native(api):
+            handler = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=self.data)
+            self.assertTrue(handler.process_signal("600001", "BUY", 95, 10))
+            state = json.loads(handler._state_path.read_bytes())
+            pending = {"order_id": "", "expected_weights": {"600001": 0.0625}}
+            self.write(handler._state_path, state | {"stale_orders": [pending]})
+            self.assertEqual(handler.reconcile(), "LOCAL_STALE")
+            handler.flush_pending_signals()
+            self.assertEqual(handler.stale_orders, [pending])
+            self.assertEqual(handler._last_upload_time, 0)
+            api.order_target_percent.assert_not_called()
+
+    def test_raw_sina_boolean_price_cannot_authorize_live_buy_or_stop_loss(self):
+        for held in (False, True):
+            for index, raw_price in enumerate((True, False, None, 1, "1.0")):
+                with self.subTest(held=held, raw_price=raw_price):
+                    data = self.root / f"quote-{held}-{index}" / "data"
+                    data.mkdir(parents=True)
+                    self.write(data.parent / ".nav_state.json", self.nav)
+                    api = fake_native()
+                    if held:
+                        api.get_positions.return_value = [{"symbol": "SHSE.600001", "weight": 0.0625}]
+                    provider = data_provider.DataProviderManager()
+
+                    def fixture(*, include_spot_fields):
+                        return [data_provider._normalize_sina_hqnode_item(
+                            {"code": "600001", "trade": raw_price}, include_spot_fields=include_spot_fields,
+                        )]
+
+                    with self.native(api), patch.object(provider, "_fetch_sina_hqnode", side_effect=fixture):
+                        handler = MQSignalHandler(LIVE, MyQuantBridge(LIVE), data_dir=data)
+                        self.assertTrue(handler.process_signal("600001", "BUY", 95, 10 if held else 1))
+                        snapshot = provider.get_spot_snapshot()
+                        self.assertTrue(snapshot.ok)
+                        evolution_daemon._finish_mq_cycle(handler, snapshot.data, lambda: True, lambda: True)
+
+                    if raw_price is None or isinstance(raw_price, bool):
+                        api.order_target_percent.assert_not_called()
+                        self.assertIn("600001", handler.intended_positions)
+                    else:
+                        expected = 0.0 if held else 0.0625
+                        self.assertEqual(api.order_target_percent.call_args.args[:2], ("SHSE.600001", expected))
+                        api.order_target_percent.assert_called_once()
 
     def test_live_state_reloads_under_lock_and_simulation_uses_separate_portfolio(self):
         with self.native(fake_native()):

@@ -378,13 +378,18 @@ class MyQuantBridge:
             logger.warning("[MQ] get_positions failed: %s", self._safe_error(error))
             return None
 
-    def _query_position_rows(self) -> dict[str, dict]:
+    def _query_position_rows(self, *, route_key=None) -> dict[str, dict]:
         try:
-            if not self.connect():
-                raise self.BrokerStateUnavailable("Broker connection unavailable")
-            if self.dry_run:
-                return {}
-            endpoints = _ordered_endpoints(self._endpoint_candidates, self._active_endpoint)
+            if route_key is None:
+                if not self.connect():
+                    raise self.BrokerStateUnavailable("Broker connection unavailable")
+                if self.dry_run:
+                    return {}
+                endpoints = _ordered_endpoints(self._endpoint_candidates, self._active_endpoint)
+            else:
+                if self.dry_run or self._live_unavailable or not (self._token and self._account_id):
+                    raise self.BrokerStateUnavailable("Cannot verify the order route")
+                endpoints = [endpoint for endpoint in self._endpoint_candidates if self._route_key(endpoint) == route_key]
             for endpoint in endpoints:
                 try:
                     if not self._connected or endpoint != self._active_endpoint:
@@ -450,17 +455,17 @@ class MyQuantBridge:
             weights[code] = weight
         return weights
 
-    def _get_broker_positions(self) -> dict[str, float]:
-        rows = self._query_position_rows()
+    def _get_broker_positions(self, *, route_key=None) -> dict[str, float]:
+        rows = self._query_position_rows(route_key=route_key)
         endpoint = self._active_endpoint
         weights = self._weights_from_rows(rows, lambda: self._get_nav(rows))
         if endpoint != self._active_endpoint:
             raise self.BrokerStateUnavailable("Position weights span broker endpoints")
         return weights
 
-    def pull_positions(self) -> dict[str, float] | None:
+    def pull_positions(self, *, route_key=None) -> dict[str, float] | None:
         try:
-            return self._get_broker_positions()
+            return self._get_broker_positions(route_key=route_key)
         except self.BrokerStateUnavailable as error:
             logger.warning("[MQ] pull_positions failed: %s", self._safe_error(error))
             return None
@@ -523,8 +528,9 @@ class MyQuantBridge:
             logger.warning("[MQ] get_nav failed: %s", self._safe_error(error))
             return None
 
-    def _route_key(self):
-        route = json.dumps([self._account_id, self._active_endpoint], separators=(",", ":"))
+    def _route_key(self, endpoint=None):
+        route = json.dumps([self._account_id, self._active_endpoint if endpoint is None else endpoint],
+                           separators=(",", ":"))
         return hashlib.sha256(route.encode()).hexdigest()
 
     def _order_target_percent(self, code: str, percent: float) -> dict:

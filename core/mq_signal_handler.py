@@ -99,6 +99,15 @@ class MQSignalHandler:
     def _live(self):
         return not self.dry_run and getattr(self.bridge, "dry_run", False) is False
 
+    def _broker_route_key(self):
+        return self.bridge._route_key() if self._live and isinstance(self.bridge, MyQuantBridge) else None
+
+    def _pull_reconciliation_positions(self):
+        routes = {order.get("route_key") for order in self.stale_orders}
+        if self._live and isinstance(self.bridge, MyQuantBridge) and len(routes) == 1 and None not in routes:
+            return _normalized_weights(self.bridge.pull_positions(route_key=next(iter(routes))))
+        return _normalized_weights(self.bridge.pull_positions())
+
     def _increase_blocked(self, today):
         return (getattr(self.bridge, "_live_unavailable", False) is True or self._state_unavailable
                 or is_black_swan_active(self.config, dry_run=not self._live)
@@ -179,6 +188,7 @@ class MQSignalHandler:
             stale = state.get("stale_orders", [])
             if not isinstance(stale, list) or any(
                 not isinstance(order, dict)
+                or ("route_key" in order and not isinstance(order["route_key"], str))
                 or ("expected_weights" in order and (
                     not isinstance(order["expected_weights"], dict)
                     or _normalized_weights(order["expected_weights"]) != order["expected_weights"]
@@ -222,15 +232,20 @@ class MQSignalHandler:
         if self.stale_orders and self._live:
             resolver = getattr(self.bridge, "unresolved_orders", None)
             pending_ack = [order for order in self.stale_orders if "expected_weights" not in order]
-            pending_snapshot = [order for order in self.stale_orders if "expected_weights" in order
-                                and not _snapshot_confirms(positions, order["expected_weights"])]
+            route_key = self._broker_route_key()
+            snapshots = [order for order in self.stale_orders if "expected_weights" in order]
+            pending_snapshot = [order for order in snapshots
+                                if order.get("route_key") != route_key
+                                or not _snapshot_confirms(positions, order["expected_weights"])]
             if pending_ack and callable(resolver):
                 pending_ack = resolver(pending_ack, positions=positions)
             self.stale_orders = pending_ack + pending_snapshot
+            if len(snapshots) == 1 and not self.stale_orders:
+                self._confirm_targets(snapshots[0]["expected_weights"], self.build_target_portfolio(), positions)
 
     @_portfolio_update
     def reconcile(self) -> str:
-        positions = _normalized_weights(self.bridge.pull_positions())
+        positions = self._pull_reconciliation_positions()
         if positions is None or self._state_unavailable:
             logger.warning("[MQ] Broker reconciliation unavailable")
             return "PULL_FAILED"
@@ -239,7 +254,7 @@ class MQSignalHandler:
         if self._live:
             self._record_broker_snapshot(positions)
             self._save_state()
-        return "MATCH" if matches else "LOCAL_STALE"
+        return "MATCH" if matches and not self.stale_orders else "LOCAL_STALE"
 
     def _rollover_cooldown(self, today):
         if self._state_unavailable or self.cooldown_date == today or not is_cn_trading_day(today):
@@ -567,12 +582,12 @@ class MQSignalHandler:
             if not self._live or any(not order.get("order_id") and "expected_weights" not in order
                                      for order in self.stale_orders):
                 return
-            positions = _normalized_weights(self.bridge.pull_positions())
+            positions = self._pull_reconciliation_positions()
             if positions is None:
                 return
             self._record_broker_snapshot(positions)
             self._save_state()
-            if self.stale_orders or self.untracked_broker_positions:
+            if self.stale_orders or self.untracked_broker_positions or not self._dirty:
                 return
         now = time.time()
         if not self.pending_exits and 0 <= now - self._last_upload_time < 300:
@@ -640,30 +655,53 @@ class MQSignalHandler:
             logger.error("[MQ] Rebalance incomplete: %s", type(error).__name__)
             return
 
-        self.stale_orders = []
-        latest = _normalized_weights(self.bridge.pull_positions())
-        if latest is not None and self._live:
-            self._record_broker_snapshot(latest)
-        if self._live and not _snapshot_confirms(latest, weights):
-            self.stale_orders = [{"order_id": "", "reason": "Broker snapshot confirmation pending",
-                                  "expected_weights": weights}]
+        route_key = self._broker_route_key()
+        if route_key is not None:
+            # The live order response records the endpoint bound at submission.
+            if not isinstance(orders, list) or any(
+                not isinstance(order, dict) or not isinstance(order.get("route_key"), str) or not order["route_key"]
+                for order in orders
+            ):
+                logger.error("[MQ] Order route acknowledgement unavailable")
+                return
+            routes = {order["route_key"] for order in orders}
+            if len(routes) > 1:
+                logger.error("[MQ] Settled orders report different routes")
+                return
+            route_key = next(iter(routes), route_key)
+
+        if self._live:
+            pending = {"order_id": "", "reason": "Broker snapshot confirmation pending", "expected_weights": weights}
+            if route_key is not None:
+                pending["route_key"] = route_key
+            self.stale_orders = [pending]
             self._save_state()
-            logger.warning("[MQ] Settled targets not confirmed by broker snapshot")
+            latest = self._pull_reconciliation_positions()
+            if latest is not None:
+                self._record_broker_snapshot(latest)
+            if self.stale_orders:
+                logger.warning("[MQ] Settled targets not confirmed by the submitting broker route")
+            self._save_state()
             return
-        if latest is not None:
-            self.pending_exits.intersection_update(latest)
+
+        self.stale_orders = []
+        self._confirm_targets(weights, requested, _normalized_weights(self.bridge.pull_positions()))
+        self._save_state()
+
+    def _confirm_targets(self, weights, requested, positions):
+        if positions is not None:
+            self.pending_exits.intersection_update(code for code, weight in positions.items() if weight > 0)
         self._dirty = weights != requested or bool(self.pending_exits)
         self._last_uploaded_weights = weights
         if not self._dirty:
-            self._last_upload_time = now
-        self._save_state()
+            self._last_upload_time = time.time()
 
     @_portfolio_update
     def sync_broker_snapshot(self, *, day):
         if not self._live or self._state_unavailable:
             return None
-        trades = self.bridge.pull_trades()
-        positions = _normalized_weights(self.bridge.pull_positions())
+        positions = self._pull_reconciliation_positions()
+        trades = self.bridge.pull_trades() if positions is not None else None
         if trades is None or positions is None:
             return None
         self._backfill_execution_prices(trades, day)
