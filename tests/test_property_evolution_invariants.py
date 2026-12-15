@@ -165,7 +165,7 @@ class TradingInvariants(unittest.TestCase):
                 handler.process_herd_signal.side_effect = herd
                 handler.check_auto_exit.side_effect = auto_exit
                 handler.flush_pending_signals.side_effect = lambda *, quote_check: flush_permissions.append(quote_check(CODE))
-                with (patch.object(evolution, "market_time", side_effect=lambda: now),
+                with (patch.object(evolution, "market_time", side_effect=lambda value=None: now if value is None else value),
                       patch.object(evolution, "get_provider", return_value=Mock(get_spot_snapshot=Mock(return_value=provider))),
                       patch.object(evolution, "load_json", return_value={}),
                       patch.object(evolution, "_load_herd_signal", return_value={}),
