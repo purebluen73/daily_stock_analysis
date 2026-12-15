@@ -413,6 +413,11 @@ class MyQuantBridge:
                 raise self.BrokerStateUnavailable("Invalid broker position row")
             if str(row.get("side", "")).lower() in {"2", "short", "positionside_short"}:
                 raise self.BrokerStateUnavailable("Short broker positions are unsupported")
+            if _number(row.get("weight")) == 0 and any(
+                (value := _number(row.get(key))) is not None and value > 0
+                for key in ("market_value", "volume")
+            ):
+                raise self.BrokerStateUnavailable(f"Zero weight contradicts broker exposure for {code}")
             previous = rows.get(code)
             if previous is not None and any(
                 _number(row.get(key)) != _number(previous.get(key)) for key in _POSITION_NUMBERS

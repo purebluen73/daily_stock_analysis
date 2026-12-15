@@ -253,12 +253,14 @@ class MQProperties(unittest.TestCase):
             self.assertFalse(restarted._dirty)
             target.assert_called_once()
 
-    def test_switch_restarts_without_resending_sale_or_buying_early(self):
-        holdings = [{"symbol": "SHSE.600001", "weight": 0.10}]
+    def test_contradictory_sell_snapshot_preserves_order_barrier_on_restart(self):
+        holdings = [{"symbol": "SHSE.600001", "weight": 0.10, "market_value": 100, "volume": 10}]
         api = fake_native(get_positions=Mock(return_value=holdings))
 
         def acknowledge(symbol, weight, **_kwargs):
-            if symbol == "SHSE.600002":
+            if symbol == "SHSE.600001":
+                holdings[0] = holdings[0] | {"weight": 0}
+            else:
                 holdings.append({"symbol": symbol, "weight": weight})
             return {"order_id": symbol, "status": "filled"}
 
@@ -277,7 +279,9 @@ class MQProperties(unittest.TestCase):
 
             restarted = MQSignalHandler(config, MyQuantBridge(config), data_dir=self.data)
             restarted.load_state()
+            self.assertEqual(restarted.reconcile(), "PULL_FAILED")
             restarted.flush_pending_signals()
+            self.assertEqual(restarted.stale_orders, persisted["stale_orders"])
             api.order_target_percent.assert_called_once()
             holdings.clear()
             restarted.flush_pending_signals()
