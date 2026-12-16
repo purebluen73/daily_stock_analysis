@@ -7,6 +7,10 @@ import pandas as pd
 import evening_review
 from core.data_provider import ProviderResult
 from core.evening_candidate_book import build_mainline_candidate_book
+from core.theme_labels import INDUSTRY_FALLBACK_SOURCE
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class _NoHistoryProvider:
@@ -35,6 +39,134 @@ def _industry_rows(leader_name):
 
 
 class EveningReviewConceptFallbackTests(unittest.TestCase):
+    def test_prompt_uses_only_preexisting_memory_for_returning_emerging_boards(self):
+        history = {"updated_date": "2026-07-08", "themes": {
+            **{f"旧题材{i}": {"state": "declining", "total_day_count": 8} for i in range(10)},
+            "中芯概念": {"state": "emerging", "total_day_count": 1},
+        }}
+        market = {"date": "2026-07-09", "concepts": [{"name": "中芯概念", "change_pct": 2.0}]}
+        with (
+            patch.object(evening_review.theme_registry, "load", return_value=history),
+            patch.object(evening_review.theme_registry, "update") as update,
+        ):
+            prompt, _ = evening_review.build_user_prompt(market)
+        self.assertIn("- 中芯概念：观察期，累计1天", prompt)
+        self.assertNotIn("- 旧题材9", prompt)
+        update.assert_not_called()
+
+    def test_mx_removes_screens_before_both_limits_and_requests_only_selected_boards(self):
+        rows = [{"name": "昨日首板", "change_pct": 9.8}]
+        rows.extend({"name": f"方向{i}", "change_pct": 5.0} for i in range(30))
+        data = {"allResults": {"result": {"dataList": rows}}}
+        with (
+            patch.object(evening_review, "_mx_request", return_value=data),
+            patch.object(evening_review, "fetch_mx_concept_stocks", return_value=[]) as stocks,
+            patch.object(evening_review.theme_registry, "load", return_value={}),
+        ):
+            self.assertEqual(evening_review.fetch_mx_concept_boards(LOGGER)[-1]["name"], "方向29")
+            boards = evening_review.collect_concepts({}, LOGGER, market_date="2026-07-29")
+        expected = [f"方向{i}" for i in range(15)]
+        self.assertEqual([b["name"] for b in boards], expected)
+        self.assertEqual([call.args[0] for call in stocks.call_args_list], expected)
+        self.assertTrue(all(not b["top_gainers"] for b in boards))
+
+    def test_em_full_fixture_and_partial_rows_remain_limited_without_coverage_evidence(self):
+        boards = pd.DataFrame([{"板块名称": "昨日首板", "涨跌幅": 8.0}] + [
+            {"板块名称": f"方向{i}", "涨跌幅": 5.0} for i in range(15)
+        ])
+        members = pd.DataFrame([
+            {"代码": f"60000{i}", "名称": f"样本{i}", "涨跌幅": 6.0} for i in range(6)
+        ])
+        seen = []
+
+        def fetch(step, source, logger, fetcher, **kwargs):
+            if source == "mx_concept_boards":
+                return [{"name": "ST股", "change_pct": 9.0}] + [
+                    {"name": f"不足{i}", "change_pct": 2.0} for i in range(9)
+                ]
+            if source == "concept_em":
+                return boards
+            seen.append(source)
+            if source == "concept_cons_em:方向0":
+                return members
+            if source == "concept_cons_em:方向1":
+                return members.iloc[:2]
+            return members.drop(columns="代码")
+
+        spot = {"600005": {"name": "样本5", "change_pct": 8.0}, "600099": {"change_pct": 20.0}}
+        with (
+            patch.object(evening_review, "retry_fetch", side_effect=fetch),
+            patch.object(evening_review.theme_registry, "load", return_value={}),
+        ):
+            result = evening_review.collect_concepts(spot, LOGGER, market_date="2026-07-29")
+        self.assertEqual(seen, [f"concept_cons_em:方向{i}" for i in range(15)])
+        self.assertEqual([r["code"] for r in result[0]["top_gainers"]],
+                         ["600005", "600000", "600001", "600002", "600003"])
+        self.assertEqual([r["code"] for r in result[1]["top_gainers"]], ["600000", "600001"])
+        self.assertEqual(result[2]["top_gainers"], [])
+
+    def test_rank_error_ths_and_cache_filter_before_truncation_and_quality_gate(self):
+        rows = [{"name": "2026年一季报预增", "change_pct": 9.0}]
+        rows.extend({"name": f"题材{i}", "change_pct": 4.0} for i in range(15))
+        with patch.object(evening_review.theme_registry, "rank_concepts_by_theme_heat", side_effect=ValueError):
+            ranked = evening_review.rank_concepts_for_review(rows, {})
+        self.assertEqual([r["name"] for r in ranked], [r["name"] for r in rows[1:]])
+        ths = pd.DataFrame(rows).rename(columns={"name": "概念名称", "change_pct": "涨跌幅"})
+        parsed = evening_review.parse_concepts_from_ths(ths)
+        self.assertEqual([r["name"] for r in parsed], [r["name"] for r in ranked])
+        with (
+            patch.object(evening_review.theme_registry, "load", return_value={}),
+            patch.object(evening_review, "retry_fetch", side_effect=RuntimeError),
+        ):
+            self.assertEqual(evening_review.collect_concepts({}, LOGGER, cached=rows), rows[1:])
+            cached = evening_review.collect_concepts({}, LOGGER, cached=rows[:10])
+        self.assertEqual(len(cached), 9)
+        with self.assertRaisesRegex(RuntimeError, "concept valid_change_count=9"):
+            evening_review.validate_market_data_quality({"concepts": rows[:10]})
+
+    def test_industry_downgrade_allows_mainline_but_does_not_inherit_heat_or_disable_risk_gate(self):
+        history = {"themes": {"行业01": {"state": "growing", "total_day_count": 9, "recent_change_pcts": [3] * 7}}}
+        spot = {"600001": {"name": "样本股份", "change_pct": 7.1}}
+        frame = _industry_rows("样本股份")
+        frame.loc[1, "涨跌幅"] = frame.loc[0, "涨跌幅"]
+        boards = evening_review.parse_concepts_from_industry_summary(frame, spot, history)
+        self.assertEqual(boards[0]["name"], "行业00")
+        self.assertTrue(all(row["source"] == INDUSTRY_FALLBACK_SOURCE and row["theme_heat"] is None for row in boards))
+        cached = [{**row, "theme_heat": {"continuity_bonus": 0.3}} for row in reversed(boards)]
+        market = {"date": "2026-07-29", "spot_data": {
+            "advancers": 2400, "decliners": 2600, "flat": 0,
+            "profit_effect_metrics": {"method": "board_normalized_v1", "profiled_count": 5000,
+                                      "actual_limit_up_count": 30, "actual_limit_down_count": 35},
+        }}
+        with (
+            patch.object(evening_review.theme_registry, "load", return_value=history),
+            patch.object(evening_review, "retry_fetch", side_effect=RuntimeError),
+        ):
+            market["concepts"] = evening_review.collect_concepts(spot, LOGGER, cached=cached)
+            prompt, names = evening_review.build_user_prompt(market)
+        self.assertEqual(market["concepts"], boards)
+        self.assertIsNotNone(cached[0]["theme_heat"])
+        self.assertEqual(names[0], "行业00")
+        self.assertIn("行业降级", prompt)
+        self.assertNotIn("主线账本", prompt)
+        outlook = {"direction": "行业01", "role": "主线", "outlook": "延续", "thesis": "板块有承接",
+                   "confirmation": "前排回流", "invalidation": "板块走弱"}
+        raw = {"emotion": "正常", "emotion_phase": "稳定", "bias": "条件做多", "position_pct": 25,
+               "index_sentiment": "中", "local_profit_effect": "中", "mainline_outlook": [outlook]}
+        article = ("## 盘面定调\n市场分歧。\n## 题材强度\n有承接。\n"
+                   "## 明日观察\n- [ ] 等待回流。\n## 应对策略\n仓位控制在25%。")
+        meta, _ = evening_review.finalize_review(market, raw, article, {"methods": []}, "OFF", LOGGER, spot)
+        self.assertEqual(meta["mainline_outlook"], [outlook])
+        self.assertEqual(meta["bias"], "观望")
+        self.assertIn("near_limit_risk", meta)
+
+    def test_unpriced_name_catalog_and_missing_board_names_cannot_pass_the_gate(self):
+        names = [f"方向{i}" for i in range(9)] + [float("nan"), None]
+        with self.assertRaisesRegex(RuntimeError, "valid_change_count=9"):
+            evening_review.parse_concepts_from_ths(pd.DataFrame({"概念名称": names, "涨跌幅": 2.0}))
+        with self.assertRaisesRegex((KeyError, RuntimeError), "missing required columns|valid_change_count=0"):
+            evening_review.parse_concepts_from_ths(pd.DataFrame({"name": names, "code": "100001"}))
+
     def test_industry_leader_resolves_to_same_day_spot_code(self):
         spot_lookup = {
             "600001": {

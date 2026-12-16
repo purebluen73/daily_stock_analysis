@@ -24,7 +24,7 @@ import pandas as pd
 from openai import OpenAI
 
 from core import theme_registry
-from core.theme_labels import INDUSTRY_FALLBACK_SOURCE, is_pseudo_theme
+from core.theme_labels import INDUSTRY_FALLBACK_SOURCE
 from core.config_loader import load_runtime_config
 from core.evening_candidate_book import (
     build_mainline_candidate_book, build_mainline_prompt_block, normalize_code, sanitize_text,
@@ -459,7 +459,7 @@ def fetch_mx_concept_boards(logger: logging.Logger, api_key: str = "") -> list[d
     concepts = []
     for row in rows:
         item = _mx_fields(row, _MX_CONCEPT_FIELDS)
-        name = str(item["name"] or "").strip()
+        name = item["name"].strip() if isinstance(item["name"], str) else ""
         if name:
             concepts.append({
                 "name": name, "change_pct": to_float(item["change_pct"]),
@@ -468,7 +468,7 @@ def fetch_mx_concept_boards(logger: logging.Logger, api_key: str = "") -> list[d
                     "change_pct": to_float(item["leader_pct"]),
                 },
             })
-    concepts = sorted(concepts, key=_change_rank, reverse=True)[:30]
+    concepts = sorted(theme_registry.review_boards(concepts), key=_change_rank, reverse=True)[:30]
     _validate_concepts(concepts, "mx_concept_boards")
     logger.info("MX concept boards: %d", len(concepts))
     return concepts
@@ -946,7 +946,7 @@ def _change_rank(item: dict) -> float:
 
 
 def _validate_concepts(concepts: list[dict], source: str) -> None:
-    valid = sum(item.get("change_pct") is not None for item in concepts)
+    valid = sum(to_float(item.get("change_pct")) is not None for item in concepts)
     if valid < MIN_CONCEPT_COUNT:
         raise RuntimeError(f"{source} quality too low: valid_change_count={valid}")
 
@@ -963,7 +963,7 @@ def rank_concepts_for_review(
     except Exception as exc:
         if logger:
             logger.warning("Theme heat ranking failed; using raw order: %s", exc)
-        return [{**item, "source_rank": idx} for idx, item in enumerate(concepts_raw[:limit], start=1)]
+        return theme_registry.rank_boards_by_change(concepts_raw, limit)
 
 
 def collect_concept_constituents(concept_name: str, spot_lookup: dict[str, Any], logger: logging.Logger) -> list[dict[str, Any]]:
@@ -1000,10 +1000,11 @@ def _concept_frame(df: Any, source: str, names: tuple[str, ...]) -> list[dict]:
     }
     concepts = [
         {
-            "name": name, "change_pct": to_float(row.get("change_pct")),
+            "name": name, "change_pct": to_float(row.get("change_pct")), "source": source,
             "leader_name": str(row.get("leader_name") or "").strip(), "leader_pct": to_float(row.get("leader_pct")),
         }
-        for row in _frame_rows(df, source, fields, ("name",)) if (name := str(row["name"] or "").strip())
+        for row in _frame_rows(df, source, fields, ("name",))
+        if isinstance(row["name"], str) and (name := row["name"].strip())
     ]
     return sorted(concepts, key=_change_rank, reverse=True)
 
@@ -1137,7 +1138,16 @@ def collect_concepts(
             fetch("industry_summary_ths", ak.stock_board_industry_summary_ths), spot_lookup, **options,
         )),
     )
-    return _first_source("concept_data", sources, logger, lambda: cached if isinstance(cached, list) else [])
+
+    def cached_boards():
+        rows = theme_registry.review_boards(cached)
+        # Legacy industry caches may be ordered by a same-named concept's heat.
+        if rows and all(row.get("source") == INDUSTRY_FALLBACK_SOURCE for row in rows):
+            rows.sort(key=lambda row: to_float(row.get("source_rank")) or math.inf)
+            return theme_registry.rank_boards_by_change(rows, CONCEPT_FINAL_LIMIT)
+        return rows[:CONCEPT_FINAL_LIMIT]
+
+    return _first_source("concept_data", sources, logger, cached_boards)
 
 
 def validate_market_data_quality(market_data: dict[str, Any]) -> None:
@@ -1164,7 +1174,7 @@ def validate_market_data_quality(market_data: dict[str, Any]) -> None:
     if advancers is None or decliners is None:
         issues.append("spot breadth missing")
 
-    concepts = market_data.get("concepts", [])
+    concepts = _review_boards(market_data)
     valid_concepts = sum(1 for item in concepts if to_float(item.get("change_pct")) is not None)
     if len(concepts) < MIN_CONCEPT_COUNT:
         issues.append(f"concept count={len(concepts)} (<{MIN_CONCEPT_COUNT})")
@@ -1230,8 +1240,7 @@ def _near_limits(spot: dict) -> tuple[int, int] | None:
 
 
 def _review_boards(market_data: dict) -> list[dict]:
-    return [row for row in _dict_rows(market_data.get("concepts"))
-            if isinstance(row.get("name"), str) and row["name"].strip() and not is_pseudo_theme(row["name"])]
+    return theme_registry.review_boards(market_data.get("concepts"))
 
 
 def build_user_prompt(
@@ -1244,6 +1253,7 @@ def build_user_prompt(
     index_data = market_data.get("index_data") or {}
     spot = market_data.get("spot_data") or {}
     concepts = _review_boards(market_data)
+    industry_fallback = any(c.get("source") == INDUSTRY_FALLBACK_SOURCE for c in concepts)
     if _stale_spot(spot):
         raise ValueError("stale spot snapshot")
     limits = _near_limits(spot)
@@ -1256,7 +1266,7 @@ def build_user_prompt(
         "赚钱效应": {k.replace("actual_limit", "near_limit"): v for k, v in metrics.items()} or "近板数据不足",
         "历史分位": {k.replace("actual_limit", "near_limit"): v for k, v in history["percentile_ranks"].items() if v is not None},
         "风险约束": "近跌停多于近涨停，市场偏弱，禁止做多和条件做多" if constrained else "按宽度与主线证据研判",
-        "行业降级" if any(c.get("source") == INDUSTRY_FALLBACK_SOURCE for c in concepts) else "概念Top15": concepts,
+        "行业降级" if industry_fallback else "概念Top15": concepts,
         "情绪龙样本": [
             {"code": code, "name": sanitize_text(row.get("name")), "limit_up_count": _nonnegative_int(row.get("limit_up_count"))}
             for row in _dict_rows(market_data.get("demon_stocks", [])[:10]) if (code := normalize_code(row.get("code")))
@@ -1269,13 +1279,15 @@ def build_user_prompt(
                 evidence["创业板权重股贡献"] = anchors
         except Exception as exc:
             logger.warning("GEM anchor evidence unavailable: %s", exc)
-    registry = theme_registry.load(path=THEME_REGISTRY_PATH, logger=logger)
-    if (registry.get("updated_date") or "") > market_data["date"]:
-        registry = {}
+    history_block = ""
+    if not industry_fallback:
+        registry = theme_registry.load(path=THEME_REGISTRY_PATH, logger=logger)
+        if (registry.get("updated_date") or "") <= market_data["date"]:
+            history_block = theme_registry.to_prompt_block(registry, concepts)
     boost = _parse_boost_context(review_boost_context)
     parts = (
         json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
-        theme_registry.to_prompt_block(registry),
+        history_block,
         build_mainline_prompt_block(market_data.get("mainline_candidate_book") or {}),
         "\n".join(boost["methods"]),
     )

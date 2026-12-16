@@ -6,7 +6,7 @@ from math import isfinite
 import time
 from typing import Any
 
-from core import report_context_store
+from core import report_context_store, theme_registry
 from core.evening_candidate_params import (
     CODE_PATTERNS,
     FEATURE_POS40_MIN,
@@ -28,6 +28,7 @@ from core.evening_candidate_params import (
     TIMESTAMP_TIMESPEC,
 )
 from core.price_limit import get_price_limit_pct, is_limit_up
+from core.theme_labels import INDUSTRY_FALLBACK_SOURCE
 
 SGT = timezone(timedelta(hours=8))
 DEFAULT_HISTORY_ENRICHMENT_BUDGET_SEC = 180.0
@@ -244,7 +245,6 @@ def _context_tags(store: dict[str, Any], code: str, today: date) -> tuple[str, .
 
 def _theme_registry_lookup(logger: Any) -> dict[str, dict[str, Any]]:
     try:
-        from core import theme_registry
         registry = theme_registry.load(logger=logger)
     except Exception:
         return {}
@@ -268,7 +268,8 @@ def build_mainline_candidate_book(
         DEFAULT_HISTORY_ENRICHMENT_BUDGET_SEC,
     )
     history_deadline = time.monotonic() + history_budget_sec
-    theme_registry = _theme_registry_lookup(logger)
+    boards = theme_registry.review_boards(concepts)[:MAX_CONCEPTS_FOR_ROLE_BOOK]
+    themes = _theme_registry_lookup(logger) if any(b.get("source") != INDUSTRY_FALLBACK_SOURCE for b in boards) else {}
     report_context = report_context_store.load_report_context()
     context_today = datetime.now(SGT).date()
     spot_lookup = spot_lookup or {}
@@ -286,19 +287,25 @@ def build_mainline_candidate_book(
     today = date.fromisoformat(market_date)
     start = (today - timedelta(days=LOOKBACK_DAYS)).isoformat()
 
-    for theme_rank, concept in enumerate(concepts[:MAX_CONCEPTS_FOR_ROLE_BOOK], start=1):
-        theme = sanitize_text(concept.get("name"))
-        theme_meta = theme_registry.get(theme, {}) if isinstance(theme_registry.get(theme), dict) else {}
+    for theme_rank, concept in enumerate(boards, start=1):
+        gainers = concept.get("top_gainers")
+        if not isinstance(gainers, (list, tuple)):
+            continue
+        # The board position still feeds Pool B. A summary leader has no concept membership or age.
+        industry = concept.get("source") == INDUSTRY_FALLBACK_SOURCE
+        branch = INDUSTRY_FALLBACK_SOURCE if industry else "concept_top_gainer"
+        theme = "" if industry else sanitize_text(concept["name"])
+        theme_meta = themes.get(theme, {}) if theme else {}
         state = sanitize_text(theme_meta.get("state") or "unknown")
-        day_count = int(theme_meta.get("total_day_count") or theme_meta.get("day_count") or 0)
-        for stock in (concept.get("top_gainers") or [])[:MAX_STOCKS_PER_CONCEPT]:
+        day_count = None if industry else int(theme_meta.get("total_day_count") or theme_meta.get("day_count") or 0)
+        for stock in gainers[:MAX_STOCKS_PER_CONCEPT]:
             if not isinstance(stock, dict):
                 continue
             code = normalize_code(stock.get("code"))
             if not code or len(candidates) >= MAX_HISTORY_CODES:
                 continue
             if code in candidates:
-                source_by_code.setdefault(code, set()).add("concept_top_gainer")
+                source_by_code.setdefault(code, set()).add(branch)
                 continue
             market_item = market_lookup.get(code, {})
             name = sanitize_text(stock.get("name") or market_item.get("name") or code)
@@ -338,10 +345,10 @@ def build_mainline_candidate_book(
                 theme_state=state,
                 theme_rank=theme_rank,
                 theme_day_count=day_count,
-                source_branches=("concept_top_gainer",),
+                source_branches=(branch,),
                 context_tags=_context_tags(report_context, code, context_today),
             )
-            source_by_code.setdefault(code, set()).add("concept_top_gainer")
+            source_by_code.setdefault(code, set()).add(branch)
 
     compatibility_demons: dict[str, dict[str, Any]] = {}
     for item in demon_stocks:
@@ -384,13 +391,14 @@ def build_mainline_candidate_book(
         branches = tuple(sorted(source_by_code.get(feature.code, set()))) or feature.source_branches
         if branches != feature.source_branches:
             feature = replace(feature, source_branches=branches)
-        theme_entry = theme_roles.setdefault(feature.theme, {
-            "theme": feature.theme,
-            "theme_state": feature.theme_state,
-            "theme_rank": feature.theme_rank,
-            "theme_day_count": feature.theme_day_count,
-            "stocks": _empty_role_map(),
-        })
+        if feature.theme and feature.theme not in theme_roles:
+            theme_roles[feature.theme] = {
+                "theme": feature.theme,
+                "theme_state": feature.theme_state,
+                "theme_rank": feature.theme_rank,
+                "theme_day_count": feature.theme_day_count,
+                "stocks": _empty_role_map(),
+            }
         profile = _limit_profile(feature, today)
         assigned_roles = _roles_for_profile(feature, demon_codes, profile)
         if not assigned_roles:
@@ -398,7 +406,8 @@ def build_mainline_candidate_book(
         for role, reasons in assigned_roles:
             item = _role_item(feature, role, reasons, profile)
             all_roles[role].append(item)
-            theme_entry["stocks"][role].append(item)
+            if feature.theme:
+                theme_roles[feature.theme]["stocks"][role].append(item)
 
     for role in ROLE_KEYS:
         all_roles[role] = all_roles[role][:MAX_PROMPT_ROLE_ITEMS]
@@ -470,7 +479,8 @@ def build_mainline_prompt_block(book: dict[str, Any]) -> str:
                 f"涨幅/涨停={features.get('normalized_change_to_limit', 'NA')}",
             ]
             reason = "/".join(str(x) for x in (item.get("reasons") or [])[:MAX_REASON_ITEMS])
-            lines.append(f"  * {sanitize_text(item.get('name'))}({code}) {sanitize_text(item.get('theme'))} {' '.join(parts)} reason={sanitize_text(reason)}")
+            label = "行业降级" if INDUSTRY_FALLBACK_SOURCE in (item.get("source_branches") or []) else item.get("theme")
+            lines.append(f"  * {sanitize_text(item.get('name'))}({code}) {sanitize_text(label)} {' '.join(parts)} reason={sanitize_text(reason)}")
             emitted += 1
             if emitted >= MAX_PROMPT_ROLE_ITEMS:
                 break

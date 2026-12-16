@@ -13,6 +13,48 @@ import main_fusion
 
 
 class ThemeRegistryHeatRankingTests(unittest.TestCase):
+    def test_eligible_slots_precede_heat_and_ties_keep_the_source_order(self):
+        names = ["2. 昨日首板", "ST股！", "历史新高", "", "人工智能", "人工智能！", "机器人", "光模块"]
+        rows = [{"name": name, "change_pct": 4.0} for name in names]
+        original = deepcopy(rows)
+        ranked = theme_registry.rank_concepts_by_theme_heat(rows, {}, candidate_pool_size=3)
+        self.assertEqual([row["name"] for row in ranked], ["人工智能", "机器人", "光模块"])
+        self.assertEqual([row["source_rank"] for row in ranked], [1, 2, 3])
+        self.assertEqual(rows, original)
+
+    def test_prompt_favors_existing_emerging_before_declining_without_writing_today(self):
+        reg = {"updated_date": "2026-07-08", "themes": {
+            **{f"旧题材{i}": {"state": "declining", "absent_days": 2, "total_day_count": 20} for i in range(10)},
+            "观察方向": {"state": "emerging", "total_day_count": 1},
+            "旧观察方向": {"state": "emerging", "total_day_count": 12},
+            "确认方向": {"state": "growing", "total_day_count": 4},
+            "高峰方向": {"state": "peak", "total_day_count": 5},
+        }}
+        before = deepcopy(reg)
+        self.assertNotIn("观察方向", theme_registry.to_prompt_block(reg))
+        today = [{"name": "观察方向", "source_rank": 15, "change_pct": 0.5},
+                 {"name": "旧观察方向", "change_pct": 0.49}, {"name": "新方向", "change_pct": 3.0}]
+        shown = theme_registry.to_prompt_block(reg, today).splitlines()[1:]
+        self.assertEqual(len(shown), 10)
+        self.assertEqual([line.split("：")[0] for line in shown[:3]], ["- 高峰方向", "- 确认方向", "- 观察方向"])
+        self.assertIn("旧题材6", shown[-1])
+        self.assertNotIn("新方向", "\n".join(shown))
+        self.assertNotIn("旧观察方向", "\n".join(shown))
+        for missing in ([], [{"name": "昨日首板"}], [{"name": "行业", "source": INDUSTRY_FALLBACK_SOURCE}]):
+            theme_registry.update(reg, "2026-07-09", missing)
+            self.assertEqual(reg, before)
+        theme_registry.update(reg, "2026-07-13", [{"name": "当日方向", "change_pct": 3.0}])
+        self.assertEqual(reg["themes"]["旧题材0"]["absent_days"], 3)
+
+    def test_prompt_only_replaces_visible_declining_slots(self):
+        themes = {f"观察{i}": {"state": "emerging", "total_day_count": 12 - i} for i in range(12)}
+        reg = {"themes": themes}
+        today = [{"name": "观察10", "change_pct": 1.0}, {"name": "观察11", "change_pct": 2.0}]
+        self.assertEqual(theme_registry.to_prompt_block(reg, today), theme_registry.to_prompt_block(reg))
+        themes["弱化项"] = {"state": "declining"}
+        lines = theme_registry.to_prompt_block(reg, today).splitlines()[1:]
+        self.assertEqual([s.split("：")[0] for s in lines], ["- 观察10", *[f"- 观察{i}" for i in range(9)]])
+
     def test_recurring_theme_can_move_above_close_raw_change_candidate(self):
         registry = {
             "themes": {
