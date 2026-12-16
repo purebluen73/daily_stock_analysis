@@ -1,3 +1,4 @@
+import datetime as dt
 import math
 from dataclasses import dataclass, field
 from enum import Enum
@@ -8,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from core.price_limit import DEFAULT_LIMIT_TOLERANCE_PCT, get_price_limit_pct, is_st_stock_name, normalize_stock_code
+from core.trading_calendar import is_cn_trading_day, is_supported_year
 
 
 class TrendStatus(Enum):
@@ -90,6 +92,45 @@ class TrendAnalysisResult:
 
 VWAP_PERIODS = (5, 10, 20, 60, 120)
 _DAILY_COLUMNS = ("close", "high", "low", "open", "volume", "amount", "pct_chg")
+_DEMON_WINDOW_SESSIONS = 6
+
+
+def _coerce_trade_date(value: Any) -> dt.date | None:
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, pd.Timestamp):
+        return value.date()
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, dt.date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return dt.date.fromisoformat(text[:10])
+    except ValueError:
+        parsed = pd.to_datetime(text, errors="coerce")
+        return None if pd.isna(parsed) else parsed.date()
+
+
+def _is_exchange_trading_day(day: dt.date) -> bool:
+    if is_supported_year(day.year):
+        return is_cn_trading_day(day)
+    return day.weekday() < 5
+
+
+def _exchange_window_start(last_day: dt.date, sessions: int = _DEMON_WINDOW_SESSIONS) -> dt.date:
+    count = 0
+    cursor = last_day
+    while True:
+        if _is_exchange_trading_day(cursor):
+            count += 1
+            if count >= sessions:
+                return cursor
+        if cursor == dt.date.min:
+            return cursor
+        cursor -= dt.timedelta(days=1)
 
 
 def _daily_values(df, column, order):
@@ -189,15 +230,28 @@ class StockTrendAnalyzer:
             pct = (pct - 1) * 100
         normalized_code = normalize_stock_code(code)
         normalized_name = normalize("NFKC", str(name)) if name else ""
-        limits = limit_pct = previous_limit_pct = get_price_limit_pct(normalized_code, normalized_name)
-        if normalized_name and dates is not None and is_st_stock_name(normalized_name):
-            recent = slice(max(0, bars - 6), bars)
+        recent = slice(max(0, bars - _DEMON_WINDOW_SESSIONS), bars)
+        recent_pct = pct[recent]
+        in_window = np.ones(len(recent_pct), dtype=bool)
+        parsed_recent_dates: list[dt.date | None] | None = None
+        if dates is not None:
             recent_dates = dates.iloc[recent] if order is None else dates.iloc[order[recent]]
-            limits = np.array([get_price_limit_pct(normalized_code, normalized_name, day if pd.notna(day) else None)
-                               for day in recent_dates])
+            parsed_recent_dates = [_coerce_trade_date(day) for day in recent_dates]
+            last_day = parsed_recent_dates[-1] if parsed_recent_dates else None
+            if last_day is not None:
+                window_start = _exchange_window_start(last_day, _DEMON_WINDOW_SESSIONS)
+                in_window = np.array(
+                    [day is not None and window_start <= day <= last_day for day in parsed_recent_dates],
+                    dtype=bool,
+                )
+        limits = limit_pct = previous_limit_pct = get_price_limit_pct(normalized_code, normalized_name)
+        if normalized_name and parsed_recent_dates is not None and is_st_stock_name(normalized_name):
+            limits = np.array([
+                get_price_limit_pct(normalized_code, normalized_name, day)
+                for day in parsed_recent_dates
+            ])
             limit_pct, previous_limit_pct = float(limits[-1]), float(limits[max(0, len(limits) - 2)])
-        recent_pct = pct[-6:]
-        limit_hits = np.isfinite(recent_pct) & (recent_pct >= limits - DEFAULT_LIMIT_TOLERANCE_PCT)
+        limit_hits = in_window & np.isfinite(recent_pct) & (recent_pct >= limits - DEFAULT_LIMIT_TOLERANCE_PCT)
         result.limit_up_count_6d = int(np.count_nonzero(limit_hits))
         result.is_demon = result.limit_up_count_6d >= 4
 
