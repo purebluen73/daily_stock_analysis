@@ -24,6 +24,7 @@ import pandas as pd
 from openai import OpenAI
 
 from core import theme_registry
+from core.theme_labels import INDUSTRY_FALLBACK_SOURCE, is_pseudo_theme
 from core.config_loader import load_runtime_config
 from core.evening_candidate_book import (
     build_mainline_candidate_book, build_mainline_prompt_block, normalize_code, sanitize_text,
@@ -104,10 +105,21 @@ PROFIT_EFFECT_HISTORY_WINDOW = 60
 PROFIT_EFFECT_HISTORY_MIN_SAMPLES = 10
 
 ARTICLE_PROMPT = (
+    "先用三指数、沪深成交额和涨跌宽度判断全局风险，核对创业板权重贡献。"
+    "局部赚钱效应比较板幅归一强弱、可用历史分位、题材集中度和容量承接。"
+    "近板含容差，候选的limit_up也只是近板。封板、炸板、昨日涨停溢价及量能变化缺证时明示未知。"
+    "遵守风险约束，标题、正文和偏置一致。极弱时分继续杀跌与修复两种应对。"
+    "对照生命周期、梯队和兑现压力，区分延续、分歧承接、轮动接棒与退潮，"
+    "比较高位与低位替代，合并同源分支，给出确认与失效条件，勿照抄涨幅榜。"
+    "行业降级时只按行业原名研判，注明覆盖限制。"
+    "按涨幅与板幅之比、成交额、趋势位置和可交易性比较老龙、新前排与容量核心。"
+    f"方向限当日榜内原名，缺失证据不得补造。弱市最多{WEAK_MARKET_MAX_STOCKS}只不同股票。"
+    "观察和回避项仅作诊断，情绪龙只写板块失效条件。"
+
     "依据本次输入，用短句写A股晚间复盘。先给 JSON，然后以 Markdown 写"
     "盘面定调、题材强度、明日观察、次日轮动候选和应对策略。"
     "题材分小标题及角色/股票/观察点/风险表，观察用清单写触发条件，策略写仓位、进攻、回撤和最坏情景。"
-    "选两个当日细分概念作轮动候选，以三级编号小标题分段，表列辨识度龙头、弹性先锋、备选补位及晋级和降级条件。"
+    "证据足够时选两个当日方向作轮动候选，以三级编号小标题分段，表列辨识度龙头、弹性先锋、备选补位及晋级和降级条件。"
 )
 META_ENUMS = {
     "emotion": ("亢奋", "正常", "分歧", "低迷", "极度恐慌"),
@@ -541,7 +553,7 @@ def summarize_spot_profit_effect(
     spot_lookup: dict[str, Any] | None,
     trade_date: Any = None,
 ) -> dict[str, Any]:
-    """Build board-normalized, continuous profit-effect evidence."""
+    """Legacy v1 actual_limit_* fields count near limits, including tolerance."""
     lookup = spot_lookup if isinstance(spot_lookup, dict) else {}
     normalized_up: list[float] = []
     normalized_down: list[float] = []
@@ -627,11 +639,12 @@ def load_profit_effect_history(
                 continue
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
-                metrics = (
-                    payload.get("market_data", {})
-                    .get("spot_data", {})
-                    .get("profit_effect_metrics", {})
-                )
+                spot = payload.get("market_data", {}).get("spot_data", {})
+                generated = payload.get("generated_at")
+                if (payload.get("date", report_date) != report_date or _stale_spot(spot)
+                        or (generated and current_date and str(generated)[:10] >= current_date)):
+                    continue
+                metrics = spot.get("profit_effect_metrics", {})
             except Exception:
                 continue
             if not isinstance(metrics, dict) or metrics.get("method") != "board_normalized_v1":
@@ -678,7 +691,7 @@ def normalize_cached_spot_data(raw: dict[str, Any] | None, trade_date: Any = Non
     }
     if not isinstance(raw, dict):
         return base
-    merged = {**base, **raw}
+    merged = {**base, **raw, "stale": True}
     if not isinstance(merged.get("spot_lookup"), dict):
         merged["spot_lookup"] = {}
     if merged["spot_lookup"]:
@@ -739,10 +752,10 @@ def _index_report(indices: dict, source: str, cached: dict | None = None) -> dic
     if priced < 2:
         raise RuntimeError(f"{source} quality too low: priced_count={priced}")
     amounts = [indices.get(code, {}).get("amount") for code in ("SH000001", "SZ399001")]
-    amounts = [value for value in amounts if isinstance(value, (int, float))]
+    amounts = [value for value in amounts if type(value) in (int, float) and math.isfinite(value) and value > 0]
     return {
         "indices": indices, "source": source,
-        "turnover_total": sum(amounts) if amounts else to_float(cached.get("turnover_total")),
+        "turnover_total": sum(amounts) if len(amounts) == 2 else None,
     }
 
 
@@ -801,9 +814,15 @@ def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = N
         ("index_tencent", lambda: retry_fetch("index_data", "index_tencent", logger, _index_from_tencent)),
         ("index_em", lambda: fetch_frame("index_em", ak.stock_zh_index_spot_em)),
     )
-    return _first_source("index_data", sources, logger, lambda: cached if cached.get("indices") else {
-        "indices": {}, "turnover_total": None,
-    })
+    def fallback():
+        if cached.get("indices"):
+            try:
+                return _index_report(cached["indices"], "cache")
+            except RuntimeError:
+                pass
+        return {"indices": {}, "turnover_total": None}
+
+    return _first_source("index_data", sources, logger, fallback)
 
 
 _STOCK_MOVE_COLUMNS = ("涨跌幅", "涨跌幅%", "涨跌幅(%)")
@@ -897,7 +916,9 @@ def fetch_provider_spot_snapshot() -> tuple[Any, str]:
     result = get_provider().get_spot_snapshot()
     if not result.ok or result.data is None or getattr(result.data, "empty", True):
         raise RuntimeError(result.error_message or "provider spot snapshot unavailable")
-    source = "cache" if result.stale else result.provider or "unknown"
+    if result.stale or result.provider == "cache":
+        raise RuntimeError("stale provider snapshot")
+    source = result.provider or "unknown"
     return result.data, f"spot_provider_{source}"
 
 
@@ -1061,7 +1082,7 @@ def parse_concepts_from_industry_summary(
     df: Any, spot_lookup: dict[str, Any], theme_registry_snapshot: dict[str, Any] | None = None,
     market_date: str = "", logger: logging.Logger | None = None,
 ) -> list[dict[str, Any]]:
-    source = "industry_summary_ths"
+    source = INDUSTRY_FALLBACK_SOURCE
     rows = _concept_frame(df, source, ("板块", "板块名称", "名称"))
     ranked = rank_concepts_for_review(rows, theme_registry_snapshot, market_date, logger)
     _validate_concepts(ranked, source)
@@ -1092,6 +1113,8 @@ def collect_concepts(
     market_date: str = "",
 ) -> list[dict[str, Any]]:
     registry = theme_registry.load(path=THEME_REGISTRY_PATH, logger=logger)
+    if market_date and (registry.get("updated_date") or "") > market_date:
+        registry = {}
     options = {"theme_registry_snapshot": registry, "market_date": market_date, "logger": logger}
 
     def fetch(source, fetcher, **kwargs):
@@ -1134,6 +1157,8 @@ def validate_market_data_quality(market_data: dict[str, Any]) -> None:
     total = to_float((spot or {}).get("total"))
     advancers = to_float((spot or {}).get("advancers"))
     decliners = to_float((spot or {}).get("decliners"))
+    if _stale_spot(spot or {}):
+        issues.append("stale spot snapshot")
     if total is None or total < MIN_SPOT_TOTAL:
         issues.append(f"spot total={total} (<{MIN_SPOT_TOTAL})")
     if advancers is None or decliners is None:
@@ -1184,6 +1209,31 @@ def _identify_gem_anchors(
     return data
 
 
+def _stale_spot(spot: dict) -> bool:
+    return bool(spot.get("stale")) or spot.get("source") in ("spot_provider_cache", "cache")
+
+
+def _near_limits(spot: dict) -> tuple[int, int] | None:
+    # Neither unversioned legacy totals nor rounded moves establish a seal.
+    metrics = spot.get("profit_effect_metrics")
+    if _stale_spot(spot) or not isinstance(metrics, dict) or metrics.get("method") != "board_normalized_v1":
+        return None
+    n, up, down = (metrics.get(k) for k in ("profiled_count", "actual_limit_up_count", "actual_limit_down_count"))
+    if not all(type(x) is int and x >= 0 for x in (n, up, down)) or n < MIN_SPOT_TOTAL or up + down > n:
+        return None
+    adv, dec, flat = (spot.get(k) for k in ("advancers", "decliners", "flat"))
+    if not all(type(x) is int and x >= 0 for x in (adv, dec, flat)):
+        return None
+    if n != adv + dec + flat or up > adv or down > dec:
+        return None
+    return up, down
+
+
+def _review_boards(market_data: dict) -> list[dict]:
+    return [row for row in _dict_rows(market_data.get("concepts"))
+            if isinstance(row.get("name"), str) and row["name"].strip() and not is_pseudo_theme(row["name"])]
+
+
 def build_user_prompt(
     market_data: dict[str, Any],
     spot_lookup: dict[str, Any] | None = None,
@@ -1193,14 +1243,20 @@ def build_user_prompt(
     logger = logger or logging.getLogger(__name__)
     index_data = market_data.get("index_data") or {}
     spot = market_data.get("spot_data") or {}
-    concepts = market_data.get("concepts") or []
-    metrics = spot.get("profit_effect_metrics") or {}
+    concepts = _review_boards(market_data)
+    if _stale_spot(spot):
+        raise ValueError("stale spot snapshot")
+    limits = _near_limits(spot)
+    metrics = spot["profit_effect_metrics"] if limits else {}
+    constrained = limits and limits[1] > limits[0]
     history = load_profit_effect_history(metrics, market_data["date"])
     evidence = {
         "交易日": market_data["date"], "指数": index_data,
         "宽度": {key: spot.get(key) for key in ("total", "advancers", "decliners", "flat")},
-        "赚钱效应": metrics, "历史分位": {k: v for k, v in history["percentile_ranks"].items() if v is not None},
-        "概念Top15": concepts,
+        "赚钱效应": {k.replace("actual_limit", "near_limit"): v for k, v in metrics.items()} or "近板数据不足",
+        "历史分位": {k.replace("actual_limit", "near_limit"): v for k, v in history["percentile_ranks"].items() if v is not None},
+        "风险约束": "近跌停多于近涨停，市场偏弱，禁止做多和条件做多" if constrained else "按宽度与主线证据研判",
+        "行业降级" if any(c.get("source") == INDUSTRY_FALLBACK_SOURCE for c in concepts) else "概念Top15": concepts,
         "情绪龙样本": [
             {"code": code, "name": sanitize_text(row.get("name")), "limit_up_count": _nonnegative_int(row.get("limit_up_count"))}
             for row in _dict_rows(market_data.get("demon_stocks", [])[:10]) if (code := normalize_code(row.get("code")))
@@ -1214,6 +1270,8 @@ def build_user_prompt(
         except Exception as exc:
             logger.warning("GEM anchor evidence unavailable: %s", exc)
     registry = theme_registry.load(path=THEME_REGISTRY_PATH, logger=logger)
+    if (registry.get("updated_date") or "") > market_data["date"]:
+        registry = {}
     boost = _parse_boost_context(review_boost_context)
     parts = (
         json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
@@ -1429,10 +1487,11 @@ def save_output(
 
 
 def build_markdown_report(market_date: str, meta: dict[str, Any], article: str) -> str:
+    risk = f"- 风险约束：{meta['near_limit_risk']}，暂停做多。\n" if meta.get("near_limit_risk") else ""
     return (
         f"# {market_date} 晚间解盘\n\n## {meta['title']}\n\n"
         f"- 情绪：{meta['emotion']}\n- 情绪阶段：{meta['emotion_phase']}\n- 置信度：{meta['confidence']}\n"
-        f"- 仓位建议：{meta['position_pct']}%\n- 方向偏置：{meta['bias']}\n\n---\n\n{article.strip()}\n"
+        f"- 仓位建议：{meta['position_pct']}%\n- 方向偏置：{meta['bias']}\n{risk}\n---\n\n{article.strip()}\n"
     )
 
 
@@ -1539,6 +1598,8 @@ AGGRESSIVE_BIAS_VALUES = ("做多", "条件做多")
 
 def _validate_breadth_consistency(meta, spot, logger):
     spot = spot if isinstance(spot, dict) else {}
+    if _stale_spot(spot):
+        raise ValueError("stale spot snapshot")
     adv, dec = (_nonnegative_int(spot.get(key)) for key in ("advancers", "decliners"))
     current = meta.get("index_sentiment", "中")
     ratio = adv / (adv + dec) if adv + dec else None
@@ -1548,10 +1609,16 @@ def _validate_breadth_consistency(meta, spot, logger):
             corrected = "弱"
         elif ratio > _BREADTH_IS_STRONG_RATIO and current == "弱":
             corrected = "中"
+    limits = _near_limits(spot)
+    meta.pop("near_limit_risk", None)
+    if limits and limits[1] > limits[0]:
+        corrected = "弱"
+        meta["near_limit_risk"] = f"近跌停{limits[1]}家，多于近涨停{limits[0]}家"
     if corrected != current:
-        logger.warning("Index sentiment %s -> %s based on breadth %.1f%%", current, corrected, ratio * 100)
+        reason = meta.get("near_limit_risk") or f"ratio={ratio:.2f}"
+        logger.warning("Index sentiment %s -> %s (%s)", current, corrected, reason)
         meta["index_sentiment"] = corrected
-        meta["_breadth_correction_reasons"] = [f"is:{current}->{corrected}(ratio={ratio:.2f})"]
+        meta["_breadth_correction_reasons"] = [f"is:{current}->{corrected}({reason})"]
     divergence = ratio is not None and ratio < _BREADTH_DIVERGENCE_RATIO and meta.get("local_profit_effect") in {"强", "中"}
     meta["_breadth_auto_corrected"] = corrected != current or bool(meta.get("_breadth_auto_corrected"))
     meta["sentiment_divergence"] = meta["sentiment_divergence_flag"] = divergence
@@ -1566,7 +1633,7 @@ def enforce_bias_constraint(meta: dict[str, Any], logger: logging.Logger) -> dic
         and item.get("confirmation") and item.get("invalidation")
         for item in _dict_rows(meta.get("mainline_outlook"))
     )
-    bias = "条件做多" if actionable else "观望"
+    bias = "条件做多" if actionable and not meta.get("near_limit_risk") else "观望"
     if bias != meta["bias"]:
         logger.info("Bias adjusted from %s to %s after sentiment validation", meta["bias"], bias)
         meta["bias"] = bias
@@ -1666,6 +1733,7 @@ def _rotation_failures(article: str, candidates: list[dict]) -> list[str]:
         return ["次日轮动候选需要两个有效方向"]
     failures = []
     directions = {item["direction"] for item in candidates}
+    codes = set()
     for group in groups:
         title, _, body = group.partition("\n")
         title = title.strip()
@@ -1673,7 +1741,6 @@ def _rotation_failures(article: str, candidates: list[dict]) -> list[str]:
             directions.remove(title)
         else:
             failures.append(f"次日轮动候选缺少同名结构化方向 {title}")
-        codes = set()
         for label in ("辨识度龙头", "弹性先锋", "备选补位"):
             lines = [line for line in body.splitlines() if label in line]
             matches = re.findall(r"(?<!\d)[0-9]{6}(?!\d)", lines[0]) if len(lines) == 1 else []
@@ -1697,7 +1764,7 @@ def finalize_review(
     missing = [field for field in ("emotion", "emotion_phase", "bias", "position_pct") if field not in meta]
     if missing or not article.strip():
         raise ValueError(f"Invalid evening review response; missing meta {missing} or article")
-    concept_names = {row["name"] for row in _dict_rows(market_data.get("concepts")) if isinstance(row.get("name"), str)}
+    concept_names = {row["name"] for row in _review_boards(market_data)}
     for key, fields in (("mainline_outlook", OUTLOOK_FIELDS), ("rotation_candidates", ROTATION_FIELDS)):
         meta[key] = _clean_records(meta[key], fields, banned, concept_names)
     # Explicit outcome labels or missing forward evidence cannot create a promoted direction.

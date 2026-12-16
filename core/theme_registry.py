@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from core.theme_labels import INDUSTRY_FALLBACK_SOURCE, is_pseudo_theme
 from utils import float_or as _to_float
 from utils import local_data_path, write_json_atomic
 
@@ -67,10 +68,23 @@ def _empty_theme(today: str) -> dict[str, Any]:
     }
 
 
+def _valid_themes(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        name: theme for name, theme in value.items()
+        if isinstance(name, str) and name.strip() and not is_pseudo_theme(name) and isinstance(theme, dict)
+        and theme.get("source") != INDUSTRY_FALLBACK_SOURCE
+    }
+
+
 @lru_cache(maxsize=4)
 def _registry_snapshot(resolved_path: Path, mtime_ns: int, size: int) -> bytes:
     # Only JSON read here is serialized in memory for independent, fast copies.
-    return pickle.dumps(json.loads(resolved_path.read_text(encoding="utf-8")), protocol=pickle.HIGHEST_PROTOCOL)
+    registry = json.loads(resolved_path.read_text(encoding="utf-8"))
+    return pickle.dumps(
+        {**registry, "themes": _valid_themes(registry.get("themes"))}, protocol=pickle.HIGHEST_PROTOCOL
+    )
 
 
 def load(path: Path = REGISTRY_PATH, logger: logging.Logger | None = None) -> dict[str, Any]:
@@ -239,7 +253,7 @@ def rank_concepts_by_theme_heat(
     if not isinstance(concepts, list) or not concepts:
         return []
 
-    themes = (registry or {}).get("themes", {}) if isinstance(registry, dict) else {}
+    themes = _valid_themes(registry.get("themes")) if isinstance(registry, dict) else {}
     raw_sorted = sorted(
         (item for item in concepts if isinstance(item, dict)),
         key=lambda item: _to_float(item.get("change_pct"), default=-999.0),
@@ -290,17 +304,32 @@ def update(
     concepts: list[dict],
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    themes = registry.setdefault("themes", {})
+    themes = registry["themes"] = _valid_themes(registry.get("themes"))
 
     today_map: dict[str, tuple[int, float, list]] = {}
+    observed = False
     for i, c in enumerate(concepts, start=1):
+        if not isinstance(c, dict):
+            continue
+        raw_name = c.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip() or is_pseudo_theme(raw_name):
+            continue
+        if c.get("source") == INDUSTRY_FALLBACK_SOURCE:
+            continue
+        name = _sanitize(raw_name.strip())
+        if not name or is_pseudo_theme(name):
+            continue
+        observed = True
         source_rank = _to_int(c.get("source_rank"), default=i)
         if source_rank > THEME_TOP_RANK:
             continue
-        name = _sanitize((c.get("name") or "").strip())
         pct = _to_float(c.get("change_pct"))
-        if name and pct >= THEME_MIN_CHANGE_PCT:
+        if pct >= THEME_MIN_CHANGE_PCT:
             today_map[name] = (source_rank, pct, c.get("top_gainers") or [])
+
+    # A missing or industry-only concept board says nothing about theme absence.
+    if not observed:
+        return registry
 
     for name, th in themes.items():
         if name not in today_map:
@@ -348,12 +377,12 @@ def update(
 
 
 def save(registry: dict[str, Any], path: Path = REGISTRY_PATH) -> None:
-    write_json_atomic(path, registry)
+    write_json_atomic(path, {**registry, "themes": _valid_themes(registry.get("themes"))})
     _registry_snapshot.cache_clear()
 
 
 def to_prompt_block(registry: dict[str, Any]) -> str:
-    themes = registry.get("themes", {})
+    themes = _valid_themes(registry.get("themes"))
     ORDER = {"peak": 0, "growing": 1, "declining": 2, "emerging": 3, "dormant": 99}
     active = [
         (name, th) for name, th in themes.items()

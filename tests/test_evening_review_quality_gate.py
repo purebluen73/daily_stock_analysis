@@ -11,7 +11,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.evening_review_quality_gate import load_config
+from tools.evening_review_quality_gate import (
+    REQUIRED_SECTIONS,
+    WEAK_MARKET_MAX_STOCKS,
+    analyze_text,
+    clean_article,
+    load_config,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +115,77 @@ class EveningReviewQualityGateTests(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertTrue(report["dry_run"])
             self.assertIn("config_path", report)
+
+    def test_cross_section_names_preserved_and_empty_sections_rejected(self) -> None:
+        cfg = load_config(DEFAULT_CONFIG)
+        items = ["贵州茅台", "宁德时代", "比亚迪", "中国平安", "招商银行"]
+        names = dict(zip(items, ["600519", "300750", "002594", "601318", "600036"]))
+        article = "\n".join(f"## {sec}\n" + "、".join(items) + "今日观察。" for sec in REQUIRED_SECTIONS)
+        cleaned = clean_article(article, cfg, stock_codes_by_name=names, weak_market=True)
+        self.assertEqual(sum(cleaned.count(name) for name in items), 20)
+        self.assertNotIn("相关个股", cleaned)
+
+        empty_titles = "\n".join(f"## {sec}" for sec in REQUIRED_SECTIONS)
+        empty_report = analyze_text(
+            empty_titles, list(REQUIRED_SECTIONS), WEAK_MARKET_MAX_STOCKS,
+            cfg["banned_phrases"], cfg["weak_market_markers"],
+            set(cfg["non_stock_upper_tokens"]), set(cfg["stock_whitelist"]),
+        )
+        self.assertFalse(empty_report["passed"])
+        self.assertTrue(any("必须章节为空" in item for item in empty_report["failures"]))
+
+    def test_weak_market_does_not_misfire_on_retrospective_prose_or_headings(self) -> None:
+        cfg = load_config(DEFAULT_CONFIG)
+        rows = "\n".join(f"| 弹性先锋 | 样本{i:02d}股(6000{i:02d}) | 承接 |" for i in range(20))
+        article = (
+            "## 盘面定调\n今日走出昨日冰点，情绪强修复。\n"
+            f"## 题材强度\n{rows}\n"
+            "## 明日观察\n观察主线延续。\n"
+            "## 应对策略\n若明日再回冰点则减仓。"
+        )
+        cleaned = clean_article(article, cfg)
+        report = analyze_text(
+            cleaned, list(REQUIRED_SECTIONS), WEAK_MARKET_MAX_STOCKS,
+            cfg["banned_phrases"], cfg["weak_market_markers"],
+            set(cfg["non_stock_upper_tokens"]), set(cfg["stock_whitelist"]),
+        )
+        self.assertFalse(report["weak_market"])
+        self.assertTrue(report["passed"], report["failures"])
+        self.assertEqual(report["unique_stock_count"], 20)
+
+        # Structured report header overrides prose markers in either direction.
+        with_strong_header = "# 2026-12-16 晚间解盘\n\n## 修复\n\n- 情绪：正常\n- 情绪阶段：转暖\n\n---\n\n" + article.replace("走出昨日冰点", "回顾冰点")
+        hdr_report = analyze_text(
+            with_strong_header, list(REQUIRED_SECTIONS), WEAK_MARKET_MAX_STOCKS,
+            cfg["banned_phrases"], cfg["weak_market_markers"],
+            set(cfg["non_stock_upper_tokens"]), set(cfg["stock_whitelist"]),
+        )
+        self.assertFalse(hdr_report["weak_market"])
+        self.assertTrue(hdr_report["passed"], hdr_report["failures"])
+
+        # Explicit weak_market=False from structured meta is never overridden by body prose.
+        explicit = analyze_text(
+            article.replace("走出昨日冰点", "极度恐慌"), list(REQUIRED_SECTIONS), WEAK_MARKET_MAX_STOCKS,
+            cfg["banned_phrases"], cfg["weak_market_markers"],
+            set(cfg["non_stock_upper_tokens"]), set(cfg["stock_whitelist"]),
+            weak_market=False,
+        )
+        self.assertFalse(explicit["weak_market"])
+        self.assertTrue(explicit["passed"], explicit["failures"])
+
+        # Numbered headings (e.g. '## 一、盘面定调', '### 1. 先进封装') are not counted as stocks.
+        headed = (
+            "## 一、盘面定调\n冰点。\n"
+            "## 二、题材强度\n### 1. 先进封装\n| 容量核心 | 样本01股(600001) | 承接 |\n"
+            "## 三、明日观察\n观察。\n## 四、应对策略\n控制仓位。"
+        )
+        headed_report = analyze_text(
+            headed, ["一、盘面定调", "二、题材强度", "三、明日观察", "四、应对策略"],
+            WEAK_MARKET_MAX_STOCKS, cfg["banned_phrases"], cfg["weak_market_markers"],
+            set(cfg["non_stock_upper_tokens"]), set(cfg["stock_whitelist"]),
+            weak_market=True,
+        )
+        self.assertEqual(headed_report["unique_stock_count"], 1)
 
 
 if __name__ == "__main__":

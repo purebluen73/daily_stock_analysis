@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from core.evening_candidate_book import normalize_code
 from core.evening_candidate_params import PROMOTED_ROLE_KEYS
+from core.theme_labels import INDUSTRY_FALLBACK_SOURCE, is_pseudo_theme
 
 SGT = ZoneInfo("Asia/Singapore")
 BASE_DIR = Path(os.environ.get("STOCK_BASE_DIR") or Path(__file__).resolve().parent.parent)
@@ -182,7 +183,7 @@ def _article_stock_items(
         if pos >= 0:
             matches.append((pos, -len(name), name, entry))
     items = [
-        {**entry, "name": name, "role": "article_mention", "role_label": "正文提及", "theme": "晚间解盘正文"}
+        {**entry, "name": name, "role": "article_mention", "role_label": "正文提及"}
         for _, _, name, entry in sorted(matches)
     ]
     return items, bool(items or excluded_cells)
@@ -201,13 +202,30 @@ def build_evening_stock_source(
     meta = _mapping(report.get("meta"))
     market_data = _mapping(report.get("market_data"))
     article = str(report.get("article") or "")
-    concepts = _unique_names(market_data.get("concepts"), "name")[:12]
+    # A mention identifies a stock. Only a same-report board or its role book
+    # can establish membership. Industry summaries and model guesses cannot.
+    boards = [
+        row for row in _rows(market_data.get("concepts"))
+        if row.get("source") != INDUSTRY_FALLBACK_SOURCE and not is_pseudo_theme(row.get("name"))
+    ]
+    concepts = _unique_names(boards, "name")
+    membership = {}
+    for board in boards:
+        board_name = _stock_name(board.get("name"))
+        for stock in _rows(board.get("top_gainers")):
+            if (code := normalize_code(stock.get("code"))) and board_name:
+                membership.setdefault(code, board_name)
 
     stock_concepts: dict[str, str] = {}
     stock_roles: dict[str, dict[str, Any]] = {}
     role_seen: set[tuple[str, str]] = set()
 
     candidate_items = _stock_role_items(market_data, meta)
+    for item in candidate_items:
+        theme = _stock_name(item.get("theme"))
+        if theme in concepts and item.get("role") != "emotion_dragon" and (code := normalize_code(item.get("code"))):
+            membership.setdefault(code, theme)
+    concepts = concepts[:12]
     article_items, article_selected = _article_stock_items(article, market_data, candidate_items)
     source_scope = "article_text_mentions" if article_selected else "candidate_book_fallback"
 
@@ -224,7 +242,7 @@ def build_evening_stock_source(
         if key in role_seen:
             continue
         role_seen.add(key)
-        theme = _stock_name(item.get("theme") or item.get("concept"))
+        theme = membership.get(code, "")
         role_label = str(item.get("role_label") or ROLE_LABELS.get(role, role))
         if code not in stock_roles:
             stock_roles[code] = {
@@ -237,7 +255,8 @@ def build_evening_stock_source(
                 "reasons": item.get("reasons") if isinstance(item.get("reasons"), list) else [],
                 "source_branches": item.get("source_branches") if isinstance(item.get("source_branches"), list) else [],
             }
-            stock_concepts[code] = theme or ROLE_LABELS.get(role, role)
+            if theme:
+                stock_concepts[code] = theme
         else:
             stock_roles[code].setdefault("additional_roles", []).append(
                 {"role": role, "role_label": role_label, "theme": theme}
@@ -254,7 +273,8 @@ def build_evening_stock_source(
         "evening_review_generated_at": report.get("generated_at"),
         "codes": list(stock_roles),
         "source_concepts": concepts,
-        "rotation_directions": _unique_names(meta.get("rotation_candidates"), "direction"),
+        "rotation_directions": [name for name in _unique_names(meta.get("rotation_candidates"), "direction")
+                                if not is_pseudo_theme(name)],
         "market_sentiment": _battle_plan(meta, concepts),
         "stock_concepts": stock_concepts,
         "stock_roles": stock_roles,

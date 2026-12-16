@@ -130,7 +130,8 @@ class EveningStockSourceTests(unittest.TestCase):
         self.assertEqual(result["meta"]["candidate_scope"], "article_text_mentions")
         self.assertEqual(result["meta"]["candidate_count"], 4)
         self.assertEqual(result["stock_roles"]["002273"]["role_label"], "正文提及")
-        self.assertEqual(result["stock_roles"]["002273"]["theme"], "晚间解盘正文")
+        self.assertEqual(result["stock_roles"]["002273"]["theme"], "")
+        self.assertEqual(result["stock_concepts"], {"002475": "3D摄像头", "603005": "3D摄像头"})
 
     def test_table_stock_name_can_resolve_from_report_snapshot(self):
         payload = {
@@ -193,6 +194,51 @@ class EveningStockSourceTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "source_date mismatch"):
                 build_evening_stock_source(path, expected_date="2026-06-23")
+
+    def test_filters_pseudo_themes_industry_fallback_and_emotion_dragon_guesses(self):
+        payload = {
+            "date": "2026-12-15",
+            "generated_at": "2026-12-15 21:05:00",
+            "article": "| 容量核心 | 亨通光电 | 承接 |\n| 情绪龙 | 妖股样本 | 观察 |\n| 观察 | 行业样本 | 观察 |",
+            "meta": {
+                "title": "分化",
+                "rotation_candidates": [
+                    {"direction": "昨日打二板以上表现"},
+                    {"direction": "CPO"},
+                ],
+                "demon_stocks": [{"code": "000001", "name": "妖股样本", "concept": "CPO"}],
+            },
+            "market_data": {
+                "concepts": [
+                    {"name": "昨日打二板以上表现", "source": "mx_concept_boards", "top_gainers": [{"code": "600487", "name": "亨通光电"}]},
+                    {"name": "电机", "source": "industry_summary_ths", "top_gainers": [{"code": "000002", "name": "行业样本"}]},
+                    {"name": "CPO", "source": "mx_concept_boards", "top_gainers": [{"code": "600487", "name": "亨通光电"}]},
+                ],
+                "spot_data": {
+                    "spot_lookup": {
+                        "600487": {"name": "亨通光电"},
+                        "000001": {"name": "妖股样本"},
+                        "000002": {"name": "行业样本"},
+                    }
+                },
+                "mainline_candidate_book": {
+                    "all_stock_roles": {
+                        "capacity_core": [{"code": "600487", "name": "亨通光电", "theme": "CPO"}],
+                    }
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-15.json"
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            result = build_evening_stock_source(path, expected_date="2026-12-15")
+
+        self.assertEqual(result["source_concepts"], ["CPO"])
+        self.assertEqual(result["rotation_directions"], ["CPO"])
+        self.assertEqual(result["stock_concepts"], {"600487": "CPO"})
+        self.assertNotIn("000001", result["stock_concepts"])
+        self.assertNotIn("000002", result["stock_concepts"])
+        self.assertNotIn("晚间解盘正文", result["stock_concepts"].values())
 
 
 if __name__ == "__main__":

@@ -36,6 +36,10 @@ RE_DEMON_PRICE = re.compile(
 )
 RE_DEMON_ROLE = re.compile(r"情绪龙|妖股|emotion_dragon", re.IGNORECASE)
 RE_SECTION_PREFIX = re.compile(r"^\d+[.、]\s*")
+RE_HEADER_EMOTION = re.compile(r"^-\s*(?:情绪|情绪阶段)[：:]\s*(.+)$")
+RE_NON_WEAK_PREFIX = re.compile(
+    r"(?:走出|脱离|摆脱|远离|告别|结束|扭转|修复|并非|不是|非|昨日|昨天|前日|前期|此前)[^\n，。；、!！?？]{0,4}$"
+)
 RE_QUESTIONS = str.maketrans({"?": "。", "？": "。"})
 STOCK_TABLE_LABELS = (
     "容量核心", "趋势中军", "趋势大票", "弹性先锋", "弹性票", "二波", "补涨",
@@ -377,13 +381,44 @@ def clean_disciplined_text(text: str, banned_phrases: list[str]) -> str:
         text = cleaned
 
 
+def _is_weak_market_text(text: str, markers: list[str]) -> bool:
+    """Detect weak-market state from report header fields or tone section without misfiring on retrospective prose."""
+    if not markers:
+        return False
+    header_fields: list[str] = []
+    tone_lines: list[str] = []
+    seen_article_section = False
+    for _, line, heading, _, sections in _report_lines(text):
+        if not line:
+            continue
+        if heading in _ARTICLE_SECTIONS:
+            seen_article_section = True
+            continue
+        if not seen_article_section:
+            if match := RE_HEADER_EMOTION.match(line):
+                header_fields.append(match[1])
+            continue
+        if not heading and any(key == "盘面定调" for _, key in sections):
+            tone_lines.append(line)
+    if header_fields:
+        return any(marker in value for value in header_fields for marker in markers)
+    for line in tone_lines:
+        for marker in markers:
+            start = 0
+            while (pos := line.find(marker, start)) >= 0:
+                if not RE_NON_WEAK_PREFIX.search(line[:pos]):
+                    return True
+                start = pos + len(marker)
+    return False
+
+
 def clean_article(
     article: str,
     config: dict[str, Any],
     *,
     stock_codes_by_name: dict[str, str] | None = None,
     section_fallbacks: dict[str, str] | None = None,
-    weak_market: bool = False,
+    weak_market: bool | None = None,
 ) -> str:
     """Repair mechanical defects. Restore a missing section only with supplied evidence."""
     body = clean_disciplined_text(article, config["banned_phrases"])
@@ -399,9 +434,12 @@ def clean_article(
     names = _name_pattern(tuple(aliases))
     non_stock = set(config["non_stock_upper_tokens"])
     whitelist = set(config["stock_whitelist"])
-    weak_market = weak_market or any(marker in article or marker in body for marker in config["weak_market_markers"])
+    weak_market = (
+        _is_weak_market_text(body, config["weak_market_markers"])
+        if weak_market is None else bool(weak_market)
+    )
     detect_codes = bool(RE_SIX_DIGITS.search(body))
-    first_scope: dict[str, str] = {}
+    selected_stocks: set[str] = set()
     output = []
     for raw, line, heading, scope, sections in _report_lines(body):
         if not line:
@@ -409,23 +447,14 @@ def clean_article(
             continue
         if RE_DEMON_PRICE.search(line) and _is_demon_line(line, sections):
             line = RE_DEMON_PRICE.sub(" ", line)
-        rejected = []
-        mention_line = line if not heading else line.lstrip("# ")
-        offset = len(line) - len(mention_line)
-        mentions = _stock_mentions(mention_line, STOP_TOKENS, non_stock, whitelist, aliases, names, detect_codes)
-        for first, last, stock in sorted(mentions):
-            if stock not in first_scope and (not weak_market or len(first_scope) < WEAK_MARKET_MAX_STOCKS):
-                first_scope[stock] = scope
-            if first_scope.get(stock) != scope:
-                rejected.append((first + offset, last + offset))
-        if rejected and (columns := _split_stock_columns(line)):
-            # A row without a selected stock would leave that stock's advice attached to an empty cell.
-            start, end = columns
-            selected = [stock for first, last, stock in mentions if start <= first < last <= end]
-            if selected and not any(first_scope.get(stock) == scope for stock in selected):
+        # A confirmation or an invalidation can refer to the same stock again.
+        # Trim whole excess table rows only. Ambiguous prose goes to the gate.
+        if weak_market and not heading:
+            mentions = _stock_mentions(line, STOP_TOKENS, non_stock, whitelist, aliases, names, detect_codes)
+            stocks = {stock for _, _, stock in mentions}
+            if len(selected_stocks | stocks) > WEAK_MARKET_MAX_STOCKS and _split_stock_columns(line):
                 continue
-        for first, last in reversed(rejected):
-            line = f"{line[:first]}相关个股{line[last:]}"
+            selected_stocks.update(stocks)
         output.append(line.rstrip())
     return "\n".join(output).strip()
 
@@ -440,9 +469,10 @@ def analyze_text(
     stock_whitelist: set[str],
     *,
     stock_codes_by_name: dict[str, str] | None = None,
-    weak_market: bool = False,
+    weak_market: bool | None = None,
 ) -> dict[str, Any]:
     seen_sections: list[str] = []
+    populated = set()
     stock_sections: dict[str, set[str]] = defaultdict(set)
     question_count = 0
     demon_price_count = 0
@@ -470,9 +500,14 @@ def analyze_text(
         if heading:
             seen_sections.append(heading)
             line = line.lstrip("# ")
+        elif re.search(r"[一-鿿A-Za-z0-9]", line) and not line.startswith(("```", "~~~")):
+            for _, key in reversed(sections):
+                if key in _ARTICLE_SECTIONS:
+                    populated.add(key)
+                    break
         if has_demon_prices and RE_DEMON_PRICE.search(line) and _is_demon_line(line, sections):
             demon_price_count += 1
-        if not names and not detect_codes and not RE_STOCK_LINE.search(line):
+        if heading or (not names and not detect_codes and not RE_STOCK_LINE.search(line)):
             continue
         for _, _, stock in _stock_mentions(line, STOP_TOKENS, non_stock_upper_tokens, stock_whitelist, aliases, names, detect_codes):
             stock_sections[stock].add(scope)
@@ -485,7 +520,10 @@ def analyze_text(
     }
 
     missing_sections = [sec for sec in required_sections if sec not in seen_sections]
-    weak_market = weak_market or any(marker in text for marker in weak_market_markers)
+    weak_market = (
+        _is_weak_market_text(text, weak_market_markers)
+        if weak_market is None else bool(weak_market)
+    )
     unique_stock_count = len(stock_sections)
     stock_whitelist_enabled = bool(stock_whitelist)
     stock_whitelist_size = len(stock_whitelist)
@@ -497,8 +535,9 @@ def analyze_text(
         failures.append(f"存在问句 {question_count} 处（要求为0）")
     if banned_hits:
         failures.append(f"存在禁用短语 {sum(banned_hits.values())} 处")
-    if cross_section_duplicates:
-        failures.append(f"存在跨段重复股票 {len(cross_section_duplicates)} 只")
+    empty = [key for key in required_sections if key in seen_sections and key not in populated]
+    if empty:
+        failures.append(f"必须章节为空: {', '.join(empty)}")
     if RE_META_LEAK.search(text):
         failures.append("存在数据来源元叙述")
     if demon_price_count:

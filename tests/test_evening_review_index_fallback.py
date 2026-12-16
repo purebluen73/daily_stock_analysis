@@ -127,6 +127,41 @@ class EveningReviewIndexFallbackTests(unittest.TestCase):
         self.assertEqual(result["spot_lookup"]["000001"]["turnover_rate"], 6.78)
         self.assertEqual(result["spot_lookup"]["000001"]["float_cap"], 456.7)
 
+    def test_index_report_requires_both_sh_and_sz_positive_finite_amounts(self) -> None:
+        base = {
+            "SH000001": {"name": "上证指数", "price": 3000.0, "amount": 500.0},
+            "SZ399001": {"name": "深证成指", "price": 10000.0, "amount": None},
+        }
+        self.assertIsNone(evening_review._index_report(base, "test")["turnover_total"])
+        for bad in (0, -10.0, float("nan"), float("inf"), True):
+            case = {
+                "SH000001": {"name": "上证指数", "price": 3000.0, "amount": 500.0},
+                "SZ399001": {"name": "深证成指", "price": 10000.0, "amount": bad},
+            }
+            self.assertIsNone(evening_review._index_report(case, "test")["turnover_total"])
+
+    def test_stale_spot_snapshot_is_rejected_across_provider_and_gates(self) -> None:
+        stale_result = type("Res", (), {"ok": True, "data": pd.DataFrame([{"代码": "000001"}]), "stale": True, "provider": "sina", "error_message": ""})()
+        with patch.object(evening_review, "get_provider", return_value=type("P", (), {"get_spot_snapshot": lambda self: stale_result})()):
+            with self.assertRaisesRegex(RuntimeError, "stale provider snapshot"):
+                evening_review.fetch_provider_spot_snapshot()
+
+        cached = evening_review.normalize_cached_spot_data({"total": 5000, "advancers": 2500, "decliners": 2500, "flat": 0})
+        self.assertTrue(cached["stale"])
+        self.assertIsNone(evening_review._near_limits(cached))
+        market = {
+            "date": "2026-12-15",
+            "index_data": {"indices": {"SH000001": {"price": 3000.0}, "SZ399001": {"price": 10000.0}}},
+            "spot_data": cached,
+            "concepts": [{"name": f"概念{i}", "change_pct": 1.0} for i in range(15)],
+        }
+        with self.assertRaisesRegex(RuntimeError, "stale spot snapshot"):
+            evening_review.validate_market_data_quality(market)
+        with self.assertRaisesRegex(ValueError, "stale spot snapshot"):
+            evening_review.build_user_prompt(market)
+        with self.assertRaisesRegex(ValueError, "stale spot snapshot"):
+            evening_review._validate_breadth_consistency({}, cached, logging.getLogger("test_stale"))
+
 
 if __name__ == "__main__":
     unittest.main()

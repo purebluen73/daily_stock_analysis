@@ -6,7 +6,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import theme_registry
+from core.theme_labels import INDUSTRY_FALLBACK_SOURCE, is_pseudo_theme
 from utils import local_data_path
+import concept_db
+import main_fusion
 
 
 class ThemeRegistryHeatRankingTests(unittest.TestCase):
@@ -130,6 +133,46 @@ class ThemeRegistryHeatRankingTests(unittest.TestCase):
             self.assertEqual(local_data_path(name), override.resolve())
             missing = "missing_sector1_fixture.json"
             self.assertEqual(local_data_path(missing), Path("/opt/daily_stock_analysis/data") / missing)
+
+    def test_pseudo_themes_and_industry_fallback_are_rejected_across_ledgers(self):
+        for label in ("晚间解盘正文", "情绪股", "2. 昨日打二板以上表现", "2026年一季报预增", "2026—季报扭亏", "历史新高", "破净股", "证金持股", "科创板做市股"):
+            self.assertTrue(is_pseudo_theme(label), label)
+        for label in ("AI芯片", "玻璃基板", "覆铜板", "预制菜概念"):
+            self.assertFalse(is_pseudo_theme(label), label)
+
+        # theme_registry rejects pseudo themes and industry_summary_ths without advancing absent_days
+        reg = {"updated_date": "2026-07-01", "themes": {"AI芯片": {"state": "growing", "absent_days": 0, "day_count": 3, "total_day_count": 3, "top15_history": []}}}
+        before = deepcopy(reg)
+        after_industry = theme_registry.update(
+            reg, "2026-07-02", [{"name": "电机", "change_pct": 3.0, "source": INDUSTRY_FALLBACK_SOURCE}],
+        )
+        self.assertEqual(after_industry, before)
+
+        updated = theme_registry.update(
+            reg, "2026-07-02",
+            [{"name": "昨日打二板以上表现", "change_pct": 6.0}, {"name": "光通信", "change_pct": 3.5}],
+        )
+        self.assertIn("光通信", updated["themes"])
+        self.assertNotIn("昨日打二板以上表现", updated["themes"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = Path(tmp) / "theme_registry.json"
+            reg_path.write_text(json.dumps({"updated_date": "2026-07-02", "themes": {"ST股": {"state": "peak"}, "AI芯片": {"state": "growing", "total_day_count": 5}}}), encoding="utf-8")
+            loaded = theme_registry.load(reg_path)
+            self.assertEqual(list(loaded["themes"]), ["AI芯片"])
+            self.assertNotIn("ST股", theme_registry.to_prompt_block(loaded))
+
+            cdb_path = Path(tmp) / "concept_db.json"
+            cdb_path.write_text(json.dumps({"000001": ["晚间解盘正文", "情绪股"], "600487": [" 晚间解盘正文 ", "CPO", "CPO"]}), encoding="utf-8")
+            with patch.object(concept_db, "CONCEPT_DB_FILE", str(cdb_path)), patch.object(concept_db, "_cached", None):
+                self.assertEqual(concept_db.load_concept_db(), {"600487": ["CPO"]})
+                concept_db.update_concepts({"000001": "晚间解盘正文/情绪股", "600487": "2026中报预增/光模块"})
+                self.assertEqual(concept_db.load_concept_db(), {"600487": ["CPO", "光模块"]})
+                self.assertEqual(concept_db.get_concept_tag("600487"), "【CPO/光模块】")
+                self.assertEqual(concept_db.get_concept_tag("000001"), "")
+
+        concepts, _ = main_fusion._market_context({"source_concepts": ["昨日首板", "CPO", "晚间解盘正文"], "market_sentiment": "观望"})
+        self.assertEqual(concepts, ["CPO"])
 
 
 if __name__ == "__main__":

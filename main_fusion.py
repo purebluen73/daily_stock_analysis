@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from concept_db import get_concept_tag, update_concepts
+from core.theme_labels import is_pseudo_theme
 from core.config_loader import load_runtime_config
 from core.evening_stock_source import OUTPUT_PATH as EVENING_STOCK_SOURCE_PATH
 from core.evening_stock_source import write_evening_stock_source
@@ -538,7 +539,8 @@ def _load_evening_context(today):
 
 def _market_context(payload):
     raw_concepts = payload.get("source_concepts")
-    concepts = [str(item).strip() for item in raw_concepts if str(item).strip()] if isinstance(raw_concepts, list) else []
+    concepts = [item.strip() for item in raw_concepts
+                if isinstance(item, str) and item.strip() and not is_pseudo_theme(item)] if isinstance(raw_concepts, list) else []
     return concepts, str(payload.get("market_sentiment") or "无")
 
 
@@ -583,9 +585,8 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock", r
 
     report_day = _resolve_report_day(source_payload, report_date, today=today)
     stock_concepts = source_payload.get("stock_concepts")
-    if stock_concepts:
+    if isinstance(stock_concepts, dict) and stock_concepts:
         update_concepts(stock_concepts)
-        print(f"🧠 历史概念库已沉淀/更新: {len(stock_concepts)} 只")
 
     concepts, sentiment = _market_context(source_payload)
     print(f"📋 初始目标: {len(codes)} 只 | 🔥 方针: {sentiment}")

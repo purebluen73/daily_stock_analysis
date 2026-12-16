@@ -202,3 +202,38 @@ def test_prompt_removes_raw_count_gate_and_min_layer_bias_rule():
     assert "若任一为\"弱\"，bias最高只能" not in er.SYSTEM_PROMPT.replace(" ", "")
     assert "不得按取最弱项机械决定" not in er.SYSTEM_PROMPT
     assert "不得由单日涨停绝对数量" not in er.SYSTEM_PROMPT
+    for phrase in ("创业板权重贡献", "板幅归一强弱", "确认与失效条件", "缺证时明示未知"):
+        assert phrase in er.SYSTEM_PROMPT
+
+
+def test_near_limit_down_exceeding_up_forces_weak_and_blocks_conditional_long():
+    spot = {
+        "total": 5577,
+        "advancers": 2146,
+        "decliners": 3260,
+        "flat": 171,
+        "profit_effect_metrics": {
+            "method": "board_normalized_v1",
+            "profiled_count": 5577,
+            "actual_limit_up_count": 42,
+            "actual_limit_down_count": 48,
+        },
+    }
+    meta = {
+        "index_sentiment": "中",
+        "local_profit_effect": "中",
+        "bias": "条件做多",
+        "mainline_outlook": _actionable_mainline(),
+    }
+    validated = er._validate_breadth_consistency(dict(meta), spot, LOGGER)
+    assert validated["index_sentiment"] == "弱"
+    assert "近跌停48家" in validated["near_limit_risk"]
+    assert er.enforce_bias_constraint(validated, LOGGER)["bias"] == "观望"
+
+    # Legacy or inconsistent metrics cannot trigger the near-limit gate.
+    bad_spot = {**spot, "profit_effect_metrics": {"method": "legacy", "profiled_count": 5577, "actual_limit_up_count": 42, "actual_limit_down_count": 48}}
+    assert er._near_limits(bad_spot) is None
+    unchanged = er.enforce_bias_constraint(er._validate_breadth_consistency(dict(meta), bad_spot, LOGGER), LOGGER)
+    assert unchanged["index_sentiment"] == "中"
+    assert unchanged["bias"] == "条件做多"
+    assert "near_limit_risk" not in unchanged
