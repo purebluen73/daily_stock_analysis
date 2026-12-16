@@ -4,6 +4,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -258,7 +259,14 @@ def _gainers(concepts, cap=None):
 
 
 def extract_mentioned_stocks(article, concepts):
-    return set(STOCK_CODE_RE.findall(article)) | {code for code, _, _ in _gainers(concepts)}
+    text = str(article or "")
+    if not text.strip():
+        return set()
+    return set(STOCK_CODE_RE.findall(text)) | {code for code, _, _ in _gainers(concepts)}
+
+
+def _extract_article_stock_codes(article):
+    return list(dict.fromkeys(STOCK_CODE_RE.findall(str(article or ""))))
 
 
 def build_eval_pairs(today, em_api_key="", deadline=0):
@@ -279,12 +287,22 @@ def build_eval_pairs(today, em_api_key="", deadline=0):
         article = str(review.get("article") or "")
         concepts = review.get("market_data", {}).get("concepts") or []
         predicted = {code: gainer for code, gainer, _ in _gainers(concepts)}
-        mentioned = sorted(extract_mentioned_stocks(article, concepts))
+        # [S2-D REVERSIBLE] B01 fix: keep article-mentioned stocks first in order; fill only remaining quota from board gainers.
+        article_stocks = _extract_article_stock_codes(article)[:60]
+        article_set = set(article_stocks)
+        board_stocks = (
+            list(dict.fromkeys(code for code, _, _ in _gainers(concepts) if code not in article_set))
+            if article.strip()
+            else []
+        )
+        known_pool = article_set | set(board_stocks)
         missed_candidates = {}
         for code, gainer, concept in _gainers(actual["concepts"][:10], cap=5):
-            if code not in mentioned:
+            if code not in known_pool:
                 missed_candidates.setdefault(code, {"name": gainer.get("name", ""), "concept": concept["name"]})
-        stock_codes = mentioned[:30]
+        remaining_slots = max(0, 30 - len(article_stocks))
+        board_subset = board_stocks[:remaining_slots]
+        stock_codes = article_stocks + board_subset
         missed_codes = list(missed_candidates)[:15]
         evidence = _stock_evidence(actual, stock_codes + missed_codes, deadline)
         stock_t1 = {code: {**evidence[code], "name": evidence[code].get("name") or predicted.get(code, {}).get("name", "")}
@@ -292,10 +310,14 @@ def build_eval_pairs(today, em_api_key="", deadline=0):
         missed = {code: {**missed_candidates[code], **evidence[code],
                          "name": evidence[code].get("name") or missed_candidates[code]["name"]}
                   for code in missed_codes if code in evidence}
-        quality["stock"] = "high" if stock_t1 and len(stock_t1) * 2 >= len(mentioned) else "medium" if stock_t1 else "none"
+        quality["stock"] = "high" if stock_t1 and len(stock_t1) * 2 >= len(stock_codes) else "medium" if stock_t1 else "none"
         pairs.append({
             "review_date": previous, "next_date": session, "data_source": source, "domain_quality": quality,
-            "prediction": {"article": article, "meta": review.get("meta") or {}, "mentioned_stocks": mentioned},
+            "prediction": {
+                "article": article, "meta": review.get("meta") or {},
+                "mentioned_stocks": article_stocks,
+                "board_stocks": board_subset,
+            },
             "actual": actual, "stock_t1": stock_t1, "missed_stocks": missed,
             "missed_stocks_available": any(_top_gainers(concept) for concept in actual["concepts"]),
         })
@@ -357,7 +379,8 @@ def validate_eval_data(data, pairs=None):
     if not isinstance(data, dict):
         return False
     score, count, biases = (data.get(k) for k in ("overall_accuracy_score", "pairs_evaluated", "bias_patterns"))
-    if (type(score) not in (int, float) or not 0 <= score <= 100 or type(count) is not int or count < 0
+    if (type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 100
+            or type(count) is not int or count < 0
             or normalize_market_date(data.get("evaluation_date")) is None or not isinstance(biases, list)
             or len(biases) > 3 or any(not isinstance(bias, str) or not bias.strip() for bias in biases)):
         return False
@@ -381,6 +404,17 @@ def validate_eval_data(data, pairs=None):
                 for pair in pairs
             ):
                 return False
+    # [S2-D REVERSIBLE] B02 fix: reject unsubstantiated 100/100 or zero-hit contradictory high scores.
+    hit_flags = (
+        [row["correct"] for row in data.get("emotion_accuracy", [])]
+        + [row["hit"] for row in data.get("theme_hits", [])]
+        + [row["hit"] for row in data.get("stock_hits", [])]
+    )
+    has_misses = bool(data.get("theme_misses") or data.get("stock_misses"))
+    if score >= 100 and (not hit_flags or not all(hit_flags) or has_misses):
+        return False
+    if hit_flags and not any(hit_flags) and score >= 80:
+        return False
     return True
 
 

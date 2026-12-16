@@ -1,6 +1,7 @@
 """Review intraday simulations against their session's close and update learning state."""
 
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -64,6 +65,38 @@ VERDICT_EMOJI.update({f"{grade}_{kind}": emoji for grade, (_, emoji) in SEVERITY
 ALL_VERDICTS = VERDICT_EMOJI.keys()
 FEEDBACK_SCOPE = "T+1_method_feedback"
 FEEDBACK_NOTE = "T+1 方法修正反馈，用于回顾证据与判断流程，T+2 主线按当日证据独立判断。"
+# [S2-D REVERSIBLE] Freeze production evolution memory persistence by default until
+# historical pollution is cleaned and post-observation attribution is re-validated.
+EVOLUTION_MEMORY_WRITE_FROZEN = True
+PATTERN_DEDUP_CAP = 4096
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def is_evolution_memory_write_frozen(config=None):
+    """[S2-D REVERSIBLE] Return True when production evolution memory writes are frozen."""
+    raw = None
+    if isinstance(config, dict) and "EVOLUTION_MEMORY_WRITE_FROZEN" in config:
+        raw = config["EVOLUTION_MEMORY_WRITE_FROZEN"]
+    elif "EVOLUTION_MEMORY_WRITE_FROZEN" in os.environ:
+        raw = os.environ["EVOLUTION_MEMORY_WRITE_FROZEN"]
+    if isinstance(raw, bool):
+        return raw
+    if raw is not None:
+        token = str(raw).strip().lower()
+        if token in _BOOL_FALSE:
+            return False
+        if token in _BOOL_TRUE:
+            return True
+    return EVOLUTION_MEMORY_WRITE_FROZEN
+
+
+def _resolve_memory_write_frozen(frozen=None):
+    if frozen is not None:
+        return bool(frozen)
+    if "EVOLUTION_MEMORY_WRITE_FROZEN" in os.environ:
+        return is_evolution_memory_write_frozen()
+    return False
 
 
 def configure_logging(filename):
@@ -329,10 +362,21 @@ def _get_limit_pct(code, name="", trade_date=None):
     return get_price_limit_pct(code, normalize("NFKC", str(name or "")), normalize_market_date(trade_date))
 
 
-def _apply_verdict_override(reflection, decision, pct_change, code, name="", trade_date=None):
-    """Apply the board-normalized V9.0 penalties to an already validated verdict."""
+def _apply_verdict_override(reflection, decision, pct_change, code, name="", trade_date=None,
+                            obs_price=None, close_price=None):
+    """Apply the board-normalized V9.0 penalties to an already validated verdict.
+
+    [S2-D REVERSIBLE] F01 fix: when valid positive ``obs_price`` and ``close_price`` are
+    provided, evaluate post-observation return ``(close / obs_price - 1) * 100`` instead of
+    full-day prior-close ``pct_change``. Falls back to ``pct_change`` when omitted.
+    """
     verdict = reflection.get("verdict") if isinstance(reflection, dict) else None
-    change = finite_number(pct_change)
+    obs = finite_number(obs_price)
+    close = finite_number(close_price)
+    if obs is not None and obs > 0 and close is not None and close > 0:
+        change = (close / obs - 1.0) * 100.0
+    else:
+        change = finite_number(pct_change)
     if not isinstance(verdict, str) or verdict not in LLM_VERDICTS or decision not in ACTION_ORDER or change is None:
         return None
     ratio = change / _get_limit_pct(code, name, trade_date)
@@ -445,7 +489,26 @@ def _pick_representative_action(sims):
     return max(ACTION_ORDER, key=counts.__getitem__)
 
 
-def update_pattern_library(reflection, sim):
+def _pick_representative_sim(sims, action):
+    latest = max((normalize_market_date(s.get("timestamp")) or "" for s in sims), default="")
+    for sim in sims:
+        if (normalize_market_date(sim.get("timestamp")) or "") == latest and (
+            str(sim.get("simulated_decision", "")).upper().strip() == action
+        ):
+            return sim
+    return sims[0]
+
+
+def _pattern_observation_key(timestamp, code):
+    raw = f"{timestamp}\0{code}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def update_pattern_library(reflection, sim, *, frozen=None):
+    # [S2-D REVERSIBLE] Honor explicit/env write freeze before touching pattern_library.json.
+    if _resolve_memory_write_frozen(frozen):
+        logger.info("[S2-D REVERSIBLE] 进化记忆写入已冻结，跳过 pattern_library.json 更新 (%s)", sim.get("code"))
+        return
     update = reflection["pattern_update"]
     key = update["pattern_key"]
     if update["should_update"] is not True or key not in PATTERN_TAXONOMY or reflection["verdict"] not in ALL_VERDICTS:
@@ -461,7 +524,17 @@ def update_pattern_library(reflection, sim):
     if type(total) is not int or type(successes) is not int or not 0 <= successes <= total:
         raise ValueError("invalid pattern counters")
     examples = entry.setdefault("examples", [])
-    if any(item.get("date") == sim["timestamp"] and item.get("code") == sim["code"] for item in examples):
+    obs_key = _pattern_observation_key(sim["timestamp"], sim["code"])
+    # [S2-D REVERSIBLE] F02 fix: keep bounded dedup digest history beyond the 10-item examples window.
+    seen_keys = [item for item in (entry.get("seen_keys") or []) if isinstance(item, str)]
+    for item in examples:
+        if isinstance(item, dict) and item.get("date") is not None and item.get("code") is not None:
+            item_key = _pattern_observation_key(item["date"], item["code"])
+            if item_key not in seen_keys:
+                seen_keys.append(item_key)
+    if obs_key in seen_keys or any(
+        item.get("date") == sim["timestamp"] and item.get("code") == sim["code"] for item in examples
+    ):
         return
     verdict = reflection["verdict"]
     success = verdict in {"CORRECT", "LUCKY"}
@@ -470,6 +543,7 @@ def update_pattern_library(reflection, sim):
     entry["win_rate"] = round(entry["success_calls"] / entry["total_calls"], 3)
     entry["last_updated"] = market_time().date().isoformat()
     entry["feedback_scope"] = FEEDBACK_SCOPE
+    entry["seen_keys"] = (seen_keys + [obs_key])[-PATTERN_DEDUP_CAP:]
     entry["examples"] = (examples + [{
         "date": sim["timestamp"], "code": sim["code"], "action": sim["simulated_decision"],
         "raw_verdict": verdict, "is_success": success,
@@ -487,7 +561,11 @@ def update_pattern_library(reflection, sim):
     logger.info("Pattern 更新 %s: %d 次, 胜率 %.0f%%", key, entry["total_calls"], 100 * entry["win_rate"])
 
 
-def update_stock_memory(reflection, sim, actual):
+def update_stock_memory(reflection, sim, actual, *, frozen=None):
+    # [S2-D REVERSIBLE] Honor explicit/env write freeze before touching stock_memory.json.
+    if _resolve_memory_write_frozen(frozen):
+        logger.info("[S2-D REVERSIBLE] 进化记忆写入已冻结，跳过 stock_memory.json 更新 (%s)", sim.get("code"))
+        return
     update = reflection["memory_update"]
     if update["should_update"] is not True or update["tag"] not in ALLOWED_MEMORY_TAGS:
         return
@@ -521,15 +599,18 @@ def update_stock_memory(reflection, sim, actual):
     save_json(path, memory)
 
 
-def generate_report(session, groups, outcomes, simulations):
+def generate_report(session, groups, outcomes, simulations, *, frozen=None):
     counts = Counter(result[0]["verdict"] for result in outcomes.values())
     correct, total = counts["CORRECT"], sum(counts.values())
     wrong = counts["WRONG"] + sum(counts[f"{grade}_WRONG"] for grade in SEVERITY)
     missed = counts["MISSED"] + sum(counts[f"{grade}_MISS"] for grade in SEVERITY)
+    memory_frozen = _resolve_memory_write_frozen(frozen)
     lines = [
         "# 🧬 V9.0 进化复盘报告", f"**日期**: {session}", FEEDBACK_NOTE,
         f"**唯一股票数**: {len(groups)} (复盘成功: {total}, 未完成: {len(groups) - total})",
-        f"**模拟决策条目**: {len(simulations)}", "", "## 📊 总览",
+        f"**模拟决策条目**: {len(simulations)}",
+        f"**长期记忆写入状态**: {'已冻结 [S2-D REVERSIBLE]' if memory_frozen else '已启用'}",
+        "", "## 📊 总览",
         "| 指标 | 数值 |", "|------|------|", f"| ✅ 判断正确 | {correct} |",
         f"| ❌ 判断错误 (总计) | {wrong} |", f"| ⚠️ 错过机会 (总计) | {missed} |",
     ]
@@ -571,9 +652,19 @@ def generate_report(session, groups, outcomes, simulations):
             avg = sum(finite_number(s.get("confidence"), 0) for s in samples) / len(samples)
             lines.extend(("", "## 📊 校准统计 (最近 60 个交易日)", f"- 总次数: {len(samples)}",
                           f"- BUY/HOLD/WAIT/SELL: {'/'.join(map(str, dist.values()))}", f"- 平均置信度: {avg:.1f}%"))
-            save_json(DATA_DIR / "llm_calibration.json", {"window": 60, "stats": {
-                "total": len(samples), "dist": dist, "avg_conf": round(avg, 1),
-            }, "updated": session})
+            if memory_frozen:
+                logger.info("[S2-D REVERSIBLE] 进化记忆写入已冻结，跳过 llm_calibration.json 更新")
+            else:
+                # [S2-D REVERSIBLE] F03 fix: declare explicit null accuracy fields when no 60d/5d outcome ledger exists.
+                save_json(DATA_DIR / "llm_calibration.json", {
+                    "window": 60,
+                    "buy_accuracy": None,
+                    "sell_accuracy": None,
+                    "recent_buy_accuracy": None,
+                    "verified_session_outcomes": total,
+                    "stats": {"total": len(samples), "dist": dist, "avg_conf": round(avg, 1)},
+                    "updated": session,
+                })
     path = BASE_DIR / "reports" / "training_report" / f"training_report_{session}.md"
     write_text_atomic(path, "\n".join(lines) + "\n")
     return path
@@ -629,12 +720,12 @@ def judge_day():
     sim_path = DATA_DIR / "intraday_simulation.json"
     records = load_json(sim_path, [])
     simulations = [record for record in records or [] if isinstance(record, dict)]
+    config = load_runtime_config()
+    memory_frozen = is_evolution_memory_write_frozen(config)
     groups = _reflection_groups(simulations, now)
     if not groups:
-        generate_report(today, groups, {}, simulations)
+        generate_report(today, groups, {}, simulations, frozen=memory_frozen)
         return
-
-    config = load_runtime_config()
     try:
         client = create_llm_client(config, max_retries=0)
     except Exception:
@@ -679,20 +770,30 @@ def judge_day():
             if reflection is None:
                 continue
             action = _pick_representative_action(sims)
-            reflection = _apply_verdict_override(reflection, action, actual["pct_change"], code,
-                                                 sims[0].get("name", ""), session)
-            representative = {**sims[0], "simulated_decision": action,
+            rep_sim = _pick_representative_sim(sims, action)
+            obs_price = finite_number((rep_sim.get("snapshot") or {}).get("price"))
+            reflection = _apply_verdict_override(
+                reflection, action, actual["pct_change"], code,
+                rep_sim.get("name", ""), session,
+                obs_price=obs_price, close_price=actual.get("close"),
+            )
+            if reflection is None:
+                continue
+            representative = {**rep_sim, "simulated_decision": action,
                               "confidence": max(finite_number(s.get("confidence"), 0) for s in sims)}
             try:
-                with lock_data_directory(DATA_DIR):
-                    update_pattern_library(reflection, representative)
-                    update_stock_memory(reflection, representative, actual)
+                if memory_frozen:
+                    logger.info("[S2-D REVERSIBLE] 进化记忆写入已冻结，跳过 %s 长期记忆写盘", code)
+                else:
+                    with lock_data_directory(DATA_DIR):
+                        update_pattern_library(reflection, representative, frozen=False)
+                        update_stock_memory(reflection, representative, actual, frozen=False)
             except (TypeError, ValueError, KeyError, AttributeError, OSError) as exc:
                 logger.warning("%s 学习状态更新失败: %s", code, exc)
                 continue
             outcomes[code] = (reflection, actual)
 
-    report = generate_report(today, groups, outcomes, simulations)
+    report = generate_report(today, groups, outcomes, simulations, frozen=memory_frozen)
     if outcomes:
         _archive_reflections(sim_path, today, outcomes)
     logger.info("盘后复盘完成: %d/%d，报告 %s", len(outcomes), len(groups), report)
