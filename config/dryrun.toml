@@ -1,0 +1,3 @@
+APP_ENV = "dryrun"
+MQ_ENABLED = "true"
+MQ_DRY_RUN = "true"
