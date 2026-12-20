@@ -1,0 +1,15 @@
+[Unit]
+Description=Emergency Watcher (Heartbeat Guard)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/daily_stock_analysis
+ExecStart=/opt/daily_stock_analysis/venv/bin/python3 /opt/daily_stock_analysis/emergency_watcher.py
+Restart=always
+RestartSec=5
+StandardOutput=append:/opt/daily_stock_analysis/watcher.log
+StandardError=append:/opt/daily_stock_analysis/watcher.log
+
+[Install]
+WantedBy=multi-user.target

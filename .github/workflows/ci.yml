@@ -1,0 +1,23 @@
+name: v9-ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: install-deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pandas==3.0.0" numpy requests httpx "openai==2.17.0" "akshare==1.18.22" pytest fastapi pydantic python-dotenv PyYAML beautifulsoup4 lxml openpyxl tabulate tqdm "markdown-it-py==4.2.0"
+      - name: smoke
+        run: PYTHON=python bash scripts/smoke_test.sh
+      - name: unit-tests
+        env:
+          OPENAI_API_KEY: test-dummy
+        run: python -m unittest discover -s tests -p 'test_*.py' -v

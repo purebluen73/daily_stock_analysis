@@ -1,0 +1,68 @@
+venv/
+__pycache__/
+*.pyc
+*.md
+!README.md
+logs/
+.heartbeat
+bot_offset.json
+
+# runtime logs and locks
+*.log
+*.lock
+
+# local backup/temp artifacts
+*.bak
+*.bak.*
+*_new.py
+
+# local ops snapshots
+config.toml.bak*
+crontab.bak*
+watcher_offset.json
+
+# local simulation archives
+data/simulation_archive_*.json
+
+# local ad-hoc debug scripts
+patch_loop.py
+test_akshare*.py
+
+# runtime state files (must stay local, never reset by git)
+data/intraday_simulation.json
+data/stock_memory.json
+data/pattern_library.json
+data/llm_calibration.json
+target_stocks.json
+email_stocks.json
+.env
+config.toml
+data/report_strategy_context.json
+data/email_history.json
+data/rotation_pool.json
+data/rotation_pool_b.json
+
+# runtime data and caches (boost-obs cleanup 2026-03-29)
+data/evening_review_*.json
+data/evening_review_cache.json
+data/mq_*.json
+data/ops_metrics.json
+data/quant_herd/
+data/quant_herd_signal.json
+data/quant_herd_sina_hybrid/
+data/quant_herd_state.json
+data/snapshots/
+
+# report outputs
+reports/
+
+# quarantine and backups
+quarantine/
+backups/
+*.quarantine.*
+
+# bot restart marker
+.force_restart
+
+# macOS AppleDouble metadata
+._*

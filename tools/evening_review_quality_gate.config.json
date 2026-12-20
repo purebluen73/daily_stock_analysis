@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "banned_phrases": [
+    "先说结论",
+    "最后说一句",
+    "这种盘面怎么理解",
+    "这个方向为什么",
+    "这里怎么做",
+    "嗨，大家好",
+    "嗨，大家好。",
+    "声明：文章只是个人复盘手记",
+    "容量锚",
+    "情绪锚",
+    "观察池",
+    "备选池"
+  ],
+  "weak_market_markers": [
+    "极度恐慌",
+    "冰点",
+    "低迷"
+  ],
+  "non_stock_upper_tokens": [
+    "GDP",
+    "CPI",
+    "PPI",
+    "PMI",
+    "M1",
+    "M2",
+    "ETF",
+    "AI",
+    "AIGC",
+    "TMT",
+    "PE",
+    "PB",
+    "ROE",
+    "ROA",
+    "EPS",
+    "BPS",
+    "NAV",
+    "YOY",
+    "QOQ",
+    "IPO",
+    "FED"
+  ],
+  "stock_whitelist": []
+}
