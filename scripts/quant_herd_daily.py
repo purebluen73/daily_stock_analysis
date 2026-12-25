@@ -26,6 +26,12 @@ from core.config_loader import load_runtime_config
 from core.herd_signal_loader import _normalize_signal
 from core.price_limit import DEFAULT_LIMIT_TOLERANCE_PCT, price_pattern
 from core.risk_control import _unique_json_object
+from core.ths_client import (
+    THS_HTTP_TIMEOUT,
+    fetch_a_share_prices_snapshot,
+    fetch_a_share_ticker_names,
+    get_api_key_from_env,
+)
 from core.trading_calendar import CalendarYearUnsupported, MARKET_TZ, is_cn_trading_day, is_supported_year, prev_cn_trading_days
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -77,6 +83,7 @@ _TENCENT_FIELD_FLOAT_CAP_YI = 44
 _QUOTE_FIELDS = ("code", "name", "symbol", "latest_price", "change_pct", "turnover_rate",
                  "float_cap", "turnover_amount", "volume_ratio", "price_pattern", "market")
 _TENCENT_FIELD_SOURCES = dict.fromkeys(_QUOTE_FIELDS, "tencent_qt") | {"price_pattern": "derived"}
+_THS_FIELD_SOURCES = dict.fromkeys(_QUOTE_FIELDS, "ths_fuyao") | {"price_pattern": "derived"}
 _COMPACT_TIME_FORMATS = {14: "%Y%m%d%H%M%S", 12: "%Y%m%d%H%M", 8: "%Y%m%d"}
 _QUOTE_TIME_FIELDS = ("quote_time_raw", "f124", "quote_time", "ticktime", "time", "trade_time", "update_time", "datetime")
 _CLOSE_QUOTE_START = dt.time(14, 55)
@@ -822,10 +829,156 @@ def _repair_fallback_with_partial(
     return out, {k: v for k, v in counts.items() if v > 0}
 
 
+def fetch_today_universe_ths(api_key: str) -> list[dict[str, Any]]:
+    with httpx.Client(timeout=THS_HTTP_TIMEOUT) as client:
+        name_map = fetch_a_share_ticker_names(api_key=api_key, client=client)
+        raw_items, snapshot_ts = fetch_a_share_prices_snapshot(api_key=api_key, client=client)
+
+    quote_time_raw = (
+        snapshot_ts
+        if not isinstance(snapshot_ts, bool)
+        and isinstance(snapshot_ts, (int, float))
+        and math.isfinite(snapshot_ts)
+        and snapshot_ts > 0
+        else None
+    )
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        thscode = str(item.get("thscode") or "").strip().upper()
+        raw_ticker = str(item.get("ticker") or "").strip()
+        code = raw_ticker or (thscode.split(".", 1)[0].strip() if "." in thscode else "")
+        if len(code) != 6 or not code.isascii() or not code.isdigit():
+            continue
+        suffix = thscode.split(".", 1)[1].strip() if "." in thscode else ""
+        if suffix in {"SH", "SZ", "BJ"}:
+            exchange = suffix
+        else:
+            exchange = "SH" if code.startswith(("6", "9")) else "SZ"
+        symbol = f"{exchange}{code}"
+        market = exchange if exchange in {"SH", "SZ"} else ""
+        name = name_map.get(code, "")
+        change_pct = to_float(item.get("price_change_ratio_pct"))
+        out.append(
+            {
+                "code": code,
+                "name": name,
+                "symbol": symbol,
+                "market": market,
+                "latest_price": to_float(item.get("last_price")),
+                "change_pct": change_pct,
+                "turnover_rate": 0.0,
+                "float_cap": 0.0,
+                "turnover_amount": max(to_float(item.get("turnover")) / 1e8, 0.0),
+                "volume_ratio": 0.0,
+                "price_pattern": _price_pattern(change_pct, code, name),
+                "quote_time_raw": quote_time_raw,
+                "_field_sources": _THS_FIELD_SOURCES.copy(),
+            }
+        )
+    unique = _quotes_by_code(out)
+    if len(unique) < 2500:
+        raise RuntimeError(f"ths universe too small: {len(unique)} rows")
+    return list(unique.values())
+
+
+def _merge_ths_with_tencent_repair(
+    ths_rows: list[dict[str, Any]],
+    tencent_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int], float]:
+    tmap = _quotes_by_code(tencent_rows)
+    repair_fields = ("turnover_rate", "float_cap", "volume_ratio")
+    counts = {field: 0 for field in (*repair_fields, "price_pattern", "quote_time_raw", "name")}
+    out: list[dict[str, Any]] = []
+    for row in ths_rows:
+        item = dict(row)
+        code = str(item.get("code") or "")
+        field_sources = dict(item.get("_field_sources") or _THS_FIELD_SOURCES)
+        t = tmap.get(code)
+        if t:
+            if not str(item.get("name") or "").strip() and str(t.get("name") or "").strip():
+                item["name"] = str(t["name"]).strip()
+                field_sources["name"] = "tencent_repair"
+                counts["name"] += 1
+            for field in repair_fields:
+                tv = to_float(t.get(field))
+                if tv > 0 and to_float(item.get(field)) <= 0:
+                    item[field] = tv
+                    field_sources[field] = "tencent_repair"
+                    counts[field] += 1
+            if t.get("price_pattern"):
+                item["price_pattern"] = t["price_pattern"]
+                field_sources["price_pattern"] = "tencent_repair"
+                counts["price_pattern"] += 1
+            if t.get("quote_time_raw") and not item.get("quote_time_raw"):
+                item["quote_time_raw"] = t["quote_time_raw"]
+                field_sources["quote_time_raw"] = "tencent_repair"
+                counts["quote_time_raw"] += 1
+        item["_field_sources"] = field_sources
+        out.append(item)
+    top = sorted(out, key=lambda r: float(r.get("turnover_amount", 0.0) or 0.0), reverse=True)[:300]
+    top_vr = (sum(1 for r in top if float(r.get("volume_ratio", 0.0) or 0.0) > 0) / len(top)) if top else 0.0
+    return out, {k: v for k, v in counts.items() if v > 0}, top_vr
+
+
 def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], dict[str, Any] | None, dict[str, int]]:
     attempts: list[dict[str, Any]] = []
     eastmoney_partial: dict[str, Any] | None = None
+    ths_fallback_rows: list[dict[str, Any]] = []
     sina_rows: list[dict[str, Any]] = []
+    tencent_targeted_failed = False
+
+    ths_api_key = get_api_key_from_env()
+    if ths_api_key:
+        started = time.monotonic()
+        try:
+            ths_rows = fetch_today_universe_ths(ths_api_key)
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            ths_attempt = _build_source_attempt("ths_fuyao", True, "", ths_rows, "degraded", elapsed_ms=elapsed_ms)
+            attempts.append(ths_attempt)
+            log.info("herd_ths_universe count=%d gate=%s", len(ths_rows), ths_attempt["quality_gate_passed"])
+            if ths_attempt["quality_gate_passed"]:
+                ths_fallback_rows = ths_rows
+                ths_codes = {row["code"] for row in ths_rows}
+                tx_started = time.monotonic()
+                try:
+                    tencent_rows = [
+                        row for code, row in _quotes_by_code(fetch_tencent_snapshot_from_universe(ths_rows)).items()
+                        if code in ths_codes
+                    ]
+                    tx_elapsed_ms = (time.monotonic() - tx_started) * 1000.0
+                    tx_attempt = _build_source_attempt(
+                        "tencent_qt_ths_universe", True, "", tencent_rows, "tencent", elapsed_ms=tx_elapsed_ms,
+                    )
+                    attempts.append(tx_attempt)
+                    merged, repair_counts, top_vr = _merge_ths_with_tencent_repair(ths_rows, tencent_rows)
+                    merged_attempt = _build_source_attempt(
+                        "ths_tencent_merged", True, "", merged, "degraded", elapsed_ms=elapsed_ms + tx_elapsed_ms,
+                    )
+                    merged_attempt["top300_volume_ratio_coverage"] = round(top_vr, 6)
+                    attempts.append(merged_attempt)
+                    if merged_attempt["quality_gate_passed"] and top_vr >= 0.90:
+                        log.info(
+                            "herd_source=ths_tencent_merged count=%d vr_repaired=%d top300_vr=%.3f",
+                            len(merged), repair_counts.get("volume_ratio", 0), top_vr,
+                        )
+                        return merged, "ths_tencent_merged", attempts, eastmoney_partial, repair_counts
+                    log.warning("herd_ths_merged_gate_failed top300_vr=%.3f", top_vr)
+                    ths_fallback_rows = merged
+                except Exception as exc:  # noqa: BLE001
+                    tx_elapsed_ms = (time.monotonic() - tx_started) * 1000.0
+                    err = _safe_error_text(exc).replace(ths_api_key, "[REDACTED]")
+                    attempts.append(_build_source_attempt(
+                        "tencent_qt_ths_universe", False, err, [], "tencent", elapsed_ms=tx_elapsed_ms,
+                    ))
+                    tencent_targeted_failed = True
+                    log.warning("herd_tencent_ths_targeted_failed error=%s", err)
+        except Exception as exc:  # noqa: BLE001
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            err = _safe_error_text(exc).replace(ths_api_key, "[REDACTED]")
+            attempts.append(_build_source_attempt("ths_fuyao", False, err, [], "degraded", elapsed_ms=elapsed_ms))
+            log.warning("herd_ths_universe_failed error=%s", err)
 
     started = time.monotonic()
     try:
@@ -836,45 +989,56 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
         log.info("herd_sina_universe count=%d gate=%s", len(sina_rows), attempt["quality_gate_passed"])
         if not attempt["quality_gate_passed"]:
             sina_rows = []
-        else:
-            log.info("herd_source=sina_hqnode count=%d", len(sina_rows))
-            return sina_rows, "sina_hqnode", attempts, eastmoney_partial, {}
     except Exception as exc:  # noqa: BLE001
         elapsed_ms = (time.monotonic() - started) * 1000.0
         attempts.append(_build_source_attempt("sina_hqnode", False, _safe_error_text(exc), [], "degraded", elapsed_ms=elapsed_ms))
         log.warning("herd_sina_universe_failed error=%s", _safe_error_text(exc))
 
     if sina_rows:
-        started = time.monotonic()
-        try:
-            sina_codes = {row["code"] for row in sina_rows}
-            tencent_rows = [
-                row for code, row in _quotes_by_code(fetch_tencent_snapshot_from_universe(sina_rows)).items()
-                if code in sina_codes
-            ]
-            elapsed_ms = (time.monotonic() - started) * 1000.0
-            attempt = _build_source_attempt("tencent_qt_sina_universe", True, "", tencent_rows, "tencent", elapsed_ms=elapsed_ms)
-            attempts.append(attempt)
-            coverage = len(tencent_rows) / len(sina_codes)
-            if attempt["quality_gate_passed"] and coverage >= 0.95:
-                log.info("herd_source=tencent_qt_sina_universe count=%d coverage=%.3f", len(tencent_rows), coverage)
-                return tencent_rows, "tencent_qt_sina_universe", attempts, eastmoney_partial, {}
-            merged, repair_counts, top_vr = _merge_sina_with_tencent_repair(sina_rows, tencent_rows)
-            merged_attempt = _build_source_attempt("sina_tencent_merged", True, "", merged, "degraded", elapsed_ms=elapsed_ms)
-            merged_attempt["top300_volume_ratio_coverage"] = round(top_vr, 6)
-            attempts.append(merged_attempt)
-            if merged_attempt["quality_gate_passed"] and top_vr >= 0.90:
-                log.info(
-                    "herd_source=sina_tencent_merged count=%d vr_repaired=%d top300_vr=%.3f",
-                    len(merged), repair_counts.get("volume_ratio", 0), top_vr,
-                )
-                return merged, "sina_tencent_merged", attempts, eastmoney_partial, repair_counts
-            log.warning("herd_merged_gate_failed top300_vr=%.3f coverage=%.3f", top_vr, coverage)
-            sina_rows = merged  # keep repairs for later fallbacks
-        except Exception as exc:  # noqa: BLE001
-            elapsed_ms = (time.monotonic() - started) * 1000.0
-            attempts.append(_build_source_attempt("tencent_qt_sina_universe", False, _safe_error_text(exc), [], "tencent", elapsed_ms=elapsed_ms))
-            log.warning("herd_tencent_targeted_failed error=%s", _safe_error_text(exc))
+        if not tencent_targeted_failed:
+            started = time.monotonic()
+            try:
+                sina_codes = {row["code"] for row in sina_rows}
+                tencent_rows = [
+                    row for code, row in _quotes_by_code(fetch_tencent_snapshot_from_universe(sina_rows)).items()
+                    if code in sina_codes
+                ]
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                attempt = _build_source_attempt("tencent_qt_sina_universe", True, "", tencent_rows, "tencent", elapsed_ms=elapsed_ms)
+                attempts.append(attempt)
+                coverage = len(tencent_rows) / len(sina_codes)
+                if attempt["quality_gate_passed"] and coverage >= 0.95:
+                    log.info("herd_source=tencent_qt_sina_universe count=%d coverage=%.3f", len(tencent_rows), coverage)
+                    return tencent_rows, "tencent_qt_sina_universe", attempts, eastmoney_partial, {}
+                merged, repair_counts, top_vr = _merge_sina_with_tencent_repair(sina_rows, tencent_rows)
+                merged_attempt = _build_source_attempt("sina_tencent_merged", True, "", merged, "degraded", elapsed_ms=elapsed_ms)
+                merged_attempt["top300_volume_ratio_coverage"] = round(top_vr, 6)
+                attempts.append(merged_attempt)
+                if merged_attempt["quality_gate_passed"] and top_vr >= 0.90:
+                    log.info(
+                        "herd_source=sina_tencent_merged count=%d vr_repaired=%d top300_vr=%.3f",
+                        len(merged), repair_counts.get("volume_ratio", 0), top_vr,
+                    )
+                    return merged, "sina_tencent_merged", attempts, eastmoney_partial, repair_counts
+                log.warning("herd_merged_gate_failed top300_vr=%.3f coverage=%.3f", top_vr, coverage)
+                sina_rows = merged  # keep repairs for degraded fallback
+            except Exception as exc:  # noqa: BLE001
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                attempts.append(_build_source_attempt("tencent_qt_sina_universe", False, _safe_error_text(exc), [], "tencent", elapsed_ms=elapsed_ms))
+                log.warning("herd_tencent_targeted_failed error=%s", _safe_error_text(exc))
+
+        for s in sina_rows:
+            symbol = str(s.get("symbol") or "")
+            if not s.get("market"):
+                s["market"] = "SH" if symbol.startswith("SH") else ("SZ" if symbol.startswith("SZ") else "")
+            if "_field_sources" not in s:
+                s["_field_sources"] = {key: "fallback" for key in _QUOTE_FIELDS if key in s}
+        log.warning("herd_source=sina_hqnode degraded_fallback count=%d", len(sina_rows))
+        return sina_rows, "sina_hqnode", attempts, eastmoney_partial, {}
+
+    if ths_fallback_rows:
+        log.warning("herd_source=ths_fuyao degraded_fallback count=%d", len(ths_fallback_rows))
+        return ths_fallback_rows, "ths_fuyao", attempts, eastmoney_partial, {}
 
     with httpx.Client(timeout=EASTMONEY_HTTP_TIMEOUT, headers=EASTMONEY_HEADERS) as client:
         ordered = [
@@ -2208,7 +2372,7 @@ def run_daily(snapshot_type: str = "final", force: bool = False) -> dict[str, An
             "positive_turnover_coverage": float(accepted_attempt.get("positive_turnover_coverage", 0.0) or 0.0),
             "source_attempts": source_attempts,
             "field_repair_counts": repair_counts,
-            "degraded_mode": source_name not in {"tencent_qt_generated_universe", "tencent_qt_sina_universe", "sina_tencent_merged", "eastmoney_push2delay", "eastmoney_push2_follow_redirects"},
+            "degraded_mode": source_name not in {"ths_tencent_merged", "tencent_qt_generated_universe", "tencent_qt_sina_universe", "sina_tencent_merged", "eastmoney_push2delay", "eastmoney_push2_follow_redirects"},
             "eastmoney_partial_available": bool(eastmoney_partial and eastmoney_partial.get("map")),
         }
 

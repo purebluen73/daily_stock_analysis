@@ -264,6 +264,7 @@ class HerdProperties(unittest.TestCase):
 
             with (
                 self.subTest(first=first_error, second=second_error),
+                mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": ""}, clear=False),
                 mock.patch.object(daily, "fetch_today_universe_sina", return_value=[]),
                 mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=market_rows()),
                 mock.patch.object(daily, "time", SimpleNamespace(monotonic=lambda: next(clock, 6.0))),
@@ -428,42 +429,33 @@ class HerdProperties(unittest.TestCase):
             with self.subTest(count=count, with_ratio=with_ratio):
                 tencent = [dict(row, volume_ratio=2 if i < with_ratio else 0) for i, row in enumerate(sina[:count])]
                 tencent += [stock("009999", amount=2)] * 4
-                sina_codes = {row["code"] for row in sina}
-                targeted = [row for row in tencent if row["code"] in sina_codes]
-                tencent_attempt = daily._build_source_attempt(SOURCE, True, "", targeted, "tencent")
-                merged, _, top_vr = daily._merge_sina_with_tencent_repair(sina, targeted)
-                merged_attempt = daily._build_source_attempt("sina_tencent_merged", True, "", merged, "degraded")
-                coverage = len({row["code"] for row in targeted}) / len({row["code"] for row in sina})
-                self.assertNotIn("009999", {row["code"] for row in merged})
-                if expected == SOURCE:
-                    self.assertTrue(tencent_attempt["quality_gate_passed"])
-                    self.assertGreaterEqual(coverage, 0.95)
-                elif expected == "sina_tencent_merged":
-                    self.assertTrue(not tencent_attempt["quality_gate_passed"] or coverage < 0.95)
-                    self.assertTrue(merged_attempt["quality_gate_passed"])
-                    self.assertGreaterEqual(top_vr, 0.90)
-                else:
-                    self.assertFalse(tencent_attempt["quality_gate_passed"])
-                    self.assertTrue(merged_attempt["quality_gate_passed"])
-                    self.assertLess(top_vr, 0.90)
+                with (
+                    mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": ""}, clear=False),
+                    mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
+                    mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent),
+                    mock.patch.object(daily.httpx, "Client", side_effect=AssertionError("Eastmoney should not be called when Sina passes gate")),
+                    mock.patch.object(daily.log, "warning"),
+                ):
+                    rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
+                self.assertEqual(source, expected)
+                self.assertNotIn("009999", {row["code"] for row in rows})
+                self.assertTrue(any(a["source"] == expected and a["quality_gate_passed"] for a in attempts))
 
-    def test_pt13_sina_gate_short_circuits_before_tencent_or_eastmoney(self):
+    def test_pt13_sina_degraded_returns_before_eastmoney_when_tencent_fails(self):
         sina = market_rows(3200, ratio=0)
         with (
+            mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": ""}, clear=False),
             mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
-            mock.patch.object(
-                daily,
-                "fetch_tencent_snapshot_from_universe",
-                side_effect=AssertionError("Tencent should not be called after Sina gate"),
-            ),
+            mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", side_effect=RuntimeError("tencent down")),
             mock.patch.object(daily.httpx, "Client", side_effect=AssertionError("Eastmoney should not be called after Sina gate")),
             mock.patch.object(daily.log, "warning"),
         ):
             rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
         self.assertEqual(source, "sina_hqnode")
         self.assertEqual(len(rows), 3200)
-        self.assertEqual([a["source"] for a in attempts], ["sina_hqnode"])
+        self.assertEqual([a["source"] for a in attempts], ["sina_hqnode", "tencent_qt_sina_universe"])
         self.assertTrue(attempts[0]["quality_gate_passed"])
+        self.assertFalse(attempts[1]["ok"])
 
     def test_pt14_sina_gate_failure_keeps_eastmoney_then_generated_tencent_fallback(self):
         sina = market_rows(3200, ratio=0)
@@ -471,6 +463,7 @@ class HerdProperties(unittest.TestCase):
             row["turnover_amount"] = 0.0
         tencent = market_rows(3040, ratio=3)
         with (
+            mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": ""}, clear=False),
             mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
             mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent),
             mock.patch.object(daily, "_fetch_eastmoney_from_url", return_value=([], None)),
@@ -485,6 +478,111 @@ class HerdProperties(unittest.TestCase):
         self.assertEqual(attempts[1]["source"], "eastmoney_push2delay")
         self.assertEqual(attempts[2]["source"], "eastmoney_push2_follow_redirects")
         self.assertTrue(attempts[-1]["quality_gate_passed"])
+
+    def test_pt15_ths_with_tencent_returns_ths_tencent_merged_without_sina_or_eastmoney(self):
+        ths_rows = [
+            dict(stock(f"{i + 1:06d}", amount=2.0, cap=0.0, rate=0.0, ratio=0.0, stamp=1798167397000), _field_sources=daily._THS_FIELD_SOURCES.copy())
+            for i in range(3200)
+        ]
+        tencent_rows = [
+            stock(f"{i + 1:06d}", amount=2.1, cap=320.0, rate=15.0, ratio=2.4 if i < 295 else 0.0, stamp=CURRENT_QUOTE)
+            for i in range(3200)
+        ]
+        with (
+            mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": "sk-fuyao-test-key"}, clear=False),
+            mock.patch.object(daily, "fetch_today_universe_ths", return_value=ths_rows) as ths_fetch,
+            mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent_rows),
+            mock.patch.object(daily, "fetch_today_universe_sina", side_effect=AssertionError("Sina should not be called")),
+            mock.patch.object(daily.httpx, "Client", side_effect=AssertionError("Eastmoney should not be called")),
+        ):
+            rows, source, attempts, _, repair_counts = daily.fetch_market_snapshot_with_fallback()
+        ths_fetch.assert_called_once_with("sk-fuyao-test-key")
+        self.assertEqual(source, "ths_tencent_merged")
+        self.assertEqual(len(rows), 3200)
+        self.assertEqual(rows[0]["turnover_amount"], 2.0)
+        self.assertEqual(rows[0]["turnover_rate"], 15.0)
+        self.assertEqual(rows[0]["float_cap"], 320.0)
+        self.assertEqual(rows[0]["volume_ratio"], 2.4)
+        self.assertEqual(rows[0]["_field_sources"]["volume_ratio"], "tencent_repair")
+        self.assertEqual(repair_counts["turnover_rate"], 3200)
+        self.assertEqual(repair_counts["float_cap"], 3200)
+        self.assertEqual(repair_counts["volume_ratio"], 295)
+        self.assertEqual([a["source"] for a in attempts], ["ths_fuyao", "tencent_qt_ths_universe", "ths_tencent_merged"])
+        self.assertGreaterEqual(attempts[-1]["top300_volume_ratio_coverage"], 0.90)
+        self.assertTrue(attempts[-1]["quality_gate_passed"])
+
+        with TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            fake_signal = tmp / "quant_herd_signal.json"
+            fake_state = tmp / "quant_herd_state.json"
+            fake_lock = tmp / ".quant_herd.lock"
+            fake_hs300 = tmp / "hs300.json"
+            fake_memory = tmp / "stock_memory.json"
+            fake_hs300.write_text("[]", encoding="utf-8")
+            with (
+                mock.patch.multiple(daily, DATA_DIR=tmp, SIGNAL_PATH=fake_signal, STATE_PATH=fake_state,
+                                    LOCK_PATH=fake_lock, HS300_CACHE_PATH=fake_hs300, MEMORY_PATH=fake_memory),
+                mock.patch.object(daily, "load_runtime_config", return_value={}),
+                mock.patch.dict(os.environ, {"NO_NOTIFY": "1"}, clear=False),
+                mock.patch.object(dt, "datetime", MarketClock),
+                mock.patch.object(daily, "fetch_market_snapshot_with_fallback",
+                                  return_value=(rows, "ths_tencent_merged", attempts, None, repair_counts)),
+            ):
+                result = daily.run_daily(snapshot_type="preview")
+            self.assertFalse(result["data_quality"]["degraded_mode"])
+            self.assertEqual(result["data_quality"]["accepted_source"], "ths_tencent_merged")
+
+    def test_pt16_ths_failure_does_not_block_and_never_leaks_key(self):
+        sentinel = "sk-fuyao-secret-sentinel-abc123"
+        sina = market_rows(3200, ratio=0)
+        tencent = market_rows(3200, ratio=2.0)
+        with (
+            mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": sentinel}, clear=False),
+            mock.patch.object(daily, "fetch_today_universe_ths", side_effect=RuntimeError(f"auth failed for {sentinel}")),
+            mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
+            mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent),
+            mock.patch.object(daily.httpx, "Client", side_effect=AssertionError("Eastmoney should not be called")),
+            mock.patch.object(daily.log, "warning"),
+        ):
+            rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
+        self.assertEqual(source, SOURCE)
+        self.assertEqual(len(rows), 3200)
+        self.assertEqual(attempts[0]["source"], "ths_fuyao")
+        self.assertFalse(attempts[0]["ok"])
+        for att in attempts:
+            self.assertNotIn(sentinel, str(att.get("error", "")))
+
+    def test_pt17_ths_standalone_rescues_when_tencent_and_sina_fail(self):
+        ths_rows = [
+            dict(stock(f"{i + 1:06d}", amount=2.0, cap=0.0, rate=0.0, ratio=0.0, stamp=1798167397000), _field_sources=daily._THS_FIELD_SOURCES.copy())
+            for i in range(3200)
+        ]
+        with (
+            mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": "sk-fuyao-test-key"}, clear=False),
+            mock.patch.object(daily, "fetch_today_universe_ths", return_value=ths_rows),
+            mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", side_effect=RuntimeError("tencent down")),
+            mock.patch.object(daily, "fetch_today_universe_sina", side_effect=RuntimeError("sina down")),
+            mock.patch.object(daily.httpx, "Client", side_effect=AssertionError("Eastmoney should not be called")),
+            mock.patch.object(daily.log, "warning"),
+        ):
+            rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
+        self.assertEqual(source, "ths_fuyao")
+        self.assertEqual(len(rows), 3200)
+        self.assertEqual([a["source"] for a in attempts], ["ths_fuyao", "tencent_qt_ths_universe", "sina_hqnode"])
+
+    def test_pt18_ths_skipped_when_env_unset(self):
+        sina = market_rows(3200, ratio=0)
+        tencent = market_rows(3200, ratio=2.0)
+        with (
+            mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": ""}, clear=False),
+            mock.patch.object(daily, "fetch_today_universe_ths", side_effect=AssertionError("THS should not be called")),
+            mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
+            mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent),
+            mock.patch.object(daily.httpx, "Client", side_effect=AssertionError("Eastmoney should not be called")),
+        ):
+            _, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
+        self.assertEqual(source, SOURCE)
+        self.assertFalse(any(a["source"] == "ths_fuyao" for a in attempts))
 
     def test_pt13_repairs_preserve_zero_and_match_code_despite_names(self):
         base = dict(stock("000001", ratio=0, change=0, stamp=OLD_QUOTE), name="Shared")
