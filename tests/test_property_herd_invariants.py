@@ -275,6 +275,8 @@ class HerdProperties(unittest.TestCase):
             self.assertEqual(len(rows), 3000)
             self.assertEqual(hosts[:2], ["push2delay.eastmoney.com", "push2.eastmoney.com"])
             self.assertTrue(all(a["elapsed_ms"] >= 0 for a in attempts))
+            self.assertEqual(attempts[0]["source"], "sina_hqnode")
+            self.assertFalse(attempts[0]["quality_gate_passed"])
             self.assertFalse(attempts[1]["quality_gate_passed"])
             self.assertEqual(attempts[1]["error"], "offline fixture" if first_error != "empty" else "")
             self.assertTrue(attempts[-1]["quality_gate_passed"])
@@ -426,17 +428,63 @@ class HerdProperties(unittest.TestCase):
             with self.subTest(count=count, with_ratio=with_ratio):
                 tencent = [dict(row, volume_ratio=2 if i < with_ratio else 0) for i, row in enumerate(sina[:count])]
                 tencent += [stock("009999", amount=2)] * 4
-                with (
-                    mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
-                    mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent),
-                    mock.patch.object(daily, "_fetch_eastmoney_from_url", return_value=([], None)),
-                    mock.patch.object(daily.httpx, "Client"),
-                    mock.patch.object(daily.log, "warning"),
-                ):
-                    rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
-                self.assertEqual(source, expected)
-                self.assertNotIn("009999", {row["code"] for row in rows})
-                self.assertTrue(any(a["source"] == expected and a["quality_gate_passed"] for a in attempts))
+                sina_codes = {row["code"] for row in sina}
+                targeted = [row for row in tencent if row["code"] in sina_codes]
+                tencent_attempt = daily._build_source_attempt(SOURCE, True, "", targeted, "tencent")
+                merged, _, top_vr = daily._merge_sina_with_tencent_repair(sina, targeted)
+                merged_attempt = daily._build_source_attempt("sina_tencent_merged", True, "", merged, "degraded")
+                coverage = len({row["code"] for row in targeted}) / len({row["code"] for row in sina})
+                self.assertNotIn("009999", {row["code"] for row in merged})
+                if expected == SOURCE:
+                    self.assertTrue(tencent_attempt["quality_gate_passed"])
+                    self.assertGreaterEqual(coverage, 0.95)
+                elif expected == "sina_tencent_merged":
+                    self.assertTrue(not tencent_attempt["quality_gate_passed"] or coverage < 0.95)
+                    self.assertTrue(merged_attempt["quality_gate_passed"])
+                    self.assertGreaterEqual(top_vr, 0.90)
+                else:
+                    self.assertFalse(tencent_attempt["quality_gate_passed"])
+                    self.assertTrue(merged_attempt["quality_gate_passed"])
+                    self.assertLess(top_vr, 0.90)
+
+    def test_pt13_sina_gate_short_circuits_before_tencent_or_eastmoney(self):
+        sina = market_rows(3200, ratio=0)
+        with (
+            mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
+            mock.patch.object(
+                daily,
+                "fetch_tencent_snapshot_from_universe",
+                side_effect=AssertionError("Tencent should not be called after Sina gate"),
+            ),
+            mock.patch.object(daily.httpx, "Client", side_effect=AssertionError("Eastmoney should not be called after Sina gate")),
+            mock.patch.object(daily.log, "warning"),
+        ):
+            rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
+        self.assertEqual(source, "sina_hqnode")
+        self.assertEqual(len(rows), 3200)
+        self.assertEqual([a["source"] for a in attempts], ["sina_hqnode"])
+        self.assertTrue(attempts[0]["quality_gate_passed"])
+
+    def test_pt14_sina_gate_failure_keeps_eastmoney_then_generated_tencent_fallback(self):
+        sina = market_rows(3200, ratio=0)
+        for row in sina:
+            row["turnover_amount"] = 0.0
+        tencent = market_rows(3040, ratio=3)
+        with (
+            mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
+            mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent),
+            mock.patch.object(daily, "_fetch_eastmoney_from_url", return_value=([], None)),
+            mock.patch.object(daily.httpx, "Client") as client,
+            mock.patch.object(daily.log, "warning"),
+        ):
+            client.return_value.__enter__.return_value = object()
+            rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
+        self.assertEqual(source, "tencent_qt_generated_universe")
+        self.assertEqual(len(rows), 3040)
+        self.assertFalse(attempts[0]["quality_gate_passed"])
+        self.assertEqual(attempts[1]["source"], "eastmoney_push2delay")
+        self.assertEqual(attempts[2]["source"], "eastmoney_push2_follow_redirects")
+        self.assertTrue(attempts[-1]["quality_gate_passed"])
 
     def test_pt13_repairs_preserve_zero_and_match_code_despite_names(self):
         base = dict(stock("000001", ratio=0, change=0, stamp=OLD_QUOTE), name="Shared")

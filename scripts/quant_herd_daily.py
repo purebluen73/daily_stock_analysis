@@ -836,6 +836,9 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
         log.info("herd_sina_universe count=%d gate=%s", len(sina_rows), attempt["quality_gate_passed"])
         if not attempt["quality_gate_passed"]:
             sina_rows = []
+        else:
+            log.info("herd_source=sina_hqnode count=%d", len(sina_rows))
+            return sina_rows, "sina_hqnode", attempts, eastmoney_partial, {}
     except Exception as exc:  # noqa: BLE001
         elapsed_ms = (time.monotonic() - started) * 1000.0
         attempts.append(_build_source_attempt("sina_hqnode", False, _safe_error_text(exc), [], "degraded", elapsed_ms=elapsed_ms))
