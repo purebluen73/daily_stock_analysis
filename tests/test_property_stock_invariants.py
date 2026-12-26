@@ -38,13 +38,13 @@ REPORT_TEXT = {
     "reason": "放量站稳才有延续",
     "main_force_analysis": "持续承接",
     "vpa_analysis": "缩量锁筹",
-    "support_resistance_analysis": "回踩{support_price}后观察",
+    "support_resistance_analysis": "回踩支撑后观察",
     "trade_style": "🦅空中加油",
     "final_decision": "BUY",
     "scenarios": {
-        "primary": "放量站稳{breakout_confirm_price}",
-        "secondary": "弱开{weak_open_pct}后收回{reclaim_price}",
-        "circuit_breaker": "跌破{stop_loss_price}失效",
+        "primary": "放量站稳确认价",
+        "secondary": "弱开后收回确认价",
+        "circuit_breaker": "跌破防守价失效",
     },
 }
 
@@ -227,8 +227,11 @@ class FusionProperties(unittest.TestCase):
                     quant = {"current_price": price, "is_demon": True,
                              "semantic_tags": {"stop_loss_price": price + .7}}
                     history = _history(price, price, .05)
-                    self._model_answer(dict(REPORT_TEXT, stop_loss_price=999, next_day_stop_loss_price=999))
                     thresholds = self.strategy._build_dynamic_thresholds(code, name, quant, history)
+                    rendered = llm_strategy.format_price_anchor(thresholds["stop_loss_price"])
+                    scenarios = dict(REPORT_TEXT["scenarios"], circuit_breaker=f"跌破{rendered}失效")
+                    self._model_answer(dict(REPORT_TEXT, scenarios=scenarios, stop_loss_price=999,
+                                            next_day_stop_loss_price=999))
                     result = self.strategy.analyze(code, name, quant, history, "", [])
                     self.assertEqual(result["final_decision"], "BUY")
                     self.assertEqual(result["stop_loss_price"], thresholds["stop_loss_price"])
@@ -238,7 +241,6 @@ class FusionProperties(unittest.TestCase):
                     low, _ = _band(price, limit)
                     if 0 < low < price:
                         self.assertLessEqual(low, result["stop_loss_price"])
-                    rendered = llm_strategy.format_price_anchor(result["stop_loss_price"])
                     self.assertLess(float(rendered), price)
                     self.assertIn(rendered, result["scenarios"]["circuit_breaker"])
 
@@ -255,7 +257,7 @@ class FusionProperties(unittest.TestCase):
                                 entry_price=proposed, stop_loss_price=proposed, reclaim_price=1e12,
                                 breakout_confirm_price=1e12, next_day_stop_loss_price=1e12,
                                 next_day_chase_price=proposed, today_stop_loss_price=proposed,
-                                next_day_resistance_price=proposed, dynamic_thresholds={
+                                next_day_resistance_price=proposed, resistance_price=proposed, dynamic_thresholds={
                                     "reclaim_price": 1e12, "breakout_confirm_price": 1e12, "stop_loss_price": -1,
                                     "weak_open_pct": -100, "panic_gap_pct": 999, "board_limit_pct": 999,
                                 })
@@ -271,7 +273,7 @@ class FusionProperties(unittest.TestCase):
                     self.assertEqual(result["final_decision"], "BUY")
                     self.assertEqual(result["target_price"], min(max(round(proposed, 2), tomorrow[0]), tomorrow[1]))
                     for anchor in ("entry_price", "next_day_chase_price", "next_day_resistance_price",
-                                   "reclaim_price", "breakout_confirm_price"):
+                                   "reclaim_price", "breakout_confirm_price", "resistance_price"):
                         self.assertLessEqual(tomorrow[0], result[anchor])
                         self.assertLessEqual(result[anchor], tomorrow[1])
                     self.assertLessEqual(today[0], result["today_target_price"])

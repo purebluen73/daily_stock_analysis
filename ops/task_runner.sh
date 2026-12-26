@@ -9,6 +9,11 @@ set -u
 
 BASE_DIR="$(CDPATH= cd -- "${STOCK_BASE_DIR:-$(dirname "$0")/..}" && pwd -P)" || exit 1
 cd "${BASE_DIR}" || exit 1
+if [ -r /etc/daily-stock-analysis.env ]; then
+  set -a
+  . /etc/daily-stock-analysis.env
+  set +a
+fi
 export STOCK_BASE_DIR="${BASE_DIR}"
 PY_BIN="${PYTHON:-${BASE_DIR}/venv/bin/python3}"
 if [ -z "${PYTHON:-}" ] && [ ! -x "${PY_BIN}" ]; then

@@ -15,16 +15,6 @@ log() {
 
 log "=== Health check start ==="
 
-# Portable port check: prefer nc, fall back to bash /dev/tcp
-check_port() {
-    local port=$1
-    if command -v nc >/dev/null 2>&1; then
-        nc -z 127.0.0.1 "$port" 2>/dev/null
-    else
-        (echo >/dev/tcp/127.0.0.1/"$port") 2>/dev/null
-    fi
-}
-
 # Match the exact interpreter and absolute script used by task_runner.py.
 task_pids() {
     ps -ww -eo pid=,args= | awk -v cmd="$PY_BIN $BASE_DIR/$1" '
@@ -72,31 +62,35 @@ else
     log "OK tg-bot.service active"
 fi
 
-# 3. Check Docker cli-proxy-api (three-stage: docker state + port + HTTP)
-container_state=$(docker inspect --format '{{.State.Status}}' cli-proxy-api 2>/dev/null || echo "missing")
-port_open=0
-check_port 8317 && port_open=1
-http_code=$(curl -s --max-time 2 -o /dev/null -w "%{http_code}" http://127.0.0.1:8317/ 2>/dev/null || echo "000")
-http_ok=0
-[ "$http_code" != "000" ] && [ -n "$http_code" ] && http_ok=1
+# 3. Check Docker cli-proxy-api and the configured HTTP listener.
+probe_cliproxy() {
+    local code
+    if code=$(curl -s --max-time 2 -o /dev/null -w "%{http_code}" "$CLIPROXY_HEALTH_URL" 2>/dev/null); then
+        printf '%s\n' "$code"
+    else
+        printf '000\n'
+    fi
+}
 
-if [ "$container_state" = "running" ] && [ "$port_open" = "1" ] && [ "$http_ok" = "1" ]; then
-    log "OK cli-proxy-api running, port up, HTTP responding (code=$http_code)"
+CLIPROXY_HEALTH_URL="${CLIPROXY_HEALTH_URL:-http://127.0.0.1:18317/v1/models}"
+container_state=$(docker inspect --format '{{.State.Status}}' cli-proxy-api 2>/dev/null || echo "missing")
+http_code=$(probe_cliproxy)
+
+if [ "$container_state" = "running" ] && [ "$http_code" != "000" ]; then
+    log "OK cli-proxy-api running, HTTP responding (code=$http_code)"
 else
-    log "RESTART cli-proxy-api (state=$container_state port_open=$port_open http_ok=$http_ok)"
+    log "RESTART cli-proxy-api (state=$container_state http=$http_code)"
     if [ "$container_state" = "missing" ]; then
         log "FAIL container cli-proxy-api not found — manual check required"
     else
         docker restart cli-proxy-api
         sleep 5
         new_state=$(docker inspect --format '{{.State.Status}}' cli-proxy-api 2>/dev/null || echo "missing")
-        check_port 8317 && new_port=1 || new_port=0
-        new_http=$(curl -s --max-time 2 -o /dev/null -w "%{http_code}" http://127.0.0.1:8317/ 2>/dev/null || echo "000")
-        new_http_ok=0; [ "$new_http" != "000" ] && [ -n "$new_http" ] && new_http_ok=1
-        if [ "$new_state" = "running" ] && [ "$new_port" = "1" ] && [ "$new_http_ok" = "1" ]; then
+        new_http=$(probe_cliproxy)
+        if [ "$new_state" = "running" ] && [ "$new_http" != "000" ]; then
             log "OK cli-proxy-api restarted (state=$new_state http=$new_http)"
         else
-            log "FAIL cli-proxy-api still unhealthy (state=$new_state port=$new_port http=$new_http)"
+            log "FAIL cli-proxy-api still unhealthy (state=$new_state http=$new_http)"
         fi
     fi
 fi

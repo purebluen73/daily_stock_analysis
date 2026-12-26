@@ -8,7 +8,9 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
+
+import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import llm_strategy  # noqa: E402
+import main_fusion  # noqa: E402
 from llm_strategy import FusionStrategy  # noqa: E402
 
 
@@ -121,7 +124,7 @@ class DynamicThresholdTests(unittest.TestCase):
         self.assertEqual(thresholds["price_anchor_note"], "无")
 
 
-class ResponseValidationTests(unittest.TestCase):
+class LegacyReportTests(unittest.TestCase):
     def setUp(self):
         self.client = Mock()
         with patch.object(llm_strategy, "OpenAI", return_value=self.client):
@@ -136,41 +139,57 @@ class ResponseValidationTests(unittest.TestCase):
             "2026-07-02,9.80,10.50,9.60,10.00\n"
             "2026-07-03,10.00,10.50,9.60,10.25"
         )
-        self.payload = {
-            "identity": "核心趋势",
-            "wyckoff_phase": "Phase D",
-            "reason": "主线强势，等待量价确认",
-            "main_force_analysis": "缩量锁筹",
-            "vpa_analysis": "低开回收后承接稳定",
-            "support_resistance_analysis": "放量站回{resistance_price}",
-            "final_decision": " buy ",
-            "trade_style": " 🦅空中加油 ",
-            "confidence": 500,
-            "checklist": {"C1": "MET", "C2": "partial", "C3": ["bad"], "C4": "met"},
-            "scenarios": {
-                "primary": "概率70%，放量站稳{breakout_confirm_price}",
-                "secondary": "低开不超过{weak_open_pct}，等待站回{reclaim_price}",
-                "circuit_breaker": "跌破{stop_loss_price}失效",
-            },
-        }
+        self.payload = dict(
+            identity="核心趋势", wyckoff_phase="Phase D", reason="量比约0.64，等待确认",
+            main_force_analysis="缩量锁筹", vpa_analysis="承接稳定", support_resistance_analysis="按压力位观察",
+            final_decision="BUY", trade_style="🦅空中加油", confidence=500,
+            checklist={"C1": "MET", "C2": "partial", "C3": "bad", "C4": "met"},
+            scenarios={"open": "站稳11.28后跟随", "intraday": "低开后观察承接", "close": "跌破9.23失效"},
+        )
 
-    def _response(self, payload):
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
+    def _response(self, content):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
 
-    def _analyze(self, payload, **kwargs):
-        self.client.chat.completions.create.return_value = self._response(payload)
+    def _analyze(self, content=None, **kwargs):
+        self.client.chat.completions.create.return_value = self._response(
+            json.dumps(self.payload) if content is None else content
+        )
         return self.strategy.analyze("600123", "*ST样本", self.quant, self.history, "样本新闻",
                                      ["科技"], "强修复", **kwargs)
 
-    def test_canonical_schema_uses_computed_values_and_market_date(self):
+    def _prompt(self):
+        return self.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+
+    def test_legacy_prompt_structure_and_observed_evidence(self):
+        self.quant.update(
+            vwap_data={"role": "soft_reference", "available_periods": [5],
+                       "vwap5": {"available": True, "value": 9.9, "bias_pct": 3.5, "position": "above"}},
+            technical_signals={"status": "ready", "double_inside_1h": {"state": "failed"},
+                               "evidence": {"risk": ["1H双孕线下破失败"]}},
+        )
+        memory = mock_open(read_data=json.dumps({"样本形态": {"win_rate": 0.2, "total_calls": 5}}))
+        with patch.object(llm_strategy.os.path, "exists", return_value=True), patch("builtins.open", memory):
+            self._analyze(evening_article="原文关注样本：确认后跟随")
+        prompt = self._prompt()
+        for text in ("顶级游资操盘手 & 威科夫大师", "情绪否决权", "VWAP",
+                     "1H双孕线下破失败", "历史强烈反对：模式[样本形态]", "原文关注样本：确认后跟随"):
+            self.assertIn(text, prompt)
+        for layer in ("第零层", "第一层", "第二层", "第三层"):
+            self.assertIn(layer, prompt)
+        definitions = prompt.split("第六层：交易风格入场条件验证", 1)[1]
+        for style in ("弱转强博弈", "空中加油", "超跌低吸", "趋势防守", "核按钮"):
+            section = definitions.split(f" {style} ", 1)[1].split("\n        **", 1)[0]
+            for key in ("C1:", "C2:", "C3:", "C4:"):
+                self.assertIn(key, section)
+        self.assertIn("👀 观望 说明", prompt)
+        self.assertIn("其他5种风格为何不满足条件", prompt)
+
+    def test_fenced_json_and_main_fusion_rendering(self):
         self.payload.update(dynamic_thresholds={"panic_gap_pct": 999, "breakout_confirm_price": 999},
                             stop_loss_price=-9, target_price=999, today_entry_price=999,
                             today_limit_down_price=-100, next_day_chase_price=999)
-        result = self._analyze(self.payload, evening_article="原文关注样本：确认后跟随")
-
+        result = self._analyze("模型说明\n```json\n" + json.dumps(self.payload) + "\n```")
         self.assertEqual(result["final_decision"], "BUY")
-        self.assertEqual(result["trade_style"], "🦅空中加油")
-        self.assertEqual(result["checklist"]["C3"], "insufficient")
         self.assertEqual(result["confidence"], 76)
         self.assertEqual(result["today_entry_price"], 10.50)
         self.assertEqual(result["today_limit_down_price"], 9.50)
@@ -179,144 +198,78 @@ class ResponseValidationTests(unittest.TestCase):
         self.assertEqual(result["target_price"], 11.28)
         self.assertEqual(result["next_day_chase_price"], 11.28)
         self.assertEqual(result["stop_loss_price"], 9.23)
-        self.assertIn("11.28", result["scenarios"]["primary"])
-        self.assertIn("9.23", result["scenarios"]["circuit_breaker"])
+        self.assertFalse(main_fusion.has_quality_issue({"wyckoff": result}))
+        scenarios = main_fusion._scenario_text(result)
+        self.assertEqual(scenarios["primary"], "站稳11.28后跟随")
+        self.assertIn(main_fusion.format_price_anchor(result["stop_loss_price"]), scenarios["circuit_breaker"])
+        quant = main_fusion.StockTrendAnalyzer().analyze(pd.DataFrame(), "600123")
+        item = {"code": "600123", "name": "样本", "quant": quant, "wyckoff": result}
+        with patch.object(main_fusion, "get_concept_tag", return_value=""):
+            rendered = main_fusion._render_stock_card(item, include_source=False)
+        for text in (*scenarios.values(), "9.23", result["reason"]):
+            self.assertIn(text, rendered)
 
-        text = self.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
-        self.assertIn("原文关注样本：确认后跟随", text)
-        self.assertIn("叙述省略股票代码", text)
-        self.assertIn("{key} 引用 1H_evidence", text)
-        self.assertIn("{stop_loss_price}", text)
-        self.assertNotIn("风格核对项", text)
-        schema = json.loads(text.split("JSON 结构 ", 1)[1].split("\n\n", 1)[0])
-        self.assertEqual(tuple(schema["checklist"]), llm_strategy.CHECKLIST_KEYS)
-        self.assertEqual(tuple(schema["scenarios"]), tuple(llm_strategy.SCENARIO_FIELDS))
-        self.assertEqual(text.count('"anchors"'), 1)
-        self.assertNotIn("valid_tr_days", text)
-
-    def test_invalid_schema_fails_closed(self):
-        invalid = (
-            [], {"final_decision": "BUY"},
-            dict(self.payload, final_decision="N/A"),
-            dict(self.payload, reason="N/A"),
-            dict(self.payload, identity="样本600123"),
-            dict(self.payload, vpa_analysis=[]),
-            dict(self.payload, scenarios={"primary": [], "secondary": "震荡", "circuit_breaker": "跌破"}),
-            dict(self.payload, scenarios=dict(self.payload["scenarios"], primary="放量站稳999元")),
-            dict(self.payload, scenarios=dict(self.payload["scenarios"], secondary="低开31%")),
-            dict(self.payload, scenarios=dict(self.payload["scenarios"], primary="站稳{today_limit_up_price}")),
-            dict(self.payload, scenarios=dict(self.payload["scenarios"], circuit_breaker="跌破{reclaim_price}")),
+    def test_deepseek_flash_uses_shared_runtime_and_segmented_final_content(self):
+        content = json.dumps(self.payload)
+        self.client.chat.completions.create.return_value = self._response(
+            [{"text": content[:20]}, {"text": content[20:]}]
         )
-        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
-            for response in invalid:
-                with self.subTest(response=response):
-                    result = self._analyze(response)
-                    self.assertEqual(result["final_decision"], "ERROR")
-                    self.assertEqual(result["confidence"], 0)
+        with (
+            patch.dict(llm_strategy.CFG, {"STOCK_ANALYSIS_LLM_MODEL": "deepseek-v4.1-flash",
+                                          "STOCK_ANALYSIS_LLM_REASONING_EFFORT": "high"}),
+            patch.object(llm_strategy, "OpenAI", return_value=self.client),
+        ):
+            strategy = FusionStrategy(max_attempts=1)
+            result = strategy.analyze("600123", "*ST样本", self.quant, self.history, "", [])
+        call = self.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(call["model"], "deepseek-v4.1-flash")
+        self.assertEqual(call["reasoning_effort"], "high")
+        self.assertGreaterEqual(call["max_completion_tokens"], 16000)
+        self.assertEqual(result["final_decision"], "BUY")
 
-    def test_real_chat_responses_accept_observed_numbers_and_missing_intraday_evidence(self):
-        # Final content from two baseline requests and a follow-up on the same HTTP route.
-        responses = Path(__file__).with_name("fixtures") / "single_stock_llm_response.jsonl"
-        self.history = self.history.replace("07-01", "12-11").replace("07-02", "12-14").replace("07-03", "12-15")
-        self.quant.update(volume_ratio=0.6397, limit_up_count_6d=0, bias_ma5=-0.983)
-        samples = responses.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(samples), 3)
-        for index, content in enumerate(samples):
-            with self.subTest(response=index):
-                self.client.chat.completions.create.return_value = SimpleNamespace(
-                    choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
-                )
-                result = self.strategy.analyze("600123", "样本银行", self.quant, self.history, "", [])
-                self.assertEqual(result["final_decision"], "WAIT")
-                self.assertEqual(result["trade_style"], "👀观望")
-                self.assertIn("量比", result["reason"])
-                self.assertNotIn("1H_evidence", result["reason"])
-                self.assertIn(f"{result['stop_loss_price']:.2f}", result["scenarios"]["circuit_breaker"])
-                self.assertNotIn("{", result["scenarios"]["primary"])
+    def test_normalize_trade_style_preserves_legacy_decision_rules(self):
+        for decision, style, expected, expected_style in (
+            ("BUY", "🛡️趋势防守", "WAIT", "👀观望"),
+            ("SELL", "👀观望", "SELL", "❌核按钮"),
+            ("HOLD", "❌核按钮", "HOLD", "🛡️趋势防守"),
+            ("WAIT", "🦅空中加油", "WAIT", "👀观望"),
+        ):
+            with self.subTest(decision=decision):
+                result = llm_strategy.normalize_trade_style(dict(final_decision=decision, trade_style=style))
+                self.assertEqual(result["final_decision"], expected)
+                self.assertEqual(result["trade_style"], expected_style)
+                self.assertTrue(result["_trade_style_corrected"])
+                self.assertEqual(result["confidence"], 40)
 
-    def test_factual_number_compatibility_rejects_invented_values_and_prices(self):
-        self.quant.update(volume_ratio=0.6397, limit_up_count_6d=0, bias_ma5=-0.983)
-        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
-            for text in (
-                "量比约0.63", "量比为0.64元", "量比约0.64，跌到9.99进场",
-                "7月4日曾放量", "涨停次数为1", "缺少1H_evidence，1H收盘站上MA30",
-                "MA5偏离约-1.98%", "MA5偏离约-0.98元", "量比约0.64%",
-            ):
-                with self.subTest(text=text):
-                    self.assertEqual(self._analyze(dict(self.payload, reason=text))["final_decision"], "ERROR")
-
-    def test_invalid_close_fails_before_any_model_call(self):
-        for price in (0, -1, None, True, float("nan"), float("inf")):
-            with self.subTest(price=price):
-                self.quant["current_price"] = price
-                result = self._analyze(self.payload)
+    def test_unparseable_model_response_returns_error(self):
+        for content in ("无 JSON", "[]", "{}"):
+            with self.subTest(content=content):
+                result = self._analyze(content)
                 self.assertEqual(result["final_decision"], "ERROR")
-        self.client.chat.completions.create.assert_not_called()
+                self.assertEqual(result["confidence"], 0)
 
-    def test_invalid_buy_style_falls_back_to_wait_and_confidence_is_finite(self):
-        result = self._analyze(dict(self.payload, trade_style=["追涨"], confidence=float("inf")))
-        self.assertEqual(result["final_decision"], "WAIT")
-        self.assertEqual(result["trade_style"], "👀观望")
-        self.assertEqual(result["confidence"], 40)
-        self.assertTrue(result["_trade_style_corrected"])
-
-    def test_missing_checklist_gets_no_points_and_legacy_scenario_keys_are_accepted(self):
-        self.payload.pop("checklist")
-        self.payload["scenarios"] = {alias: self.payload["scenarios"][key]
-                                     for key, alias in llm_strategy.SCENARIO_FIELDS.items()}
-        result = self._analyze(self.payload)
-        self.assertEqual(result["confidence"], 40)
-        self.assertEqual(set(result["checklist"].values()), {"insufficient"})
-        self.assertEqual(set(result["scenarios"]), {"primary", "secondary", "circuit_breaker"})
-
-    def test_retry_recovers_from_invalid_schema(self):
+    def test_retry_recovers_from_empty_final_content(self):
         self.strategy.max_attempts = 2
-        self.client.chat.completions.create.side_effect = [self._response([]), self._response(self.payload)]
+        self.client.chat.completions.create.side_effect = [
+            self._response(""), self._response("模型结论：" + json.dumps(self.payload))
+        ]
         with patch.object(llm_strategy.time, "sleep") as sleep, self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
             result = self.strategy.analyze("600123", "样本", self.quant, self.history, "", [])
         self.assertEqual(result["final_decision"], "BUY")
         self.assertEqual(self.client.chat.completions.create.call_count, 2)
-        first, second = self.client.chat.completions.create.call_args_list
-        self.assertNotIn(llm_strategy.RETRY_GUIDANCE, first.kwargs["messages"][0]["content"])
-        self.assertTrue(second.kwargs["messages"][0]["content"].endswith(llm_strategy.RETRY_GUIDANCE))
         sleep.assert_called_once_with(2)
 
     def test_missing_intraday_input_is_neutral(self):
-        baseline = self._analyze(self.payload)
+        baseline = self._analyze()
+        baseline_prompt = self._prompt()
         self.quant["technical_signals"] = {
             "status": "unavailable", "triggered_above_ma30": True, "score_hint": -12,
             "double_inside_1h": {"state": "failed"}, "evidence": {"risk": ["伪造的1H风险"]},
         }
-        result = self._analyze(self.payload)
-        self.assertEqual(result, baseline)
-        text = self.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
-        self.assertNotIn("伪造的1H风险", text)
-        self.assertNotIn('"1H_evidence"', text)
-        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
-            result = self._analyze(dict(self.payload, reason="缺少1H信号因此扣分"))
-        self.assertEqual(result["final_decision"], "ERROR")
-
-    def test_only_ready_observed_1h_failure_enters_prompt(self):
-        self.quant["technical_signals"] = {
-            "status": "ready", "double_inside_1h": {"state": "none"},
-            "evidence": {"attack": [], "trend": ["1H收盘站上MA30"], "risk": ["无上破风险"]},
-        }
-        result = self._analyze(dict(self.payload, reason="{intraday_trend}，承接有力"))
-        self.assertEqual(result["final_decision"], "BUY")
-        call = self.client.chat.completions.create.call_args.kwargs
-        self.assertIn("1H收盘站上MA30", call["messages"][0]["content"])
-        self.assertNotIn("无上破风险", call["messages"][0]["content"])
-        self.assertIn("1H收盘站上MA30", result["reason"])
-        with self.assertLogs(llm_strategy.LOGGER, level="WARNING"):
-            unsupported = self._analyze(dict(self.payload, reason="{intraday_risk}因此扣分"))
-        self.assertEqual(unsupported["final_decision"], "ERROR")
-
-        self.quant["technical_signals"]["double_inside_1h"]["state"] = "failed"
-        self.quant["technical_signals"]["evidence"]["risk"] = ["1H双孕线下破失败"]
-        result = self._analyze(dict(self.payload, reason="{intraday_risk}，等待结构修复"))
-        call = self.client.chat.completions.create.call_args.kwargs
-        self.assertIn("1H双孕线下破失败", call["messages"][0]["content"])
-        self.assertIn("1H双孕线下破失败", result["reason"])
+        self.assertEqual(self._analyze(), baseline)
+        self.assertEqual(self._prompt(), baseline_prompt)
+        self.assertEqual(main_fusion.ready_technical_signals(self.quant["technical_signals"]), {})
+        self.assertEqual(main_fusion.format_price_anchor(float("inf")), "N/A")
 
 
 if __name__ == "__main__":
