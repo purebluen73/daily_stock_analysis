@@ -652,6 +652,14 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock", r
     except Exception as exc:
         print(f"⚠️ 报告结构化上下文写入失败(不影响主报告): {exc}")
 
+    try:
+        from core.prediction_ledger import record_stock_analysis
+
+        record_stock_analysis(trade_date=report_day.isoformat(), source=source, results=results,
+                              model=getattr(brain, "model", "") or "")
+    except Exception as exc:
+        LOGGER.warning("Stock prediction ledger write failed: %s", type(exc).__name__)
+
     observe_ms("fusion.run.ms", (time.perf_counter() - start) * 1000)
     mark_success("fusion.run")
     if quality_passed:

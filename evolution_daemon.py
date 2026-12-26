@@ -259,14 +259,13 @@ def check_awakening(code, name, vol_ratio, bias, pct_change, metrics, df_hist, e
         (pct_change <= crash, f"💥急跌({pct_change:.1f}%)"),
     ) if triggered)
     price, previous = metrics["current_price"], finite_number(df_hist["close"].iloc[-1], 0)
-    if previous > 0 and OPEN <= minute <= OPEN + 30:
-        gap = (price / previous - 1) * 100
-        if opening and abs(gap) >= _threshold(evo_config, "rule_5_gap_open", 2.0):
-            triggers.append(f"⏫{'高开' if gap > 0 else '低开'}({gap:+.1f}%)")
-        today_open = metrics.get("today_open", 0)
+    today_open = finite_number(metrics.get("today_open"), 0)
+    if previous > 0 and today_open > 0 and OPEN <= minute <= OPEN + 30:
         opening_pct = (today_open / previous - 1) * 100
+        if opening and abs(opening_pct) >= _threshold(evo_config, "rule_5_gap_open", 2.0):
+            triggers.append(f"⏫{'高开' if opening_pct > 0 else '低开'}({opening_pct:+.1f}%)")
         weak_open = _threshold(evo_config, "rule_6_weak_to_strong", -1.0, "threshold_negative_open")
-        if today_open > 0 and opening_pct <= weak_open and pct_change > 0:
+        if opening_pct <= weak_open and pct_change > 0:
             triggers.append(f"⚡弱转强(开{opening_pct:+.1f}%→现{pct_change:+.1f}%)")
     if abs(bias) >= _threshold(evo_config, "rule_7_bias_extreme", 5.0):
         triggers.append(f"📊乖离过大({'超买' if bias > 0 else '超卖'} {bias:+.1f}%)")

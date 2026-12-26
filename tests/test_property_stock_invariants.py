@@ -344,7 +344,7 @@ class EveningSourceProperties(unittest.TestCase):
                     self.assertEqual(main_fusion._fresh_evening_source({"source_date": str(source)}, today), expected)
         for payload in ({}, {"source_date": "invalid"}, [], None):
             self.assertFalse(main_fusion._fresh_evening_source(payload, date(2026, 12, 14)))
-        self.assertFalse(main_fusion._fresh_evening_source({"source_date": "2026-12-31"}, date(2027, 1, 2)))
+        self.assertFalse(main_fusion._fresh_evening_source({"source_date": "2026-12-31"}, date(2028, 1, 2)))
 
     def test_required_evening_source_rejects_two_week_old_snapshot_before_fetch(self):
         with tempfile.TemporaryDirectory() as folder:

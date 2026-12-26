@@ -775,8 +775,8 @@ class HerdFileProperties(unittest.TestCase):
                 result = loader.load_herd_signal(path=daily.SIGNAL_PATH)
             self.assertTrue(result["active"])
             self.assertEqual(result["meta"]["trading_days_old"], 1)
-        with mock.patch.object(MarketClock, "instant", dt.datetime(2027, 1, 4, 9, tzinfo=MARKET_TZ)):
-            self.write_signal(trading_day="2027-01-04")
+        with mock.patch.object(MarketClock, "instant", dt.datetime(2028, 1, 4, 9, tzinfo=MARKET_TZ)):
+            self.write_signal(trading_day="2028-01-04")
             self.assertIn("unsupported_calendar_year", loader.load_herd_signal(path=daily.SIGNAL_PATH)["meta"]["stale_reasons"])
 
     def test_inv24_calendar_index_matches_daywise_oracle(self):
@@ -789,7 +789,7 @@ class HerdFileProperties(unittest.TestCase):
             self.assertEqual(loader.cn_trading_days_between(start, end), expected)
             if start < end:
                 self.assertIsNone(loader.cn_trading_days_between(end, start))
-        self.assertIsNone(loader.cn_trading_days_between(first, dt.date(2027, 1, 1)))
+        self.assertIsNone(loader.cn_trading_days_between(first, dt.date(2028, 1, 1)))
 
     def test_loader_cache_isolated_and_invalidated_by_path_file_age_and_clock(self):
         self.write_signal(trading_day=PREVIOUS_DAY, data_quality={"quality_gate_passed": True, "details": [{"ok": True}]})
@@ -1093,7 +1093,7 @@ class HerdFileProperties(unittest.TestCase):
 
     def test_unknown_calendar_year_cannot_infer_a_reference_session(self):
         with (
-            mock.patch.object(MarketClock, "instant", dt.datetime(2027, 1, 4, 7, tzinfo=MARKET_TZ)),
+            mock.patch.object(MarketClock, "instant", dt.datetime(2028, 1, 4, 7, tzinfo=MARKET_TZ)),
             mock.patch.object(daily, "fetch_market_snapshot_with_fallback") as fetch,
         ):
             result = daily.run_daily()

@@ -372,12 +372,15 @@ class StockTrendAnalyzer:
             prev_status = 'LIMIT_UP (涨停连板)'
         elif result.limit_up_count_6d:
             prev_status = 'DISCONNECT (断板震荡)'
-        turnover = df.get('turnover')
-        turnover_rate = 5.0 if turnover is None else _daily_values(df, 'turnover', order)[bars - 1]
+        turnover = _daily_values(df, 'turnover', order)
+        turnover_rate = 5.0 if turnover is None else turnover[bars - 1]
+        if not math.isfinite(turnover_rate):
+            turnover_rate = 0.0
         result.semantic_tags = {
             'is_huge_vol': ratio > 2.5,
             'is_breakout': is_breakout,
-            'is_impulse': bool(price > open_[-1] * 1.05 and price >= high[-1] * 0.99 and turnover_rate > 3),
+            'is_impulse': bool(price > open_[-1] * 1.05 and price >= high[-1] * 0.99
+                               and math.isfinite(turnover_rate) and turnover_rate > 3),
             'turn_red_price': round(prev_close if math.isfinite(prev_close) else price, 2),
             'platform_pad': round(float(np.fmin.reduce(close[-5:])), 2),
             'stop_loss_price': round(stop, 2),

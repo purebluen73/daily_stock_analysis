@@ -90,10 +90,12 @@ def extract_chat_message_text(response: Any) -> str:
         content = "".join(parts)
 
     text = str(content or "").strip()
+    finish_reason = getattr(choice, "finish_reason", None)
+    if str(finish_reason or "").strip().lower() == "length":
+        raise LLMResponseError(f"LLM final content truncated (finish_reason=length, chars={len(text)})")
     if text:
         return text
 
-    finish_reason = getattr(choice, "finish_reason", None)
     raise LLMResponseError(
         f"LLM final content is empty (finish_reason={finish_reason!s})"
     )

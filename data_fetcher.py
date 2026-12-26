@@ -173,6 +173,7 @@ def _get_csv_cache(symbol, time_bucket):
                 "最低": "low",
                 "成交量": "volume",
                 "涨跌幅": "pct_chg",
+                "换手率": "turnover",
             }
         )
 

@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 MARKET_TZ = dt.timezone(dt.timedelta(hours=8))
 
 # Only list weekday holidays (weekends already excluded by weekday check).
-# Source: SSE 2024-12-23 notice (2025) / SSE 2025-12-22 notice (2026).
+# Source: SSE 2024-12-23 notice (2025) / SSE 2025-12-22 notice (2026) / SSE 2026-12-23 notice (2027).
 CN_MARKET_HOLIDAYS: set[dt.date] = {
     # ---- 2025 ----
     dt.date(2025, 1, 1),                                                    # 元旦
@@ -39,6 +39,17 @@ CN_MARKET_HOLIDAYS: set[dt.date] = {
     dt.date(2026, 9, 25),                                                   # 中秋
     dt.date(2026, 10, 1), dt.date(2026, 10, 2),                            # 国庆
     dt.date(2026, 10, 5), dt.date(2026, 10, 6), dt.date(2026, 10, 7),
+
+    # ---- 2027 ----
+    dt.date(2027, 1, 1),                                                    # 元旦
+    dt.date(2027, 2, 5), dt.date(2027, 2, 8), dt.date(2027, 2, 9),         # 春节
+    dt.date(2027, 2, 10), dt.date(2027, 2, 11), dt.date(2027, 2, 12),
+    dt.date(2027, 4, 5),                                                    # 清明
+    dt.date(2027, 5, 3), dt.date(2027, 5, 4), dt.date(2027, 5, 5),         # 劳动节
+    dt.date(2027, 6, 9),                                                    # 端午
+    dt.date(2027, 9, 15),                                                   # 中秋
+    dt.date(2027, 10, 1), dt.date(2027, 10, 4), dt.date(2027, 10, 5),      # 国庆
+    dt.date(2027, 10, 6), dt.date(2027, 10, 7),
 }
 
 # Auto-derive from holiday data — single source of truth.

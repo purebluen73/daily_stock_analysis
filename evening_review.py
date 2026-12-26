@@ -1962,6 +1962,14 @@ def main() -> int:
         markdown_path = _write_artifact(EVENING_REVIEW_REPORTS_DIR / f"evening_review_{market_date}.md", markdown)
         report_json_path = save_output(market_data, meta, article, logger, boost)
 
+        if not args.dry_run:
+            try:
+                from core.prediction_ledger import record_evening_review
+
+                record_evening_review(trade_date=market_date, meta=meta, market_data=market_data)
+            except Exception as exc:
+                logger.warning("Evening prediction ledger write failed: %s", type(exc).__name__)
+
         try:
             registry = theme_registry.load(path=THEME_REGISTRY_PATH, logger=logger)
             registry = theme_registry.update(registry, market_date, concepts, logger)

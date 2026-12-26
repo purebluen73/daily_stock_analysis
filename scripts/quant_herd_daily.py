@@ -2186,6 +2186,19 @@ def _finalize_signal_outputs(
         _atomic_write_json(SIGNAL_PATH, signal_data)
         if not off_session:
             _atomic_write_json(STATE_PATH, signal_data.get("_state", {}))
+
+        if (
+            signal_data.get("trading_day")
+            and not signal_data.get("_stale")
+            and not signal_data.get("stale")
+            and signal_data.get("freshness_status") != "STALE"
+        ):
+            try:
+                from core.prediction_ledger import record_quant_herd
+
+                record_quant_herd(signal_data=signal_data)
+            except Exception as exc:
+                log.warning("Quant Herd prediction ledger write failed: %s", type(exc).__name__)
     return signal_data
 
 

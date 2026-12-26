@@ -110,7 +110,7 @@ class Demon6d4bTests(unittest.TestCase):
         self.assertEqual(res_oct.limit_up_count_6d, 4)
         self.assertTrue(res_oct.is_demon)
 
-    def test_unsupported_years_2024_and_2027_never_raise_and_fallback_to_weekdays(self):
+    def test_unsupported_years_2024_and_2028_never_raise_and_fallback_to_weekdays(self):
         # Cross 2024 -> 2025 boundary (2025-01-01 is holiday; 2024 uses weekday < 5 fallback).
         # 6 sessions ending 2025-01-03: Dec 26, 27, 30, 31, Jan 2, Jan 3.
         cross_dates = [
@@ -134,15 +134,15 @@ class Demon6d4bTests(unittest.TestCase):
         self.assertEqual(res_2024.limit_up_count_6d, 2)
         self.assertFalse(res_2024.is_demon)
 
-        # Pure 2027 future unsupported year with 2-weekday suspension.
-        # 6 weekdays ending 2027-01-15 (Fri): Jan 8, 11, 12, 13, 14, 15.
-        d2027 = ["2027-01-06", "2027-01-07", "2027-01-08", "2027-01-11", "2027-01-14", "2027-01-15"]
-        res_2027 = self.analyzer.analyze(
-            _make_daily_df(d2027, [10.0, 10.0, 10.0, 10.0, 0.0, 0.0]),
+        # Pure 2028 with a two-weekday suspension (Jan 11 & Jan 12 skipped).
+        # 6 weekdays ending 2028-01-14 (Fri): Jan 7, 10, 11, 12, 13, 14.
+        d2028 = ["2028-01-05", "2028-01-06", "2028-01-07", "2028-01-10", "2028-01-13", "2028-01-14"]
+        res_2028 = self.analyzer.analyze(
+            _make_daily_df(d2028, [10.0, 10.0, 10.0, 10.0, 0.0, 0.0]),
             "000001",
         )
-        self.assertEqual(res_2027.limit_up_count_6d, 2)
-        self.assertFalse(res_2027.is_demon)
+        self.assertEqual(res_2028.limit_up_count_6d, 2)
+        self.assertFalse(res_2028.is_demon)
 
     def test_st_20260706_switch_with_suspension_and_unsorted_dates(self):
         # 6 CN sessions ending 2026-07-09 (Thu): Jul 2, 3, 6, 7, 8, 9.

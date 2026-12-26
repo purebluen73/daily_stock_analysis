@@ -300,10 +300,13 @@ class DataProviderManager:
             lambda: ak.stock_zh_a_daily(symbol=_exchange_prefixed_symbol(symbol), adjust="qfq"),
             retries=3,
         )
-        # Sina daily reports shares. Tencent, Eastmoney and spot use lots.
-        if df is not None and "volume" in df.columns:
+        if df is not None:
             df = df.copy()
-            df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / A_SHARE_SHARES_PER_LOT
+            # Sina daily reports volume in shares and turnover as a fraction.
+            if "volume" in df.columns:
+                df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / A_SHARE_SHARES_PER_LOT
+            if "turnover" in df.columns:
+                df["turnover"] = pd.to_numeric(df["turnover"], errors="coerce") * 100.0
         return df
 
     def _fetch_hist_eastmoney(self, symbol: str, start: str, end: str) -> pd.DataFrame:
