@@ -2196,7 +2196,7 @@ def _finalize_signal_outputs(
             try:
                 from core.prediction_ledger import record_quant_herd
 
-                record_quant_herd(signal_data=signal_data)
+                record_quant_herd(signal_data=signal_data, path=SIGNAL_PATH.parent / "prediction_ledger.jsonl")
             except Exception as exc:
                 log.warning("Quant Herd prediction ledger write failed: %s", type(exc).__name__)
     return signal_data

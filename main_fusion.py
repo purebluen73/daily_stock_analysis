@@ -655,8 +655,10 @@ def run(file_path=str(EVENING_STOCK_SOURCE_PATH), report_type="evening_stock", r
     try:
         from core.prediction_ledger import record_stock_analysis
 
-        record_stock_analysis(trade_date=report_day.isoformat(), source=source, results=results,
-                              model=getattr(brain, "model", "") or "")
+        record_stock_analysis(
+            trade_date=report_day.isoformat(), source=source, results=results,
+            model=getattr(brain, "model", "") or "", path=BASE_DIR / "data" / "prediction_ledger.jsonl",
+        )
     except Exception as exc:
         LOGGER.warning("Stock prediction ledger write failed: %s", type(exc).__name__)
 

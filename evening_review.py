@@ -1966,7 +1966,10 @@ def main() -> int:
             try:
                 from core.prediction_ledger import record_evening_review
 
-                record_evening_review(trade_date=market_date, meta=meta, market_data=market_data)
+                record_evening_review(
+                    trade_date=market_date, meta=meta, market_data=market_data,
+                    path=DATA_DIR / "prediction_ledger.jsonl",
+                )
             except Exception as exc:
                 logger.warning("Evening prediction ledger write failed: %s", type(exc).__name__)
 

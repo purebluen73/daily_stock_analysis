@@ -3,19 +3,42 @@ from __future__ import annotations
 import fcntl
 import json
 from datetime import datetime, timezone
+from math import isfinite
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, Iterable
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_LEDGER_PATH = BASE_DIR / "data" / "prediction_ledger.jsonl"
+_LOCK_TIMEOUT_SECONDS = 1.0
+_LOCK_RETRY_SECONDS = 0.01
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float) and not isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def append_ledger_record(record: dict[str, Any], path: str | Path | None = None) -> Path:
     target = DEFAULT_LEDGER_PATH if path is None else Path(path)
-    line = (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    line = (json.dumps(_json_safe(record), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a+b") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise
+                sleep(min(_LOCK_RETRY_SECONDS, remaining))
         if stream.seek(0, 2):
             stream.seek(-1, 2)
             if stream.read(1) != b"\n":

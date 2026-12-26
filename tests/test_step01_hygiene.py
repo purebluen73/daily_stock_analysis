@@ -1,7 +1,11 @@
 import datetime as dt
 import fcntl
+import json
 import logging
+import multiprocessing
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -186,15 +190,48 @@ def test_ledger_lock_contention_leaves_existing_records_intact(ledger_path):
     assert prediction_ledger.append_ledger_record({"kind": "first"}) == ledger_path
     with ledger_path.open("a") as stream:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        start = monotonic()
         with pytest.raises(BlockingIOError):
             prediction_ledger.append_ledger_record({"kind": "second"})
+        assert monotonic() - start >= 1.0
     assert prediction_ledger.read_ledger() == [{"kind": "first"}]
+
+
+def _append_batch(path, worker):
+    for index in range(25):
+        prediction_ledger.append_ledger_record({"worker": worker, "index": index}, path)
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"Nonstandard JSON constant: {value}")
+
+
+def test_ledger_concurrent_processes_preserve_every_record(ledger_path):
+    context = multiprocessing.get_context("fork")
+    start = context.Barrier(8)
+    with ProcessPoolExecutor(8, mp_context=context, initializer=start.wait, initargs=(10,)) as pool:
+        list(pool.map(_append_batch, [ledger_path] * 8, range(8), timeout=20))
+    with ledger_path.open(encoding="utf-8") as stream:
+        records = [json.loads(line, parse_constant=_reject_json_constant) for line in stream]
+    assert sorted((record["worker"], record["index"]) for record in records) == [
+        (worker, index) for worker in range(8) for index in range(25)
+    ]
+
+
+def test_ledger_serializes_nonfinite_floats_as_null(ledger_path):
+    record = {"value": float("nan"), "nested": [{"upper": float("inf")}, [float("-inf"), 12.5]]}
+    prediction_ledger.append_ledger_record(record)
+    assert json.loads(ledger_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant) == {
+        "value": None, "nested": [{"upper": None}, [None, 12.5]],
+    }
 
 
 @pytest.mark.parametrize(("dry_run", "write_fails"), [(True, False), (False, False), (False, True)])
 def test_evening_ledger_hook(dry_run, write_fails, ledger_path, tmp_path, monkeypatch, caplog):
     argv = ["evening_review.py", "--date", DAY] + (["--dry-run"] if dry_run else [])
     monkeypatch.setattr(sys, "argv", argv)
+    data_dir = tmp_path / "evening_data"
+    monkeypatch.setattr(evening_review, "DATA_DIR", data_dir)
     if write_fails:
         monkeypatch.setattr(prediction_ledger, "append_ledger_record", Mock(side_effect=OSError))
     with (
@@ -218,7 +255,11 @@ def test_evening_ledger_hook(dry_run, write_fails, ledger_path, tmp_path, monkey
         assert evening_review.main() == 0
     assert (tmp_path / f"{DAY}.json").is_file()
     assert send.call_count == int(not dry_run)
-    assert ledger_path.exists() is (not dry_run and not write_fails)
+    actual_path = data_dir / ledger_path.name
+    assert not ledger_path.exists()
+    assert actual_path.exists() is (not dry_run and not write_fails)
+    if actual_path.exists():
+        assert prediction_ledger.read_ledger(actual_path)[0]["trade_date"] == DAY
     if write_fails:
         assert "Evening prediction ledger write failed: OSError" in caplog.text
 
@@ -233,9 +274,10 @@ def test_evening_ledger_hook(dry_run, write_fails, ledger_path, tmp_path, monkey
     ("final", {}, True, False),
 ])
 def test_quant_herd_ledger_hook(profile, changes, write_fails, expected, ledger_path, tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(quant_herd_daily, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(quant_herd_daily, "SIGNAL_PATH", tmp_path / "signal.json")
-    monkeypatch.setattr(quant_herd_daily, "STATE_PATH", tmp_path / "state.json")
+    signal_dir = tmp_path / "signal_state"
+    monkeypatch.setattr(quant_herd_daily, "DATA_DIR", tmp_path / "archives")
+    monkeypatch.setattr(quant_herd_daily, "SIGNAL_PATH", signal_dir / "signal.json")
+    monkeypatch.setattr(quant_herd_daily, "STATE_PATH", signal_dir / "state.json")
     if write_fails:
         monkeypatch.setattr(prediction_ledger, "append_ledger_record", Mock(side_effect=OSError))
     signal = {"trading_day": DAY, "signal": "WAIT", "freshness_status": "OK",
@@ -248,9 +290,12 @@ def test_quant_herd_ledger_hook(profile, changes, write_fails, expected, ledger_
     send.assert_called_once()
     assert result["notify_status"]["ok"] is True
     assert quant_herd_daily.SIGNAL_PATH.exists() is (profile == "final")
-    assert ledger_path.exists() is expected
+    actual_path = signal_dir / ledger_path.name
+    assert not ledger_path.exists()
+    assert not (quant_herd_daily.DATA_DIR / ledger_path.name).exists()
+    assert actual_path.exists() is expected
     if expected:
-        assert prediction_ledger.read_ledger()[0]["trade_date"] == DAY
+        assert prediction_ledger.read_ledger(actual_path)[0]["trade_date"] == DAY
     if write_fails:
         assert "Quant Herd prediction ledger write failed: OSError" in caplog.text
 
@@ -258,6 +303,8 @@ def test_quant_herd_ledger_hook(profile, changes, write_fails, expected, ledger_
 @pytest.mark.parametrize("write_fails", [False, True])
 def test_stock_ledger_runs_after_context_and_keeps_push(write_fails, ledger_path, tmp_path, monkeypatch, caplog):
     monkeypatch.chdir(tmp_path)
+    base_dir = tmp_path / "stock_runtime"
+    monkeypatch.setattr(main_fusion, "BASE_DIR", base_dir)
     if write_fails:
         monkeypatch.setattr(prediction_ledger, "append_ledger_record", Mock(side_effect=OSError))
     item = {"code": CODE, "name": "样本股", "quant": TrendAnalysisResult(code=CODE, current_price=12.5),
@@ -281,8 +328,10 @@ def test_stock_ledger_runs_after_context_and_keeps_push(write_fails, ledger_path
         filename = main_fusion.run(report_type="watchlist", report_date=DAY)
     assert [call[0] for call in calls.mock_calls] == ["context", "ledger", "push"]
     assert (tmp_path / filename).read_text() == "样本报告"
-    assert ledger_path.exists() is (not write_fails)
+    actual_path = base_dir / "data" / ledger_path.name
+    assert not ledger_path.exists()
+    assert actual_path.exists() is (not write_fails)
     if write_fails:
         assert "Stock prediction ledger write failed: OSError" in caplog.text
     else:
-        assert prediction_ledger.read_ledger()[0]["model"] == "fixture-model"
+        assert prediction_ledger.read_ledger(actual_path)[0]["model"] == "fixture-model"
