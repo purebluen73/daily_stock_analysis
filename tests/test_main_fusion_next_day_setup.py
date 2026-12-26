@@ -69,6 +69,27 @@ def _item(
     }
 
 
+class StockBatchWorkerTests(unittest.TestCase):
+    def test_batch_uses_positive_configured_workers_capped_at_batch_size(self):
+        cases = (("6", 8, 6), ("6", 2, 2), ("1", 8, 1),
+                 (None, 8, 5), ("", 8, 5), ("6.5", 8, 5),
+                 ("invalid", 8, 5), ("0", 8, 5), ("-2", 8, 5))
+        for setting, count, workers in cases:
+            config = {} if setting is None else {"STOCK_ANALYSIS_MAX_WORKERS": setting}
+            codes = [f"{i:06d}" for i in range(count)]
+            with (
+                self.subTest(setting=setting, count=count),
+                patch.object(main_fusion, "CFG", config),
+                patch.object(main_fusion, "ThreadPoolExecutor", wraps=main_fusion.ThreadPoolExecutor) as executor,
+                patch.object(main_fusion, "process_single_stock", side_effect=lambda code, *args: {"code": code}),
+                patch.object(main_fusion, "update_heartbeat"),
+            ):
+                results = main_fusion.run_stock_batch(codes, None, None, [], "", "", "sample")
+
+            executor.assert_called_once_with(max_workers=workers)
+            self.assertCountEqual(results, [{"code": code, "source": "sample"} for code in codes])
+
+
 class NextDaySetupTests(unittest.TestCase):
     def test_report_day_uses_evening_stock_source_date(self):
         self.assertEqual(

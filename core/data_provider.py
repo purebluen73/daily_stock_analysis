@@ -1,5 +1,6 @@
 """A-share provider selection, normalization and circuit breakers."""
 import logging
+import math
 import os
 import random
 import re
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 SINA_HQNODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
 EM_MCP_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
 TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q={symbols}"
 
 _CODE_RE = re.compile(r"^[034689]\d{5}$")
 _DATE_COL_NAMES = {"date", "日期"}
@@ -207,12 +209,14 @@ def _call_with_retry(fn: Callable[[], Any], retries: int = 3) -> Any:
     raise last if last else RuntimeError("unknown data error")
 
 
-def _call_with_timeout(label: str, timeout_seconds: float, fn: Callable[[], Any]) -> Any:
+def _call_with_timeout(
+    label: str, timeout_seconds: float, fn: Callable[[], Any], *, use_thread: bool = False,
+) -> Any:
     """Bound blocking provider calls while preserving any existing alarm."""
     timeout_seconds = float(timeout_seconds or 0)
     if timeout_seconds <= 0:
         return fn()
-    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGALRM"):
+    if use_thread or threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGALRM"):
         executor = _ThreadPoolExecutor(max_workers=1, thread_name_prefix="provider-timeout")
         try:
             future = executor.submit(fn)
@@ -326,20 +330,27 @@ class DataProviderManager:
         payload = response.json()
         data = payload.get("data") if isinstance(payload, dict) else {}
         node = data.get(qt_symbol) if isinstance(data, dict) else {}
-        rows = node.get("qfqday") if isinstance(node, dict) else None
-        if not isinstance(rows, list) or not rows:
-            raise ValueError("empty Tencent qfqday")
+        node = node if isinstance(node, dict) else {}
+        rows = node.get("qfqday")
+        used_day = not rows
+        if used_day:
+            rows = node.get("day")
 
+        if not isinstance(rows, list):
+            rows = []
         normalized_rows = [row[:6] for row in rows if isinstance(row, list) and len(row) >= 6]
         df = pd.DataFrame(normalized_rows, columns=["date", "open", "close", "high", "low", "volume"])
-        if df.empty:
-            raise ValueError("empty Tencent qfq dataframe")
+        df = _filter_hist_dates(df, "date", ts_start, ts_end)
+        if used_day and (_is_beijing_board(symbol) or (len(df) < 5 and (ts_end - ts_start).days >= 30)):
+            raise ValueError("incomplete Tencent unadjusted day history")
+        if not normalized_rows:
+            raise ValueError("empty Tencent daily history")
         for col in ("open", "close", "high", "low", "volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        return _filter_hist_dates(df, "date", ts_start, ts_end)
+        return df
 
     def fetch_hist(self, symbol: str, start: str, end: str) -> ProviderResult:
-        """Fetch K-line history. Primary: Tencent qfq daily. Fallback: Sina/EM.
+        """Fetch daily K-lines, prioritizing Sina for Beijing and Tencent elsewhere.
 
         Returns ProviderResult with data=pd.DataFrame.
         """
@@ -369,7 +380,10 @@ class DataProviderManager:
             error_code=DataErrorCode.ALL_BREAKERS_OPEN,
             error_message="all providers circuit-broken",
         )
-        chain = tuple(dict.fromkeys(filter(None, ("tencent", self.primary, self.fallback))))
+        if _is_beijing_board(symbol):
+            chain = tuple(dict.fromkeys(filter(None, ("sina", self.primary, self.fallback, "tencent"))))
+        else:
+            chain = tuple(dict.fromkeys(filter(None, ("tencent", self.primary, self.fallback))))
         fetchers = {
             "tencent": lambda: self._fetch_hist_tencent(symbol, start, end),
             "sina": lambda: self._fetch_hist_sina(symbol),
@@ -576,12 +590,60 @@ class DataProviderManager:
             error_message="no spot data and no cache",
         )
 
+    def _fetch_index_tencent(self) -> List[dict]:
+        symbols = {f"s_{symbol}": name for symbol, name in MAJOR_INDICES}
+        response = httpx.get(
+            TENCENT_QUOTE_URL.format(symbols=",".join(symbols)),
+            timeout=httpx.Timeout(connect=3.0, read=8.0, write=3.0, pool=3.0),
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        response.raise_for_status()
+        indices = {}
+        for line in response.content.decode("gb18030").splitlines():
+            quote_id, sep, payload = line.strip().partition('="')
+            name = symbols.get(quote_id.removeprefix("v_"))
+            if not sep or name is None:
+                continue
+            fields = payload.split('"', 1)[0].split("~")
+            if len(fields) < 6 or fields[1].strip() != name:
+                continue
+            close = _to_float(fields[3], None)
+            change_pct = _to_float(fields[5], None)
+            if close is None or not math.isfinite(close) or close <= 0:
+                continue
+            if change_pct is None or not math.isfinite(change_pct):
+                continue
+            indices[name] = {"name": name, "close": close, "change_pct": change_pct}
+        if len(indices) != len(symbols):
+            raise ValueError("incomplete Tencent index quotes")
+        return [indices[name] for name in symbols.values()]
+
     def get_index_data(self) -> ProviderResult:
-        """Major index quotes. Primary: Sina spot. Fallback: Sina index daily latest.
+        """Major index quotes from Tencent spot, Sina spot, or Sina daily.
 
         Returns ProviderResult with data=list[dict] ({name, close, change_pct}).
         """
         t0 = time.monotonic()
+        br = self._breaker("get_index_data", "tencent_spot")
+        if br.allow():
+            try:
+                indices = self._fetch_index_tencent()
+                br.on_success()
+                elapsed = (time.monotonic() - t0) * 1000
+                logger.info(
+                    "DP|get_index_data|provider=tencent_spot|count=%d|elapsed=%.0fms",
+                    len(indices), elapsed,
+                )
+                return ProviderResult(
+                    ok=True, data=indices, provider="tencent_spot", granularity="realtime",
+                )
+            except Exception as e:
+                br.on_failure()
+                logger.warning(
+                    "DP|get_index_data|provider=tencent_spot|error=%s",
+                    _sanitize_error(e),
+                )
+
         br = self._breaker("get_index_data", "sina_spot")
         if br.allow():
             try:

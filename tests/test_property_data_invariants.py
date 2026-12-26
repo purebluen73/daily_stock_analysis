@@ -119,7 +119,7 @@ class ProviderProperties(unittest.TestCase):
             width = 6 - len(prefix)
             codes.extend(f"{prefix}{suffix:0{width}d}" for suffix in rng.sample(range(2, 10**width), 40))
 
-        manager = data_provider.DataProviderManager()
+        manager = data_provider.DataProviderManager(fallback="sina")
         bars = pd.DataFrame({"date": ["2026-12-15"], "close": [12.0]})
         quote = SimpleNamespace(raise_for_status=lambda: None, text='var sample="样本股,12";')
         with (
@@ -140,9 +140,14 @@ class ProviderProperties(unittest.TestCase):
                     }
                     self.assertTrue(manager.fetch_intraday_minute(code).ok)
                     minute.assert_called_with(symbol=symbol, period="60", adjust="qfq")
-                    manager._fetch_hist_sina(code)
-                    daily.assert_called_with(symbol=symbol, adjust="qfq")
+                    tencent.reset_mock()
                     hist = manager.fetch_hist(code, "2026-12-01", "2026-12-15")
+                    self.assertTrue(hist.ok)
+                    self.assertEqual(hist.provider, "sina")
+                    daily.assert_called_with(symbol=symbol, adjust="qfq")
+                    tencent.assert_not_called()
+                    with patch.object(manager, "_fetch_hist_sina", side_effect=RuntimeError("offline fixture")):
+                        hist = manager.fetch_hist(code, "2026-12-01", "2026-12-15")
                     self.assertEqual(hist.provider, "tencent")
                     self.assertTrue(hist.ok)
                     self.assertEqual(tencent.call_args.kwargs["params"]["param"].split(",")[0], symbol)

@@ -80,13 +80,16 @@ class EveningReviewConceptFallbackTests(unittest.TestCase):
         seen = []
 
         def fetch(step, source, logger, fetcher, **kwargs):
+            seen.append(source)
             if source == "mx_concept_boards":
                 return [{"name": "ST股", "change_pct": 9.0}] + [
                     {"name": f"不足{i}", "change_pct": 2.0} for i in range(9)
                 ]
+            if source in {"stock_board_concept_name_ths", "industry_summary_ths"}:
+                raise RuntimeError("offline fixture")
             if source == "concept_em":
+                self.assertEqual(kwargs.get("retries"), 1)
                 return boards
-            seen.append(source)
             if source == "concept_cons_em:方向0":
                 return members
             if source == "concept_cons_em:方向1":
@@ -99,11 +102,46 @@ class EveningReviewConceptFallbackTests(unittest.TestCase):
             patch.object(evening_review.theme_registry, "load", return_value={}),
         ):
             result = evening_review.collect_concepts(spot, LOGGER, market_date="2026-07-29")
-        self.assertEqual(seen, [f"concept_cons_em:方向{i}" for i in range(15)])
+        self.assertEqual(seen, [
+            "mx_concept_boards", "stock_board_concept_name_ths", "industry_summary_ths", "concept_em",
+            *(f"concept_cons_em:方向{i}" for i in range(15)),
+        ])
         self.assertEqual([r["code"] for r in result[0]["top_gainers"]],
                          ["600005", "600000", "600001", "600002", "600003"])
         self.assertEqual([r["code"] for r in result[1]["top_gainers"]], ["600000", "600001"])
         self.assertEqual(result[2]["top_gainers"], [])
+
+    def test_live_ths_concepts_and_industries_take_priority_over_eastmoney(self):
+        concepts = pd.DataFrame([{"概念名称": f"方向{i}", "涨跌幅": 3.0} for i in range(15)])
+        spot = {"600001": {"name": "样本股份", "change_pct": 7.1}}
+        for ths_concepts_work in (True, False):
+            seen = []
+
+            def fetch(step, source, logger, fetcher, retries=2, timeout_seconds=None):
+                seen.append(source)
+                if source == "stock_board_concept_name_ths":
+                    self.assertEqual(retries, 1)
+                    if ths_concepts_work:
+                        return concepts
+                if source == "industry_summary_ths":
+                    return _industry_rows("样本股份")
+                raise RuntimeError("offline fixture")
+
+            with (
+                self.subTest(ths_concepts_work=ths_concepts_work),
+                patch.object(evening_review, "retry_fetch", side_effect=fetch),
+                patch.object(evening_review.theme_registry, "load", return_value={}),
+            ):
+                result = evening_review.collect_concepts(spot, LOGGER)
+
+            expected = ["mx_concept_boards", "stock_board_concept_name_ths"]
+            if not ths_concepts_work:
+                expected.append("industry_summary_ths")
+            self.assertEqual(seen, expected)
+            self.assertTrue(result)
+            self.assertTrue(all(row["source"] == expected[-1] for row in result))
+            if not ths_concepts_work:
+                self.assertTrue(all(row["theme_heat"] is None for row in result))
 
     def test_rank_error_ths_and_cache_filter_before_truncation_and_quality_gate(self):
         rows = [{"name": "2026年一季报预增", "change_pct": 9.0}]
@@ -242,7 +280,7 @@ class EveningReviewConceptFallbackTests(unittest.TestCase):
                 return _industry_rows("不存在股份")
             raise RuntimeError(f"{source} unavailable")
 
-        with patch.object(evening_review, "retry_fetch", side_effect=fake_retry_fetch):
+        with patch.object(evening_review, "retry_fetch", side_effect=fake_retry_fetch) as fetch:
             result = evening_review.collect_concepts(
                 {},
                 logging.getLogger("test_evening_review_concept_fallback"),
@@ -250,6 +288,9 @@ class EveningReviewConceptFallbackTests(unittest.TestCase):
                 market_date="2026-07-29",
             )
 
+        self.assertEqual([call.args[1] for call in fetch.call_args_list], [
+            "mx_concept_boards", "stock_board_concept_name_ths", "industry_summary_ths", "concept_em",
+        ])
         self.assertEqual(result, cached)
 
 

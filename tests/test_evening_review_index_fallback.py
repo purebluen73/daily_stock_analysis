@@ -22,7 +22,7 @@ class EveningReviewIndexFallbackTests(unittest.TestCase):
         fields[44] = "456.7"
         return f'v_{symbol}="' + "~".join(fields) + '";\n'
 
-    def test_collect_index_data_switches_to_tencent_before_em_after_sina_failure(self) -> None:
+    def test_collect_index_data_prefers_tencent_with_turnover(self) -> None:
         calls: list[str] = []
         tencent_text = (
             'v_s_sh000001="1~上证指数~000001~3000.00~24.00~0.80~1~40000000~~0~ZS~";\n'
@@ -39,8 +39,6 @@ class EveningReviewIndexFallbackTests(unittest.TestCase):
 
         def fake_retry_fetch(step, source, logger, fetcher, retries=2, timeout_seconds=None):
             calls.append(source)
-            if source == "index_sina":
-                raise RuntimeError("sina unavailable")
             return fetcher()
 
         with (
@@ -49,13 +47,13 @@ class EveningReviewIndexFallbackTests(unittest.TestCase):
         ):
             result = evening_review.collect_index_data(logging.getLogger("test_index_fallback"))
 
-        self.assertEqual(calls, ["index_sina", "index_tencent"])
+        self.assertEqual(calls, ["index_tencent"])
         self.assertEqual(result["source"], "index_tencent")
         self.assertEqual(result["indices"]["SH000001"]["price"], 3000.0)
         self.assertEqual(result["indices"]["SH000001"]["amount"], 400000000000.0)
         self.assertEqual(result["turnover_total"], 1000000000000.0)
 
-    def test_collect_index_data_uses_em_only_after_tencent_failure(self) -> None:
+    def test_collect_index_data_uses_sina_then_em_after_tencent_failure(self) -> None:
         calls: list[str] = []
         em_df = pd.DataFrame(
             [
@@ -75,10 +73,43 @@ class EveningReviewIndexFallbackTests(unittest.TestCase):
         with patch.object(evening_review, "retry_fetch", side_effect=fake_retry_fetch):
             result = evening_review.collect_index_data(logging.getLogger("test_index_fallback"))
 
-        self.assertEqual(calls, ["index_sina", "index_tencent", "index_em"])
+        self.assertEqual(calls, ["index_tencent", "index_sina", "index_em"])
         self.assertEqual(result["source"], "index_em")
         self.assertEqual(result["indices"]["SH000001"]["price"], 3000.0)
         self.assertEqual(result["turnover_total"], 10000.0)
+
+    def test_collect_index_data_stops_at_sina_or_uses_cache_after_em(self) -> None:
+        cached = {"indices": {
+            "SH000001": {"price": 3000.0, "amount": 4000.0},
+            "SZ399001": {"price": 10000.0, "amount": 6000.0},
+        }}
+        sina_df = pd.DataFrame([
+            {"代码": "sh000001", "最新价": 3100.0},
+            {"代码": "sz399001", "最新价": 10100.0},
+        ])
+        for sina_works in (True, False):
+            calls = []
+
+            def fetch(step, source, logger, fetcher):
+                calls.append(source)
+                if sina_works and source == "index_sina":
+                    return sina_df
+                raise RuntimeError("offline fixture")
+
+            with (
+                self.subTest(sina_works=sina_works),
+                patch.object(evening_review, "retry_fetch", side_effect=fetch),
+            ):
+                result = evening_review.collect_index_data(logging.getLogger(__name__), cached=cached)
+
+            if sina_works:
+                self.assertEqual(calls, ["index_tencent", "index_sina"])
+                self.assertEqual(result["source"], "index_sina")
+                self.assertEqual(result["indices"]["SH000001"]["price"], 3100.0)
+            else:
+                self.assertEqual(calls, ["index_tencent", "index_sina", "index_em"])
+                self.assertEqual(result["source"], "cache")
+                self.assertEqual(result["indices"], cached["indices"])
 
     def test_collect_spot_data_switches_to_tencent_before_em_after_provider_failure(self) -> None:
         calls: list[str] = []

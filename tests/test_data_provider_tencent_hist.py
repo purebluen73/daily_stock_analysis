@@ -4,6 +4,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import httpx
 import pandas as pd
 
 from core.data_provider import (
@@ -201,6 +202,49 @@ class DataProviderTencentHistTests(unittest.TestCase):
         self.assertEqual(float(result.data["close"].iloc[-1]), 8.6)
         self.assertEqual(result.as_of, "2026-07-01")
 
+    def test_fetch_hist_accepts_complete_tencent_day_only_history(self) -> None:
+        dates = pd.bdate_range("2025-07-03", periods=260)
+        rows = [[date.strftime("%Y-%m-%d"), "10", "11", "12", "9", "123"] for date in dates]
+        for node in ({"day": rows}, {"qfqday": [], "day": rows}):
+            with (
+                self.subTest(has_qfqday="qfqday" in node),
+                patch("core.data_provider.httpx.get", return_value=FakeResponse({"data": {"sh688981": node}})),
+                patch.object(DataProviderManager, "_fetch_hist_sina", side_effect=RuntimeError),
+                patch.object(DataProviderManager, "_fetch_hist_eastmoney", side_effect=RuntimeError),
+            ):
+                result = DataProviderManager().fetch_hist("688981", "2025-07-03", "2026-07-02")
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.provider, "tencent")
+            self.assertEqual(len(result.data), 260)
+            self.assertEqual(result.data["close"].iloc[-1], 11)
+            self.assertEqual(result.as_of, dates[-1].strftime("%Y-%m-%d"))
+
+    def test_tencent_rejects_unadjusted_day_for_beijing_and_truncated_long_windows(self) -> None:
+        rows = [[f"2026-06-{day:02d}", "10", "11", "12", "9", "123"] for day in range(1, 7)]
+        cases = (
+            ("920000", "bj920000", rows[:1], "2026-06-01", "2026-06-01"),
+            ("920000", "bj920000", rows, "2026-06-01", "2026-06-06"),
+            ("688981", "sh688981", rows, "2026-06-03", "2026-07-03"),
+        )
+        for code, symbol, bars, start, end in cases:
+            with (
+                self.subTest(symbol=symbol, start=start, end=end),
+                patch(
+                    "core.data_provider.httpx.get",
+                    return_value=FakeResponse({"data": {symbol: {"day": bars}}}),
+                ),
+                self.assertRaisesRegex(ValueError, "^incomplete Tencent unadjusted day history$"),
+            ):
+                DataProviderManager()._fetch_hist_tencent(code, start, end)
+
+    def test_tencent_accepts_unadjusted_day_for_short_non_beijing_windows(self) -> None:
+        payload = {"data": {"sh688981": {"day": [["2026-06-01", "10", "11", "12", "9", "123"]]}}}
+        with patch("core.data_provider.httpx.get", return_value=FakeResponse(payload)):
+            result = DataProviderManager()._fetch_hist_tencent("688981", "2026-06-01", "2026-06-02")
+
+        self.assertEqual(len(result), 1)
+
     def test_fetch_hist_falls_back_after_tencent_failure(self) -> None:
         manager = DataProviderManager(primary="sina", fallback="eastmoney")
         sina_df = pd.DataFrame(
@@ -234,14 +278,18 @@ class DataProviderTencentHistTests(unittest.TestCase):
         }
         manager = DataProviderManager(primary="sina", fallback="eastmoney")
 
-        with patch("core.data_provider.httpx.get", return_value=FakeResponse(payload)):
+        with (
+            patch("core.data_provider.httpx.get", return_value=FakeResponse(payload)),
+            patch.object(manager, "_fetch_hist_sina", side_effect=RuntimeError),
+            patch.object(manager, "_fetch_hist_eastmoney", side_effect=RuntimeError),
+        ):
             result = manager.fetch_hist("920000", "2026-06-01", "2026-07-01")
 
         self.assertTrue(result.ok)
         self.assertEqual(result.provider, "tencent")
 
-    def test_beijing_exchange_history_falls_back_to_sina_with_bj_prefix(self) -> None:
-        manager = DataProviderManager(primary="sina", fallback="eastmoney")
+    def test_beijing_exchange_history_prefers_sina_before_configured_sources(self) -> None:
+        manager = DataProviderManager(primary="tencent", fallback="eastmoney")
         sina_df = pd.DataFrame(
             [
                 {"date": "2026-06-30", "close": 20.1, "high": 20.5},
@@ -250,7 +298,7 @@ class DataProviderTencentHistTests(unittest.TestCase):
         )
 
         with (
-            patch("core.data_provider.httpx.get", side_effect=RuntimeError("tencent unavailable")),
+            patch("core.data_provider.httpx.get", side_effect=RuntimeError("tencent unavailable")) as get,
             patch.object(manager, "_fetch_hist_sina", return_value=sina_df) as fetch_sina,
             patch.object(manager, "_fetch_hist_eastmoney", side_effect=AssertionError("em should not be called")),
         ):
@@ -259,6 +307,7 @@ class DataProviderTencentHistTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.provider, "sina")
         fetch_sina.assert_called_once_with("920367")
+        get.assert_not_called()
 
     def test_sina_uses_bj_prefix_for_beijing_exchange_codes(self) -> None:
         manager = DataProviderManager(primary="sina", fallback="eastmoney")
@@ -274,6 +323,97 @@ class DataProviderTencentHistTests(unittest.TestCase):
         # Sina volume is shares; canonical hist volume is lots.
         self.assertAlmostEqual(float(actual["volume"].iloc[0]), 1924090.08)
         fetch_daily.assert_called_once_with(symbol="bj920821", adjust="qfq")
+
+
+class DataProviderTencentIndexTests(unittest.TestCase):
+    QUOTES = (
+        'v_s_sh000001="1~上证指数~000001~3000.00~24.00~0.80~1~40000000";',
+        'v_s_sz399001="51~深证成指~399001~10000.00~120.00~1.20~1~60000000";',
+        'v_s_sz399006="51~创业板指~399006~2000.00~-10.00~-0.50~1~10000000";',
+    )
+
+    @staticmethod
+    def _response(lines):
+        return httpx.Response(200, content="\n".join(lines).encode("gb18030"), request=httpx.Request("GET", "https://qt.gtimg.cn"))
+
+    def test_index_prefers_complete_tencent_spot(self) -> None:
+        with (
+            patch("core.data_provider.httpx.get", return_value=self._response(self.QUOTES)) as get,
+            patch("core.data_provider.ak.stock_zh_index_spot_sina", side_effect=RuntimeError) as sina_spot,
+            patch("core.data_provider.ak.stock_zh_index_daily", side_effect=RuntimeError) as sina_daily,
+            patch("core.data_provider.time.sleep"),
+        ):
+            result = DataProviderManager().get_index_data()
+
+        self.assertTrue(result.ok)
+        self.assertEqual((result.provider, result.granularity, result.stale), ("tencent_spot", "realtime", False))
+        self.assertEqual(result.data, [
+            {"name": "上证指数", "close": 3000.0, "change_pct": 0.8},
+            {"name": "深证成指", "close": 10000.0, "change_pct": 1.2},
+            {"name": "创业板指", "close": 2000.0, "change_pct": -0.5},
+        ])
+        self.assertEqual(get.call_args.args[0], "https://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006")
+        sina_spot.assert_not_called()
+        sina_daily.assert_not_called()
+
+    def test_index_rejects_partial_names_and_nonpositive_or_nonfinite_prices(self) -> None:
+        cases = (
+            self.QUOTES[:2],
+            (*self.QUOTES[:2], self.QUOTES[2].replace("创业板指", "创业板综")),
+            *((*self.QUOTES[:2], self.QUOTES[2].replace("~2000.00~", f"~{price}~"))
+              for price in ("0", "-1", "nan", "inf")),
+        )
+        for rows in cases:
+            calls = []
+
+            def fetch_tencent(*args, **kwargs):
+                calls.append("tencent_spot")
+                return self._response(rows)
+
+            def fetch_sina():
+                calls.append("sina_spot")
+                return pd.DataFrame({"代码": ["sh000001"], "最新价": [3000.0]})
+
+            with (
+                self.subTest(rows=rows),
+                patch("core.data_provider.httpx.get", side_effect=fetch_tencent),
+                patch("core.data_provider.ak.stock_zh_index_spot_sina", side_effect=fetch_sina),
+                patch("core.data_provider.ak.stock_zh_index_daily") as daily,
+                patch("core.data_provider.time.sleep"),
+            ):
+                result = DataProviderManager().get_index_data()
+
+            self.assertEqual(calls, ["tencent_spot", "sina_spot"])
+            self.assertTrue(result.ok)
+            self.assertEqual(result.provider, "sina_spot")
+            daily.assert_not_called()
+
+    def test_index_uses_sina_daily_after_both_spot_sources_fail(self) -> None:
+        calls = []
+
+        def fetch_tencent(*args, **kwargs):
+            calls.append("tencent_spot")
+            raise RuntimeError("offline fixture")
+
+        def fetch_sina():
+            calls.append("sina_spot")
+            return pd.DataFrame()
+
+        def fetch_daily(symbol):
+            calls.append(symbol)
+            return pd.DataFrame({"open": [100.0], "close": [101.0]})
+
+        with (
+            patch("core.data_provider.httpx.get", side_effect=fetch_tencent),
+            patch("core.data_provider.ak.stock_zh_index_spot_sina", side_effect=fetch_sina),
+            patch("core.data_provider.ak.stock_zh_index_daily", side_effect=fetch_daily),
+            patch("core.data_provider.time.sleep"),
+        ):
+            result = DataProviderManager().get_index_data()
+
+        self.assertEqual(calls, ["tencent_spot", "sina_spot", "sh000001", "sz399001", "sz399006"])
+        self.assertTrue(result.ok)
+        self.assertEqual((result.provider, result.granularity, result.stale), ("sina_daily", "daily", True))
 
 
 if __name__ == "__main__":

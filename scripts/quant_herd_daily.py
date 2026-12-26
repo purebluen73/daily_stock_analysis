@@ -1040,6 +1040,21 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
         log.warning("herd_source=ths_fuyao degraded_fallback count=%d", len(ths_fallback_rows))
         return ths_fallback_rows, "ths_fuyao", attempts, eastmoney_partial, {}
 
+    started = time.monotonic()
+    try:
+        tencent_rows = fetch_tencent_snapshot_from_universe()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        attempt = _build_source_attempt("tencent_qt_generated_universe", True, "", tencent_rows, "tencent", elapsed_ms=elapsed_ms)
+        attempts.append(attempt)
+        if attempt["quality_gate_passed"]:
+            log.info("herd_source=tencent_qt_generated_universe count=%d", len(tencent_rows))
+            return tencent_rows, "tencent_qt_generated_universe", attempts, eastmoney_partial, {}
+        log.warning("herd_source_gate_failed: source=tencent_qt_generated_universe row_count=%s", attempt.get("row_count"))
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        attempts.append(_build_source_attempt("tencent_qt_generated_universe", False, _safe_error_text(exc), [], "tencent", elapsed_ms=elapsed_ms))
+        log.warning("herd_tencent_generated_failed error=%s", _safe_error_text(exc))
+
     with httpx.Client(timeout=EASTMONEY_HTTP_TIMEOUT, headers=EASTMONEY_HEADERS) as client:
         ordered = [
             ("eastmoney_push2delay", EASTMONEY_URL_PUSH2_DELAY, False),
@@ -1082,21 +1097,6 @@ def fetch_market_snapshot_with_fallback() -> tuple[list[dict[str, Any]], str, li
         if attempt["quality_gate_passed"]:
             log.warning("herd_source=sina_hqnode degraded_fallback count=%d", len(repaired))
             return repaired, "sina_hqnode", attempts, eastmoney_partial, repair_counts
-
-    started = time.monotonic()
-    try:
-        tencent_rows = fetch_tencent_snapshot_from_universe()
-        elapsed_ms = (time.monotonic() - started) * 1000.0
-        attempt = _build_source_attempt("tencent_qt_generated_universe", True, "", tencent_rows, "tencent", elapsed_ms=elapsed_ms)
-        attempts.append(attempt)
-        if attempt["quality_gate_passed"]:
-            log.info("herd_source=tencent_qt_generated_universe count=%d", len(tencent_rows))
-            return tencent_rows, "tencent_qt_generated_universe", attempts, eastmoney_partial, {}
-        log.warning("herd_source_gate_failed: source=tencent_qt_generated_universe row_count=%s", attempt.get("row_count"))
-    except Exception as exc:  # noqa: BLE001
-        elapsed_ms = (time.monotonic() - started) * 1000.0
-        attempts.append(_build_source_attempt("tencent_qt_generated_universe", False, _safe_error_text(exc), [], "tencent", elapsed_ms=elapsed_ms))
-        log.warning("herd_tencent_generated_failed error=%s", _safe_error_text(exc))
 
     return [], "", attempts, eastmoney_partial, {}
 

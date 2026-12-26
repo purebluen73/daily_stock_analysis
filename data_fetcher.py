@@ -9,11 +9,13 @@ import pandas as pd
 import requests
 
 from core.config_loader import load_runtime_config
-from core.data_provider import DataProviderManager, _exchange_prefixed_symbol, get_provider
+from core.data_provider import DataProviderManager, _call_with_timeout, _exchange_prefixed_symbol, get_provider
 from core.metrics import inc, observe_ms
 from core.trading_calendar import MARKET_TZ
 from utils import float_or
 from utils.anti_spider import quote_user_agent as get_random_ua
+
+HOT_CONCEPT_EM_TIMEOUT_SECONDS = 12.0
 
 CFG = load_runtime_config()
 _PROVIDER = DataProviderManager(
@@ -89,8 +91,18 @@ def _get_stock_name_from_sina(symbol):
     return payload.split(",", 1)[0].strip()
 
 
+def _get_stock_name_from_tencent(symbol):
+    quote_symbol = _exchange_prefixed_symbol(str(symbol).strip())
+    resp = requests.get(f"https://qt.gtimg.cn/q={quote_symbol}", timeout=(3, 8))
+    resp.raise_for_status()
+    resp.encoding = "gb18030"
+    _, sep, payload = resp.text.partition('="')
+    fields = payload.split('"', 1)[0].split("~")
+    return fields[1].strip() if sep and len(fields) > 1 else ""
+
+
 def _get_stock_name_from_individual_info(symbol):
-    df = with_retry(lambda: ak.stock_individual_info_em(symbol=symbol))
+    df = with_retry(lambda: ak.stock_individual_info_em(symbol=symbol), max_retries=2)
     row = df[df["item"] == "股票简称"]
     if not row.empty:
         return row.iloc[0]["value"]
@@ -100,7 +112,7 @@ def _get_stock_name_from_individual_info(symbol):
 @lru_cache(maxsize=128)
 def _get_stock_name_cache(symbol, time_bucket):
     symbol = str(symbol).strip()
-    for lookup in (_get_stock_name_from_sina, _get_stock_name_from_individual_info):
+    for lookup in (_get_stock_name_from_sina, _get_stock_name_from_tencent, _get_stock_name_from_individual_info):
         try:
             name = lookup(symbol)
             if not _is_missing_stock_name(symbol, name):
@@ -187,7 +199,10 @@ def get_500day_csv(symbol):
 def get_hot_concepts_analysis(total_market_amount, fallback_concepts=None):
     try:
         t0 = time.time()
-        df = with_retry(ak.stock_board_concept_name_em, max_retries=5)
+        # AkShare retries transport failures internally, including wrapped signal timeouts.
+        df = _call_with_timeout(
+            "concept_em", HOT_CONCEPT_EM_TIMEOUT_SECONDS, ak.stock_board_concept_name_em, use_thread=True,
+        )
         observe_ms("data.hot_concepts.ms", (time.time() - t0) * 1000)
         top = df.sort_values(by="涨跌幅", ascending=False).head(4)
         lines = ["\n**🔥 今日四大风口 (API实时)**", "| 概念 | 涨幅 | 热度 | 资金 | 占比 |", "|---|---|---|---|---|"]
@@ -212,6 +227,15 @@ def get_hot_concepts_analysis(total_market_amount, fallback_concepts=None):
                 lines.append(f"| **{concept}** | 晚间解盘 | 重点关注 |")
             lines.append("\n> ⚠️ *API 接口暂时不可用，已切换至内循环模式*")
             return "\n".join(lines)
+        try:
+            industries = ak.stock_board_industry_summary_ths()
+            top = industries.dropna(subset=["板块", "涨跌幅"]).nlargest(4, "涨跌幅")
+            if not top.empty:
+                lines = ["\n**🔥 今日四大风口 (同花顺行业)**", "| 行业 | 涨幅 |", "|---|---|"]
+                lines.extend(f"| **{name}** | {chg:+g}% |" for name, chg in zip(top["板块"], top["涨跌幅"]))
+                return "\n".join(lines)
+        except Exception:
+            pass
         return "\n⚠️ *热门概念源不可用，且晚间解盘中未提取到相关概念*"
 
 

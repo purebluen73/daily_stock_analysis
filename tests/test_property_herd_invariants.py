@@ -247,7 +247,7 @@ class HerdProperties(unittest.TestCase):
         for first_error, second_error, expected in (
             (httpx.ConnectTimeout, None, "eastmoney_push2_follow_redirects"),
             ("empty", None, "eastmoney_push2_follow_redirects"),
-            (httpx.ConnectTimeout, httpx.ReadTimeout, "tencent_qt_generated_universe"),
+            (httpx.ConnectTimeout, httpx.ReadTimeout, ""),
         ):
             hosts = []
             clock = iter([2.0, 2.1, 3.0, 3.25, 4.0, 4.125, 5.0, 5.5])
@@ -266,21 +266,27 @@ class HerdProperties(unittest.TestCase):
                 self.subTest(first=first_error, second=second_error),
                 mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": ""}, clear=False),
                 mock.patch.object(daily, "fetch_today_universe_sina", return_value=[]),
-                mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=market_rows()),
+                mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=[]),
                 mock.patch.object(daily, "time", SimpleNamespace(monotonic=lambda: next(clock, 6.0))),
                 self.assertLogs(daily.log, level="WARNING"),
                 use_transport(respond),
             ):
                 rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
             self.assertEqual(source, expected)
-            self.assertEqual(len(rows), 3000)
+            self.assertEqual(len(rows), 3000 if expected else 0)
             self.assertEqual(hosts[:2], ["push2delay.eastmoney.com", "push2.eastmoney.com"])
             self.assertTrue(all(a["elapsed_ms"] >= 0 for a in attempts))
             self.assertEqual(attempts[0]["source"], "sina_hqnode")
             self.assertFalse(attempts[0]["quality_gate_passed"])
+            self.assertEqual([a["source"] for a in attempts[1:]], [
+                "tencent_qt_generated_universe", "eastmoney_push2delay", "eastmoney_push2_follow_redirects",
+            ])
             self.assertFalse(attempts[1]["quality_gate_passed"])
-            self.assertEqual(attempts[1]["error"], "offline fixture" if first_error != "empty" else "")
-            self.assertTrue(attempts[-1]["quality_gate_passed"])
+            self.assertFalse(attempts[2]["quality_gate_passed"])
+            self.assertEqual(attempts[2]["error"], "offline fixture" if first_error != "empty" else "")
+            self.assertEqual(attempts[-1]["quality_gate_passed"], bool(expected))
+            if second_error:
+                self.assertEqual(attempts[-1]["error"], "offline fixture")
 
     def test_quote_float_rejects_booleans_and_preserves_numeric_ones(self):
         for raw in (True, False):
@@ -457,7 +463,7 @@ class HerdProperties(unittest.TestCase):
         self.assertTrue(attempts[0]["quality_gate_passed"])
         self.assertFalse(attempts[1]["ok"])
 
-    def test_pt14_sina_gate_failure_keeps_eastmoney_then_generated_tencent_fallback(self):
+    def test_pt14_sina_gate_failure_uses_generated_tencent_before_eastmoney(self):
         sina = market_rows(3200, ratio=0)
         for row in sina:
             row["turnover_amount"] = 0.0
@@ -466,17 +472,15 @@ class HerdProperties(unittest.TestCase):
             mock.patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": ""}, clear=False),
             mock.patch.object(daily, "fetch_today_universe_sina", return_value=sina),
             mock.patch.object(daily, "fetch_tencent_snapshot_from_universe", return_value=tencent),
-            mock.patch.object(daily, "_fetch_eastmoney_from_url", return_value=([], None)),
             mock.patch.object(daily.httpx, "Client") as client,
             mock.patch.object(daily.log, "warning"),
         ):
-            client.return_value.__enter__.return_value = object()
             rows, source, attempts, _, _ = daily.fetch_market_snapshot_with_fallback()
         self.assertEqual(source, "tencent_qt_generated_universe")
         self.assertEqual(len(rows), 3040)
         self.assertFalse(attempts[0]["quality_gate_passed"])
-        self.assertEqual(attempts[1]["source"], "eastmoney_push2delay")
-        self.assertEqual(attempts[2]["source"], "eastmoney_push2_follow_redirects")
+        self.assertEqual([a["source"] for a in attempts], ["sina_hqnode", "tencent_qt_generated_universe"])
+        client.assert_not_called()
         self.assertTrue(attempts[-1]["quality_gate_passed"])
 
     def test_pt15_ths_with_tencent_returns_ths_tencent_merged_without_sina_or_eastmoney(self):

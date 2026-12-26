@@ -810,8 +810,8 @@ def collect_index_data(logger: logging.Logger, cached: dict[str, Any] | None = N
         return _index_from_frame(retry_fetch("index_data", source, logger, fetch), source, cached)
 
     sources = (
-        ("index_sina", lambda: fetch_frame("index_sina", ak.stock_zh_index_spot_sina)),
         ("index_tencent", lambda: retry_fetch("index_data", "index_tencent", logger, _index_from_tencent)),
+        ("index_sina", lambda: fetch_frame("index_sina", ak.stock_zh_index_spot_sina)),
         ("index_em", lambda: fetch_frame("index_em", ak.stock_zh_index_spot_em)),
     )
     def fallback():
@@ -1127,15 +1127,15 @@ def collect_concepts(
             em_api_key=em_api_key, mx_concept_stock_total_budget_seconds=mx_concept_stock_total_budget_seconds,
             **options,
         )),
-        ("concept_em", lambda: parse_concepts_from_em(
-            fetch("concept_em", ak.stock_board_concept_name_em), spot_lookup, **options,
-        )),
         ("stock_board_concept_name_ths", lambda: parse_concepts_from_ths(
             fetch("stock_board_concept_name_ths", ak.stock_board_concept_name_ths,
                   retries=1, timeout_seconds=ths_source_timeout_seconds), **options,
         )),
         ("industry_summary_ths", lambda: parse_concepts_from_industry_summary(
             fetch("industry_summary_ths", ak.stock_board_industry_summary_ths), spot_lookup, **options,
+        )),
+        ("concept_em", lambda: parse_concepts_from_em(
+            fetch("concept_em", ak.stock_board_concept_name_em, retries=1), spot_lookup, **options,
         )),
     )
 

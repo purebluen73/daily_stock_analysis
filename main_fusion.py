@@ -128,8 +128,15 @@ def process_single_stock(code, analyzer, brain, source_concepts, market_sentimen
 def run_stock_batch(codes, analyzer, brain, concepts, sentiment, article, source):
     if not codes:
         return []
+    try:
+        max_workers = int(str(CFG.get("STOCK_ANALYSIS_MAX_WORKERS", "5")))
+    except ValueError:
+        max_workers = 5
+    if max_workers <= 0:
+        max_workers = 5
+
     results = []
-    with ThreadPoolExecutor(max_workers=min(5, len(codes))) as executor:
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(codes))) as executor:
         futures = [executor.submit(process_single_stock, code, analyzer, brain, concepts, sentiment, article)
                    for code in codes]
         for future in as_completed(futures):
